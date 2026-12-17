@@ -228,9 +228,29 @@ fn llama_thinking_compat(body: &[u8]) -> Result<Vec<u8>, ConversionError> {
     if let Some(on) = on {
         o.insert("thinking".into(), json!({"type": if on { "enabled" } else { "disabled" }}));
     }
-    if !o.contains_key("reasoning_effort") {
+    // DeepSeek-V4.1-Flash-1214 accepts numeric reasoning_effort (1..100) in either top-level or chat_template_kwargs.
+    // Map numeric values to the nearest named effort supported by deepseek-recipe-core (low=50, high=75, max=100).
+    let map_effort = |val: &serde_json::Value| -> Option<&'static str> {
+        if let Some(n) = val.as_i64() {
+            return Some(if n <= 0 {
+                "none"
+            } else if n <= 50 {
+                "low"
+            } else if n <= 85 {
+                "high"
+            } else {
+                "max"
+            });
+        }
+        None
+    };
+    if let Some(mapped) = o.get("reasoning_effort").and_then(map_effort) {
+        o.insert("reasoning_effort".into(), json!(mapped));
+    } else if !o.contains_key("reasoning_effort") {
         if let Some(effort) = kwargs["reasoning_effort"].as_str() {
             o.insert("reasoning_effort".into(), json!(effort));
+        } else if let Some(mapped) = map_effort(&kwargs["reasoning_effort"]) {
+            o.insert("reasoning_effort".into(), json!(mapped));
         }
     }
     Ok(serde_json::to_vec(&v).expect("a JSON value serializes"))

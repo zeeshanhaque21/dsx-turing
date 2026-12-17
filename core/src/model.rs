@@ -147,9 +147,13 @@ impl Config {
         let arr = |s: &str| g.arr_u64(&k(s)).map(|v| v.into_iter().map(|x| x as usize).collect::<Vec<_>>());
         let n_layers = u("block_count")?;
         let token_map: Vec<u32> = g.arr_u64(&k("engram.token_map"))?.into_iter().map(|v| v as u32).collect();
-        let (heads, ngram) = (u("ple.heads_per_ngram")?, u("ple.ngram_size")?);
-        let engram_layers = arr("ple.layers")?;
-        let primes = g.arr_u64(&k("ple.head_vocab_sizes"))?;
+        // Support both llama.cpp's deepseek41.ple.* keys and Maya-XS's deepseek41.engram.* keys.
+        let heads = u("ple.heads_per_ngram").or_else(|_| u("engram.head_count"))?;
+        let ngram = u("ple.ngram_size").or_else(|_| u("engram.max_ngram_size"))?;
+        let engram_layers = arr("ple.layers").or_else(|_| arr("engram.layers"))?;
+        let primes = g.arr_u64(&k("ple.head_vocab_sizes")).or_else(|_| g.arr_u64(&k("engram.primes")))?;
+        let engram_dim = u("embedding_length_per_layer_input").or_else(|_| u("engram.head_dim"))?;
+        let engram_multipliers = g.arr_u64(&k("ple.layer_multipliers")).or_else(|_| g.arr_u64(&k("engram.multipliers")))?;
         let per = (ngram - 1) * heads;
         anyhow::ensure!(primes.len() == engram_layers.len() * per, "ple.head_vocab_sizes: {} entries for {} layers x {per} heads", primes.len(), engram_layers.len());
         let mut compress_ratios = arr("attention.compress_ratios")?;
@@ -192,12 +196,12 @@ impl Config {
             engram_rows: (0..engram_layers.len()).map(|i| primes[i * per..(i + 1) * per].iter().sum()).collect(),
             engram_layers,
             engram_heads: heads,
-            engram_dim: u("embedding_length_per_layer_input")?,
+            engram_dim,
             engram_ngram: ngram,
             engram_pad: u("engram.pad_token_id")? as i64,
             engram_token_map: token_map,
             engram_primes: primes,
-            engram_multipliers: g.arr_u64(&k("ple.layer_multipliers"))?,
+            engram_multipliers,
             dspark_targets: arr("dspark.target_layers").unwrap_or_default(),
             expert_rot: vec![false; n_layers],
         })
