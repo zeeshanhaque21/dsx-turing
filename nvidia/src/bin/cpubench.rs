@@ -477,10 +477,13 @@ fn main() {
     println!(
         "\nweights streamed from RAM, {nexp} experts per format, calls of 6 experts (all T tokens routed to each)"
     );
-    println!(
-        "{:8} {:>7} {:>16} {:>16}",
-        "format", "threads", "T=1 GB/s (ms)", "T=6 GB/s (ms)"
-    );
+    // CPUB_TLIST=1,4,8 picks the tokens-per-call widths of this sweep (default 1,6)
+    let tlist: Vec<usize> = std::env::var("CPUB_TLIST").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).filter(|v: &Vec<usize>| !v.is_empty()).unwrap_or(vec![1, 6]);
+    print!("{:8} {:>7}", "format", "threads");
+    for t in &tlist {
+        print!(" {:>16}", format!("T={t} GB/s (ms)"));
+    }
+    println!();
     let only = std::env::args().find_map(|a| a.strip_prefix("fmt=").map(str::to_string));
     for ty in [Q2_0, Ptq1_0, Q3K, Q8_0, Iq2Xxs, Iq2Xs, Iq2S, Iq1S] {
         if only.as_ref().is_some_and(|o| *o != format!("{ty:?}")) {
@@ -494,17 +497,12 @@ fn main() {
             dsx::cpu::pool::pin_to(caller_cpu(&pool_cpus)); // the caller spins while workers run: off the pool's CPUs
             let mut moe = CpuMoe::new(Pool::new(&pool_cpus, Duration::from_millis(5)));
             let passes = if th == 1 { 1 } else { 3 };
-            let (a, am) = layer_rate(&mut moe, &ew, 1, passes, &mut rng);
-            let (b, bm) = layer_rate(&mut moe, &ew, 6, passes, &mut rng);
-            println!(
-                "{:8} {:>7} {:>8.1} ({:5.2}) {:>8.1} ({:5.2})",
-                format!("{ty:?}"),
-                th,
-                a,
-                am,
-                b,
-                bm
-            );
+            print!("{:8} {:>7}", format!("{ty:?}"), th);
+            for &t in &tlist {
+                let (g, ms) = layer_rate(&mut moe, &ew, t, passes, &mut rng);
+                print!(" {:>8.1} ({:5.2})", g, ms);
+            }
+            println!();
         }
     }
 

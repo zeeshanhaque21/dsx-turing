@@ -13,8 +13,18 @@
 //!    P-step of `t_p` ms, run D-steps for at least `t_p` ms before the next P-step) and orders active slots by
 //!    `prefix_family_id` to maximize cross-stream expert reuse `rho`.
 
-/// Default interactive decode SLO per step (ms).
-pub const DEFAULT_SLO_MS: f64 = 120.0;
+/// Default interactive decode SLO per step (ms), `DSX_ADMISSION_SLO_MS` overrides.
+///
+/// A measured B=8 step on Maya-S takes ~116 ms (68.7 tok/s aggregate), so the old 120 ms SLO left B=8 no margin: at the
+/// predictor's prior it capped admission at B=5 (B=6 predicts 3.70 GB against a 3.60 GB budget) and `--parallel 8` queued
+/// two of eight requests for seconds (48.9 tok/s live vs 68.7 in `bench-batch`). 220 ms admits B=8 at the prior with 27%
+/// headroom (4.80 of 6.60 GB), while the cold-miss regime (5 CPU picks/tok/layer, no overlap) is still rejected from B=4.
+pub const DEFAULT_SLO_MS: f64 = 220.0;
+
+/// `DSX_ADMISSION_SLO_MS`: a positive finite number of milliseconds; unset or anything else is `DEFAULT_SLO_MS`.
+pub fn slo_ms_from(v: Option<&str>) -> f64 {
+    v.and_then(|s| s.trim().parse::<f64>().ok()).filter(|x| x.is_finite() && *x > 0.0).unwrap_or(DEFAULT_SLO_MS)
+}
 /// Measured Broadwell 4-channel DDR4 streaming ceiling (GB/s, `Q8_0` 16T measured 47.8 GB/s; peak ~55 GB/s).
 pub const DEFAULT_DRAM_GBS: f64 = 50.0;
 /// Fraction of host DRAM bandwidth reserved for CPU expert reads during a D-step (rest = adaptive swaps + OS + Engram).
@@ -61,7 +71,7 @@ impl Default for DramBudgetConfig {
     fn default() -> Self {
         Self {
             max_slots: 8,
-            slo_ms: DEFAULT_SLO_MS,
+            slo_ms: slo_ms_from(std::env::var("DSX_ADMISSION_SLO_MS").ok().as_deref()),
             dram_gbs: DEFAULT_DRAM_GBS,
             bw_frac: DEFAULT_DRAM_FRAC,
             expert_bytes: 9_200_000.0,
@@ -379,6 +389,44 @@ mod tests {
         assert!(adm.can_admit(0), "B=1 must always be admitted");
         assert!(!adm.can_admit(3), "B=4 under 5 cold CPU picks/layer must be rejected");
         assert!(adm.max_admissible_batch() < 4);
+    }
+
+    #[test]
+    fn default_slo_admits_all_eight_streams_where_the_old_one_capped_at_five() {
+        // explicit values, not `Default`: DSX_ADMISSION_SLO_MS must not change what this test means
+        let at = |slo_ms: f64| DramBudgetAdmission::new(DramBudgetConfig { slo_ms, ..DramBudgetConfig::default() });
+        // the old 120 ms SLO: B=6 predicts 3.70 GB against a 3.60 GB budget, so `--parallel 8` ran five streams
+        assert_eq!(at(120.0).max_admissible_batch(), 5);
+        assert!(!at(120.0).can_admit(5));
+        // the new default: all eight, with headroom
+        let adm = at(DEFAULT_SLO_MS);
+        assert_eq!(adm.max_admissible_batch(), 8);
+        assert!((0..8).all(|active| adm.can_admit(active)));
+        assert!(adm.predict_step_bytes(8) < 0.8 * adm.step_byte_budget());
+        // a measured-looking regime (2 CPU picks/tok/layer, rho 0.15) still fits eight
+        let mut adm = at(DEFAULT_SLO_MS);
+        adm.observe_step(8, 8 * 40 * 2, ((8 * 40 * 2) as f64 / 2.05) as usize);
+        assert_eq!(adm.max_admissible_batch(), 8, "{} B predicted", adm.predict_step_bytes(8));
+        // DDR4 saturation is still refused: 5 cold CPU picks/tok/layer with no overlap
+        let mut adm = at(DEFAULT_SLO_MS);
+        for _ in 0..20 {
+            adm.observe_step(4, 4 * 40 * 5, 4 * 40 * 5);
+        }
+        assert!(adm.can_admit(0), "B=1 must always be admitted");
+        assert!(adm.max_admissible_batch() < 4);
+    }
+
+    #[test]
+    fn admission_slo_env_parses_and_rejects_nonsense() {
+        assert_eq!(slo_ms_from(None), DEFAULT_SLO_MS);
+        assert_eq!(slo_ms_from(Some("")), DEFAULT_SLO_MS);
+        assert_eq!(slo_ms_from(Some("fast")), DEFAULT_SLO_MS);
+        assert_eq!(slo_ms_from(Some("0")), DEFAULT_SLO_MS);
+        assert_eq!(slo_ms_from(Some("-5")), DEFAULT_SLO_MS);
+        assert_eq!(slo_ms_from(Some("NaN")), DEFAULT_SLO_MS);
+        assert_eq!(slo_ms_from(Some("inf")), DEFAULT_SLO_MS);
+        assert_eq!(slo_ms_from(Some(" 150 ")), 150.0);
+        assert_eq!(slo_ms_from(Some("90.5")), 90.5);
     }
 
     #[test]

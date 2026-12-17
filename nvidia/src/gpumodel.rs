@@ -109,6 +109,14 @@ struct DLayer {
 }
 
 pub struct GpuModel<'m> {
+    /// Hybrid Dense-TP2: the thread that enqueues GPU1's token plan beside the main thread's layers (DSX_ASYNC_AUX_ENQUEUE=0
+    /// runs the plan inline instead). GPU1's attention and shared-expert work for every layer has to be queued before layer
+    /// 0 can finish (GPU0 waits for GPU1's half): hundreds of CUDA calls, 2.4 ms of host time (measured), with GPU0 idle
+    /// through it (DSX_EVPROF stage 8: 2.84 ms/token with TP2, 0.44 without). GPU1's work waits on device-side flags, so its enqueue order against
+    /// GPU0's does not matter: this thread issues it, from the same `run_aux_plan` as the inline path (the same calls in the
+    /// same order, so the output is bit-identical), while the main thread starts GPU0's layers. One job per token.
+    /// Declared first so it drops first: dropping joins the thread before `aux`, `tp2` and `g`, which it uses, go away.
+    aux_enq: Option<crate::cpu::pool::Helper>,
     pub m: &'m Model,
     pub g: Gpu,
     k: HashMap<&'static str, Kernel>,
@@ -319,6 +327,103 @@ struct Aux {
     tev: Option<[crate::gpu::Event; 2]>,
 }
 
+/// What one aux enqueue (`enqueue_aux`) reads from the model and the token's walk then changes, copied by value when the
+/// token starts: the aux-enqueue thread runs on this while the main thread enqueues the main GPU's layers.
+struct AuxPlan {
+    t: usize,
+    use_tp2: bool,
+    pos: usize,
+    seq_base: u32,
+    /// `tp2.attn_seq` at the call
+    attn_seq: u32,
+    /// the layer whose expert kernels this token times (tiering)
+    tier_sample: Option<usize>,
+    /// (layer, pass) per visit
+    visits: Vec<(usize, usize)>,
+    /// Dense-TP2 only, per layer: (comp_src, n_comp_rows, have_latent, n_comp_dst, is_idx_src)
+    tp2_plan: Vec<(usize, usize, bool, usize, bool)>,
+}
+
+/// One aux enqueue for the aux-enqueue thread: the plan by value, and raw pointers to what it only reads.
+///
+/// SAFETY of `run`, which `GpuModel::aux_start` upholds: the pointers stay valid, and what they point to stays unchanged,
+/// until `aux_join` returns (`step_inner` joins before it moves `pos`, `seq_base` and `tp2.attn_seq`, `step_core` joins
+/// before anything else touches GPU1, and dropping the model joins first). Nothing else uses GPU1's context, streams or
+/// `Aux` meanwhile: the main GPU's walk uses `self.g`, `self.aux.len()` and read-only fields of `tp2`.
+struct AuxJob {
+    m: *const Model,
+    xch: *const crate::handoff::Xch,
+    aux: *const [Aux],
+    /// null unless the plan uses Dense-TP2
+    tp2: *const tp2::Tp2State,
+    /// `tokp_host[..window + 2]`: pinned, filled before the job starts, read by GPU1's DMA when its stream reaches the copy
+    hp: *const i32,
+    hp_len: usize,
+    plan: AuxPlan,
+}
+unsafe impl Send for AuxJob {}
+
+impl AuxJob {
+    fn run(self) -> Result<()> {
+        let (m, xch, aux, tp2) = unsafe { (&*self.m, &*self.xch, &*self.aux, self.tp2.as_ref()) };
+        let hp: &[i32] = if self.hp_len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.hp, self.hp_len) } };
+        run_aux_plan(m, xch, aux, tp2, hp, &self.plan)
+    }
+}
+
+/// The aux GPUs' part of one pass over all layers (`plan.t` tokens): per layer each waits for the main GPU's picks, runs its
+/// resident ones and hands its sum back in its own slot. With Dense-TP2 (`tp2` is Some, T=1) GPU1 also runs the upper half of
+/// attention (q_b, sparse_attn, o_a, o_b) and the upper half of the shared expert. Touches only the aux GPUs' contexts and
+/// streams, and reads the model, `plan` and `hp`; nothing here depends on the main thread's state, so it runs on any thread.
+fn run_aux_plan(m: &Model, xch: &crate::handoff::Xch, aux: &[Aux], tp2: Option<&tp2::Tp2State>, hp: &[i32], plan: &AuxPlan) -> Result<()> {
+    let c = &m.cfg;
+    let t = plan.t;
+    for (i, a) in aux.iter().enumerate() {
+        let (g1, s1) = (&a.g, &a.exp);
+        // this thread's current context: `wait_value` / `write_value` do not bind one themselves
+        g1.bind();
+        let tp2 = tp2.filter(|_| plan.use_tp2 && i == 0);
+        if let Some(tp2) = tp2 {
+            g1.htod(tp2.tokp.ptr, &hp[..c.window + 2])?;
+        }
+        for (vi, &(li, pass)) in plan.visits.iter().enumerate() {
+            let seq = plan.seq_base + vi as u32 + 1;
+            if let Some(tp2) = tp2 {
+                let (csrc, ncr, hl, ncdst, is_idx) = plan.tp2_plan[li];
+                let aseq = plan.attn_seq + li as u32 + 1;
+                tp2.enqueue_attn_gpu1(g1, m, li, plan.pos, csrc, ncr, hl, ncdst, is_idx, aseq)?;
+            }
+            g1.wait_value(a.xdev + crate::handoff::ROUTE as u64, seq)?;
+            let ev = |k: usize| if a.ev.is_empty() || pass > 0 { Ok(()) } else { g1.record(a.ev[li * 4 + k], false) };
+            ev(0)?;
+            g1.htod(s1.sel.ptr, xch.sel(t * c.top_k))?;
+            g1.htod(s1.wts.ptr, xch.wts(t * c.top_k))?;
+            g1.htod(s1.x.ptr, xch.x(t))?;
+            ev(1)?;
+            let timed = if t == 1 && pass == 0 && plan.tier_sample == Some(li) { a.tev } else { None };
+            if let Some([e0, _]) = timed {
+                g1.record(e0, false)?;
+            }
+            if t == 1 {
+                s1.run_device(g1, li, s1.sel.ptr, s1.wts.ptr, c.top_k, s1.x.ptr, s1.out.ptr)?;
+                if let Some(tp2) = tp2 {
+                    tp2.enqueue_shared_gpu1(g1, m, li, s1.x.ptr, s1.out.ptr)?;
+                }
+            } else {
+                s1.run_device_fast(g1, li, s1.sel.ptr, s1.wts.ptr, c.top_k, t, s1.x.ptr, s1.out.ptr)?;
+            }
+            if let Some([_, e1]) = timed {
+                g1.record(e1, false)?;
+            }
+            ev(2)?;
+            g1.dtoh(xch.y_aux(i, t), s1.out.ptr)?;
+            ev(3)?;
+            g1.write_value(a.xdev + crate::handoff::aux_flag(i) as u64, seq)?;
+        }
+    }
+    Ok(())
+}
+
 /// A visible GPU as placement sees it.
 #[derive(Clone, Debug)]
 pub struct GpuInfo {
@@ -403,6 +508,8 @@ impl<'m> GpuModel<'m> {
     /// the main one, and the draft then runs beside the main GPU instead of taking its memory), else the main GPU.
     /// DSX_DSPARK_GPU=<ordinal> picks one. The choice is `draft_gpu`.
     pub fn with_placement_draft(m: &'m Model, ordinal: i32, max_ctx: usize, pl: Placement, draft: usize) -> Result<GpuModel<'m>> {
+        // before any thread is spawned: they inherit this one's scheduling class (an ssh-launched process starts on SCHED_IDLE)
+        crate::cpu::pool::ensure_normal_priority();
         let probe = if ordinal < 0 || pl.aux_gb != 0.0 { probe_gpus()? } else { vec![] };
         let ordinal = if ordinal >= 0 { ordinal } else { pick_main(&probe) };
         if probe.len() > 1 {
@@ -614,6 +721,7 @@ impl<'m> GpuModel<'m> {
             warned_nan: false,
             eng_gather: None,
             tp2: None,
+            aux_enq: None,
             eng_host: crate::gpu::HostBuf::new(4 << 20)?,
             bonus: None,
             pb: None,
@@ -1055,7 +1163,21 @@ impl<'m> GpuModel<'m> {
         }
         if want_tp2 && gm.aux.len() == 1 && gm.worker.is_some() {
             match tp2::Tp2State::new(&gm.g, &gm.aux[0].g, m, max_ctx) {
-                Ok(st) => gm.tp2 = Some(st),
+                Ok(st) => {
+                    gm.tp2 = Some(st);
+                    // DSX_ASYNC_AUX_ENQUEUE=0: GPU1's token plan is enqueued inline on the main thread, as before (A/B)
+                    if !std::env::var("DSX_ASYNC_AUX_ENQUEUE").is_ok_and(|v| v == "0") {
+                        // pinned to the helper CPU of the coordinator's core: the coordinator only waits for layer 0's route meanwhile
+                        let cpus: Vec<usize> = crate::cpu::pool::topology().aux.last().copied().into_iter().collect();
+                        match crate::cpu::pool::Helper::spawn("aux-enqueue", &cpus) {
+                            Ok(e) => {
+                                gm.aux_enq = Some(e);
+                                eprintln!("hybrid dense-TP2: GPU1's token plan is enqueued by the aux-enqueue thread (DSX_ASYNC_AUX_ENQUEUE=0: inline)");
+                            }
+                            Err(e) => eprintln!("aux-enqueue thread failed to start ({e:#}); GPU1's token plan is enqueued inline"),
+                        }
+                    }
+                }
                 Err(e) => eprintln!("hybrid dense-TP2 init failed ({e:#}); continuing without TP2"),
             }
         }
@@ -1148,8 +1270,17 @@ impl<'m> GpuModel<'m> {
     /// The aux GPUs' part of one pass over all layers (T tokens): per layer each waits for the main GPU's picks, runs
     /// its resident ones and hands its sum back in its own slot. When Hybrid Dense-TP2 is active at T=1, GPU1 also
     /// runs the upper half of attention (q_b, sparse_attn, o_a, o_b) and the upper half of the shared expert.
+    /// Inline on the calling thread; `step_inner` hands the same work to the aux-enqueue thread (`aux_start`).
     fn enqueue_aux(&self, t: usize) -> Result<()> {
         let Some(xch) = self.xch else { return Ok(()) };
+        let plan = self.aux_plan(t);
+        let hp: &[i32] = if plan.use_tp2 { &self.tokp_host.as_slice::<i32>()[..self.m.cfg.window + 2] } else { &[] };
+        run_aux_plan(self.m, xch, &self.aux, self.tp2.as_ref(), hp, &plan)
+    }
+
+    /// What `run_aux_plan` needs from the model for a pass of `t` tokens, by value: every field the pass then changes
+    /// (`pos`, `seq_base`, `tp2.attn_seq`, the layers' `n_comp`) is read here, before the walk moves it.
+    fn aux_plan(&self, t: usize) -> AuxPlan {
         let c = &self.m.cfg;
         let use_tp2 = t == 1 && self.tp2_active();
         // Precompute per-layer KV/indexer schedule deterministically from self.pos for GPU1's TP2 attention.
@@ -1183,50 +1314,86 @@ impl<'m> GpuModel<'m> {
         } else {
             vec![]
         };
-        for (i, a) in self.aux.iter().enumerate() {
-            let (g1, s1) = (&a.g, &a.exp);
-            if use_tp2 && i == 0 {
-                let tp2 = self.tp2.as_ref().unwrap();
-                let hp = self.tokp_host.as_slice::<i32>();
-                g1.htod(tp2.tokp.ptr, &hp[..c.window + 2])?;
-            }
-            for vi in 0..self.n_visits() {
-                let (li, pass) = self.visit(vi);
-                let seq = self.seq_base + vi as u32 + 1;
-                if use_tp2 && i == 0 {
-                    let tp2 = self.tp2.as_ref().unwrap();
-                    let (csrc, ncr, hl, ncdst, is_idx) = tp2_plan[li];
-                    let aseq = tp2.attn_seq + li as u32 + 1;
-                    tp2.enqueue_attn_gpu1(g1, self.m, li, self.pos, csrc, ncr, hl, ncdst, is_idx, aseq)?;
-                }
-                g1.wait_value(a.xdev + crate::handoff::ROUTE as u64, seq)?;
-                let ev = |k: usize| if a.ev.is_empty() || pass > 0 { Ok(()) } else { g1.record(a.ev[li * 4 + k], false) };
-                ev(0)?;
-                g1.htod(s1.sel.ptr, xch.sel(t * c.top_k))?;
-                g1.htod(s1.wts.ptr, xch.wts(t * c.top_k))?;
-                g1.htod(s1.x.ptr, xch.x(t))?;
-                ev(1)?;
-                let timed = if t == 1 && pass == 0 && self.tier_sample == Some(li) { a.tev } else { None };
-                if let Some([e0, _]) = timed {
-                    g1.record(e0, false)?;
-                }
-                if t == 1 {
-                    s1.run_device(g1, li, s1.sel.ptr, s1.wts.ptr, c.top_k, s1.x.ptr, s1.out.ptr)?;
-                    if use_tp2 && i == 0 {
-                        self.tp2.as_ref().unwrap().enqueue_shared_gpu1(g1, self.m, li, s1.x.ptr, s1.out.ptr)?;
-                    }
-                } else {
-                    s1.run_device_fast(g1, li, s1.sel.ptr, s1.wts.ptr, c.top_k, t, s1.x.ptr, s1.out.ptr)?;
-                }
-                if let Some([_, e1]) = timed {
-                    g1.record(e1, false)?;
-                }
-                ev(2)?;
-                g1.dtoh(xch.y_aux(i, t), s1.out.ptr)?;
-                ev(3)?;
-                g1.write_value(a.xdev + crate::handoff::aux_flag(i) as u64, seq)?;
-            }
+        AuxPlan {
+            t,
+            use_tp2,
+            pos: self.pos,
+            seq_base: self.seq_base,
+            attn_seq: self.tp2.as_ref().map_or(0, |s| s.attn_seq),
+            tier_sample: self.tier_sample,
+            visits: (0..self.n_visits()).map(|vi| self.visit(vi)).collect(),
+            tp2_plan,
         }
+    }
+
+    /// Dense-TP2, T=1: hand GPU1's token plan to the aux-enqueue thread and return at once. Call after `tokp_host` is
+    /// filled (GPU1's DMA reads it when its stream reaches the copy) and after `sync_kv_from_gpu0`; `aux_join` before
+    /// anything the plan read moves.
+    fn aux_start(&mut self) -> Result<()> {
+        let xch = self.xch.context("aux enqueue needs the exchange")?;
+        let plan = self.aux_plan(1);
+        let hp = &self.tokp_host.as_slice::<i32>()[..self.m.cfg.window + 2];
+        let job = AuxJob {
+            m: self.m,
+            xch,
+            aux: &self.aux[..],
+            tp2: self.tp2.as_ref().map_or(std::ptr::null(), |s| s as *const _),
+            hp: hp.as_ptr(),
+            hp_len: hp.len(),
+            plan,
+        };
+        let enq = self.aux_enq.as_mut().context("the aux-enqueue thread is off")?;
+        enq.start(move || {
+            // The main thread is already enqueuing GPU0's layers, which wait for flags this plan's GPU1 work writes. A plan
+            // that fails (or panics) halfway leaves them waiting forever, and so the `g.sync()` that follows the error: the
+            // inline path returned its error before GPU0 had any work queued. Abort instead of hanging, as the CPU pool's
+            // workers do for the same reason (DSX_ASYNC_AUX_ENQUEUE=0 gets the inline path's plain error back).
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run())) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => {
+                    eprintln!("fatal: GPU1's token plan failed ({e:#}); GPU0 would wait for it forever (rerun with DSX_ASYNC_AUX_ENQUEUE=0 for a plain error)");
+                    std::process::abort()
+                }
+                Err(_) => {
+                    eprintln!("fatal: the aux-enqueue thread panicked while enqueuing GPU1's token plan; GPU0 would wait for it forever");
+                    std::process::abort()
+                }
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("aux enqueue: {e}"))
+    }
+
+    /// Wait for the aux-enqueue thread (a no-op when it is off or idle).
+    fn aux_join(&mut self) -> Result<()> {
+        let t = std::time::Instant::now();
+        let Some(e) = self.aux_enq.as_mut() else { return Ok(()) };
+        let r = e.join().map_err(|m| anyhow::anyhow!("aux enqueue: {m}"));
+        if let Some(p) = self.prof.as_mut() {
+            *p.entry("host: aux enqueue join wait").or_default() += t.elapsed().as_secs_f64();
+        }
+        r
+    }
+
+    /// The aux GPUs' token plan when it has to be queued before layer 0: Hybrid Dense-TP2 (GPU1's attention is half of each
+    /// layer's) or DSX_AUX_LATE=0. Otherwise it waits for layer 0's attention, which cannot start before the router
+    /// publishes. With the aux-enqueue thread this only hands the plan over (`aux_start`).
+    fn aux_early(&mut self, aux_pending: &mut bool) -> Result<()> {
+        if !*aux_pending || !(self.tp2_active() || std::env::var("DSX_AUX_LATE").is_ok_and(|v| v == "0")) {
+            return Ok(());
+        }
+        if self.tp2_active() {
+            let mut tp2 = self.tp2.take().unwrap();
+            let r = tp2.sync_kv_from_gpu0(&self.g, &self.aux[0].g, &self.layers, self.m);
+            self.tp2 = Some(tp2);
+            r?;
+        }
+        *aux_pending = false;
+        if self.aux_enq.is_some() && self.tp2_active() {
+            self.aux_start()?;
+        } else {
+            self.enqueue_aux(1)?;
+        }
+        self.g.bind();
         Ok(())
     }
 
@@ -2848,6 +3015,8 @@ impl<'m> GpuModel<'m> {
     /// `step`'s body. `argmax` adds argmax_f32 + an 8-byte copy to the stream after the head; `read` runs once the GPU is
     /// done (adapt's early scan overlaps the wait) and returns (any non-finite logit, the result).
     fn step_core<T>(&mut self, token: u32, argmax: bool, read: impl FnOnce(&mut Self) -> Result<(bool, T)>) -> Result<T> {
+        // the decode thread may not be the one that built the model (a server hands it to its engine thread): once per thread
+        crate::cpu::pool::ensure_normal_priority();
         let t_step = std::time::Instant::now();
         // DSX_EVPROF: the token starts here on an idle stream (the previous step ended in a sync); the caller's time since
         // the previous step returned is a stage of its own (a pause over a second is an idle server or a prompt, not a gap)
@@ -2865,7 +3034,11 @@ impl<'m> GpuModel<'m> {
         self.tier_tokens += 1;
         self.tier_sample = (self.tier.is_some() && self.tier_tokens % crate::tier::SAMPLE_EVERY == 0)
             .then_some((self.tier_tokens / crate::tier::SAMPLE_EVERY) as usize % self.m.cfg.n_layers);
-        let r = self.step_inner(token, argmax).and_then(|()| {
+        let r = self.step_inner(token, argmax);
+        // also after a failed walk: the aux-enqueue thread must be idle before anything below touches GPU1 (events, adapt,
+        // tiering) or an error drops the model's buffers under it
+        let joined = self.aux_join();
+        let r = r.and(joined).and_then(|()| {
             let t = std::time::Instant::now();
             if self.adapt > 0 && early {
                 self.adapt_step()?;
@@ -2962,6 +3135,16 @@ impl<'m> GpuModel<'m> {
             hp[w + 1] = ((t + 1) / 2) as i32;
             self.g.htod(self.tokp.ptr, &hp[..w + 2])?;
         }
+        // Hybrid Dense-TP2 needs GPU1's attention work queued for every layer: hundreds of CUDA calls (2.4 ms of host time).
+        // Inline, GPU0 idled through it before its layer 0 (DSX_EVPROF stage 8: 2.84 ms/token against 0.44 without TP2). The
+        // aux-enqueue thread issues it instead, right here: `tokp_host` is filled (GPU1 DMAs it when its stream reaches the
+        // copy) and the embedding below, and then layer 0, start on this thread at once. GPU1's work waits on device flags,
+        // so when it is queued relative to GPU0's does not matter. `aux_join` follows before `pos` moves.
+        let mut aux_pending = self.worker.is_some() && !self.skip_experts;
+        let aux_async = aux_pending && self.aux_enq.is_some() && self.tp2_active();
+        if aux_async {
+            self.aux_early(&mut aux_pending)?;
+        }
         {
             // the embedding in each hc stream, and the layer-0 pre_mix (a one-hot, kept in mix_f[0..4] as the "previous ffn
             // pre"), built in pinned memory and copied in stream order: no heap vectors, no driver staging copy of a pageable
@@ -2978,18 +3161,10 @@ impl<'m> GpuModel<'m> {
         }
         // GPU1's work for the token is enqueued after GPU0's layer-0 attention (below): it cannot start before layer 0's
         // router publishes, and enqueueing it first (~0.15 ms of host calls) kept GPU0 idle at the token's start
-        let mut aux_pending = self.worker.is_some() && !self.skip_experts;
-        // Hybrid Dense-TP2 needs GPU1's attention work queued before layer 0 (and KV synced after prefill/restore).
-        if aux_pending && (self.tp2_active() || std::env::var("DSX_AUX_LATE").is_ok_and(|v| v == "0")) {
-            if self.tp2_active() {
-                let mut tp2 = self.tp2.take().unwrap();
-                let r = tp2.sync_kv_from_gpu0(&self.g, &self.aux[0].g, &self.layers, self.m);
-                self.tp2 = Some(tp2);
-                r?;
-            }
-            aux_pending = false;
-            self.enqueue_aux(1)?;
-            self.g.bind();
+        // Hybrid Dense-TP2 needs GPU1's attention work queued before layer 0 (and KV synced after prefill/restore): inline
+        // here when the aux-enqueue thread is off (DSX_ASYNC_AUX_ENQUEUE=0), else it was handed over above.
+        if !aux_async {
+            self.aux_early(&mut aux_pending)?;
         }
         // Engram rows on persistent threads (DSX_ENGRAM_PERSIST=1) or a helper thread while layer 0 (no engram) is
         // enqueued and runs
@@ -3117,6 +3292,9 @@ impl<'m> GpuModel<'m> {
         }
         // DSX_EVPROF: the head's end, in the last visit's layer (the loop adapter's last visit is not layer n - 1)
         self.ev(self.visit(self.n_visits() - 1).0, 15)?;
+        // the aux-enqueue thread reads `tp2` and `aux`, and `pos`, `seq_base` and `tp2.attn_seq` move next: its ~2.4 ms ran
+        // during the layer walk, so this normally returns at once (DSX_PROF: "host: aux enqueue join wait")
+        self.aux_join()?;
         self.pos += 1;
         self.seq_base += self.n_visits() as u32;
         if self.tp2_active() {

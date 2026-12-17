@@ -66,6 +66,106 @@ unsafe extern "C" {
     fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut u64) -> i32;
 }
 
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct SchedParam {
+    sched_priority: i32,
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn sched_getscheduler(pid: i32) -> i32;
+    fn sched_setscheduler(pid: i32, policy: i32, param: *const SchedParam) -> i32;
+    fn getpriority(which: i32, who: u32) -> i32;
+    fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+}
+
+/// the nice the spinning threads ask for when `DSX_NICE` is unset
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const DEFAULT_NICE: i32 = -5;
+
+/// `DSX_NICE`: an integer, clamped to -20..=19; unset or unparsable is `DEFAULT_NICE`
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux has the scheduler classes; kept everywhere so its test runs on any host
+fn parse_nice(v: Option<&str>) -> i32 {
+    v.and_then(|s| s.trim().parse::<i32>().ok()).map_or(DEFAULT_NICE, |n| n.clamp(-20, 19))
+}
+
+/// Make the calling thread a normal-priority one.
+///
+/// A process started over ssh on the Xeon box inherits SCHED_IDLE (nice 16) from sshd through ananicy-cpp, and so does every
+/// thread it spawns. A spin-barrier worker that any SCHED_OTHER task (btop, tailscaled) preempts then loses its CPU for
+/// 400-1000 ms, and the barrier makes every other worker wait for it: B=8 decode fell from ~70 to ~34 tok/s.
+/// SCHED_IDLE and SCHED_BATCH go back to SCHED_OTHER (an unprivileged thread may leave SCHED_IDLE while its nice is within
+/// RLIMIT_NICE), then the nice drops to `DSX_NICE` (default -5, 0 when that is refused). Without `DSX_NICE` a nice the caller
+/// already chose below the default is kept. Every step may be refused: the thread keeps what it has, and this never fails.
+/// Threads spawned afterwards inherit the result. Once per thread; the first change (or refusal) is logged once per process.
+#[cfg(target_os = "linux")]
+pub fn ensure_normal_priority() {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicBool;
+    thread_local! { static DONE: Cell<bool> = const { Cell::new(false) }; }
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if DONE.replace(true) {
+        return;
+    }
+    const SCHED_OTHER: i32 = 0;
+    const SCHED_BATCH: i32 = 3;
+    const SCHED_IDLE: i32 = 5;
+    const RESET_ON_FORK: i32 = 0x4000_0000;
+    const PRIO_PROCESS: i32 = 0;
+    let name = |p: i32| match p {
+        0 => "SCHED_OTHER",
+        1 => "SCHED_FIFO",
+        2 => "SCHED_RR",
+        3 => "SCHED_BATCH",
+        5 => "SCHED_IDLE",
+        _ => "SCHED_?",
+    };
+    unsafe {
+        let policy0 = sched_getscheduler(0);
+        if policy0 < 0 {
+            return;
+        }
+        let policy0 = policy0 & !RESET_ON_FORK;
+        let nice0 = getpriority(PRIO_PROCESS, 0);
+        let mut refused = None;
+        if matches!(policy0, SCHED_IDLE | SCHED_BATCH) {
+            let p = SchedParam { sched_priority: 0 };
+            if sched_setscheduler(0, SCHED_OTHER, &p) != 0 {
+                refused = Some(std::io::Error::last_os_error());
+            }
+        }
+        let env = std::env::var("DSX_NICE").ok();
+        let want = parse_nice(env.as_deref());
+        if (env.is_some() || nice0 > want) && setpriority(PRIO_PROCESS, 0, want) != 0 && want < 0 && nice0 > 0 {
+            let _ = setpriority(PRIO_PROCESS, 0, 0);
+        }
+        let policy1 = sched_getscheduler(0) & !RESET_ON_FORK;
+        let nice1 = getpriority(PRIO_PROCESS, 0);
+        let msg = if let Some(e) = refused {
+            Some(format!(
+                "stuck on {} (nice {nice1}): sched_setscheduler: {e}; a pool worker that any normal task preempts stalls every barrier (start from a normal-priority shell or raise RLIMIT_NICE)",
+                name(policy1)
+            ))
+        } else if matches!(policy0, SCHED_IDLE | SCHED_BATCH) {
+            Some(format!("rescued from {} (nice {nice0}) -> {} (nice {nice1})", name(policy0), name(policy1)))
+        } else if nice1 != nice0 {
+            Some(format!("{} nice {nice0} -> {nice1}", name(policy1)))
+        } else {
+            None
+        };
+        if let Some(m) = msg {
+            if !LOGGED.swap(true, Relaxed) {
+                eprintln!("cpu sched: {m}");
+            }
+        }
+    }
+}
+
+/// Only Linux has the scheduler classes this guards against.
+#[cfg(not(target_os = "linux"))]
+pub fn ensure_normal_priority() {}
+
 /// Pin the calling thread to one logical CPU.
 pub fn pin_to(cpu: usize) -> bool {
     pin_to_set(&[cpu])
@@ -354,6 +454,8 @@ impl Pool {
     /// worker `cpus.len()`, on whatever CPU it is on (the caller pins itself, off the workers' CPUs). `threads()`,
     /// `Ctx::n` and the barriers then count it.
     pub fn with_join(cpus: &[usize], spin: Duration, join: bool) -> Pool {
+        // the caller may join the job, and the workers inherit its scheduling class: a SCHED_IDLE spinner stalls every barrier
+        ensure_normal_priority();
         let n = cpus.len();
         assert!(n > 0);
         let sh = Arc::new(Shared {
@@ -416,6 +518,7 @@ impl Pool {
 }
 
 fn worker(sh: &Shared, id: usize, cpu: usize) {
+    ensure_normal_priority(); // a no-op when it inherited the caller's (already rescued) policy
     if !pin_to(cpu) {
         eprintln!("cpu pool: could not pin worker {id} to cpu {cpu}");
     }
@@ -465,9 +568,145 @@ impl Drop for Pool {
     }
 }
 
+type HelperJob = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+/// One persistent helper thread that runs one job at a time: `start` hands it a job and returns at once, `join` waits for
+/// that job and returns its result. The thread is pinned to `cpus` and made a normal-priority one before its first job; a
+/// panicking job is an error from `join`, not the end of the thread. Dropping the helper waits for the job in flight, then
+/// stops and joins the thread.
+pub struct Helper {
+    tx: Option<std::sync::mpsc::Sender<HelperJob>>,
+    done: std::sync::mpsc::Receiver<Result<(), String>>,
+    th: Option<JoinHandle<()>>,
+    in_flight: bool,
+}
+
+impl Helper {
+    /// An empty `cpus` leaves the thread where the OS puts it.
+    pub fn spawn(name: &str, cpus: &[usize]) -> std::io::Result<Helper> {
+        let (tx, rx) = std::sync::mpsc::channel::<HelperJob>();
+        let (dtx, done) = std::sync::mpsc::channel();
+        let cpus = cpus.to_vec();
+        let th = thread::Builder::new().name(name.to_string()).spawn(move || {
+            ensure_normal_priority();
+            if !cpus.is_empty() && !pin_to_set(&cpus) {
+                eprintln!("cpu helper: could not pin to {cpus:?}");
+            }
+            while let Ok(job) = rx.recv() {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).unwrap_or_else(|_| Err("the helper thread's job panicked".into()));
+                if dtx.send(r).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Helper { tx: Some(tx), done, th: Some(th), in_flight: false })
+    }
+
+    /// Start `job`. An error when the previous job has not been `join`ed, or the thread is gone.
+    pub fn start(&mut self, job: impl FnOnce() -> Result<(), String> + Send + 'static) -> Result<(), String> {
+        if self.in_flight {
+            return Err("the helper's previous job is still in flight".into());
+        }
+        self.tx.as_ref().ok_or("the helper is stopped")?.send(Box::new(job)).map_err(|_| "the helper thread died")?;
+        self.in_flight = true;
+        Ok(())
+    }
+
+    /// Wait for the job in flight and return its result; `Ok` at once when there is none.
+    pub fn join(&mut self) -> Result<(), String> {
+        if !std::mem::take(&mut self.in_flight) {
+            return Ok(());
+        }
+        self.done.recv().unwrap_or_else(|_| Err("the helper thread died".into()))
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let _ = self.join();
+        self.tx = None; // the thread's recv fails and it returns
+        if let Some(h) = self.th.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_runs_one_job_per_start_in_order_and_join_returns_its_result() {
+        let mut h = Helper::spawn("test-helper", &[]).unwrap();
+        assert_eq!(h.join(), Ok(()), "nothing in flight: join returns at once");
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for i in 0..50 {
+            let job_log = log.clone();
+            h.start(move || {
+                job_log.lock().unwrap().push(i);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(h.join(), Ok(()));
+            assert_eq!(log.lock().unwrap().len(), i + 1, "join returns after the job ran");
+        }
+        assert_eq!(*log.lock().unwrap(), (0..50).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn helper_reports_errors_and_panics_and_stays_usable() {
+        let mut h = Helper::spawn("test-helper", &[]).unwrap();
+        h.start(|| Err("enqueue failed".into())).unwrap();
+        assert_eq!(h.join(), Err("enqueue failed".to_string()));
+        h.start(|| panic!("boom")).unwrap();
+        assert!(h.join().unwrap_err().contains("panicked"));
+        let ran = Arc::new(AtomicBool::new(false));
+        let r = ran.clone();
+        h.start(move || {
+            r.store(true, SeqCst);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(h.join(), Ok(()));
+        assert!(ran.load(SeqCst), "a failed job does not end the thread");
+    }
+
+    #[test]
+    fn helper_refuses_a_second_start_before_join() {
+        let mut h = Helper::spawn("test-helper", &[]).unwrap();
+        let gate = Arc::new(AtomicBool::new(false));
+        let g = gate.clone();
+        h.start(move || {
+            while !g.load(SeqCst) {
+                thread::yield_now();
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(h.start(|| Ok(())).is_err(), "one job at a time");
+        gate.store(true, SeqCst);
+        assert_eq!(h.join(), Ok(()));
+        assert!(h.start(|| Ok(())).is_ok(), "free again after join");
+        assert_eq!(h.join(), Ok(()));
+    }
+
+    #[test]
+    fn dropping_a_helper_waits_for_the_job_in_flight_and_ends_the_thread() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let probe = Arc::new(());
+        let (r, p) = (ran.clone(), probe.clone());
+        let mut h = Helper::spawn("test-helper", &[]).unwrap();
+        h.start(move || {
+            thread::sleep(Duration::from_millis(60));
+            r.store(true, SeqCst);
+            drop(p);
+            Ok(())
+        })
+        .unwrap();
+        drop(h); // never joined
+        assert!(ran.load(SeqCst), "drop returned before the job finished");
+        assert_eq!(Arc::strong_count(&probe), 1, "the job's captures are gone: nothing is still running or queued");
+    }
 
     #[test]
     fn topology_reference_layout_unchanged() {
@@ -583,6 +822,35 @@ mod tests {
         let mut t = Topology::for_cpus(&(0..20).collect::<Vec<_>>());
         t.give_helpers_unused_pool_cpus(8); // reference layout: unchanged
         assert_eq!(t.aux, AUX_CPUS.to_vec());
+    }
+
+    #[test]
+    fn dsx_nice_parses_clamps_and_falls_back() {
+        assert_eq!(parse_nice(None), -5);
+        assert_eq!(parse_nice(Some("")), -5);
+        assert_eq!(parse_nice(Some("abc")), -5);
+        assert_eq!(parse_nice(Some("3")), 3);
+        assert_eq!(parse_nice(Some(" -2\n")), -2);
+        assert_eq!(parse_nice(Some("0")), 0);
+        assert_eq!(parse_nice(Some("99")), 19);
+        assert_eq!(parse_nice(Some("-99")), -20);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sched_idle_thread_ends_on_sched_other_or_stays_idle_and_never_fails() {
+        // rescued on a box with RLIMIT_NICE headroom, refused (and still IDLE) without it; never anything else
+        thread::spawn(|| unsafe {
+            let p = SchedParam { sched_priority: 0 };
+            assert_eq!(sched_setscheduler(0, 5, &p), 0, "a thread may always move itself to SCHED_IDLE");
+            ensure_normal_priority();
+            let after = sched_getscheduler(0) & !0x4000_0000;
+            assert!(after == 0 || after == 5, "policy {after}");
+            ensure_normal_priority(); // once per thread: the second call changes nothing
+            assert_eq!(sched_getscheduler(0) & !0x4000_0000, after);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

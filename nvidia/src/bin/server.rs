@@ -123,8 +123,14 @@ struct Cli {
     parallel: usize,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Rescue SCHED_IDLE (ssh -> ananicy-cpp) before the runtime spawns its workers: a thread inherits its creator's
+    // policy and nice, so the main thread must be normal first or all 40 tokio workers stay SCHED_IDLE.
+    dsx::cpu::pool::ensure_normal_priority();
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run())
+}
+
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
