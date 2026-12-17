@@ -1744,9 +1744,26 @@ impl Background {
         save(&self.state, &self.id, &self.files, self.tier.nl, self.tier.ne, &self.saved, stats).is_ok()
     }
 
+    /// Fold the picks counted since the last call (`last`, `last_d` are the counters then) into the learned usage;
+    /// whether there were any.
+    fn fold_new(&mut self, last: &mut Vec<u32>, last_d: &mut Vec<u32>) -> bool {
+        let now = self.tier.snapshot_picks();
+        let delta: Vec<u32> = now.iter().zip(last.iter()).map(|(a, b)| a.wrapping_sub(*b)).collect();
+        *last = now;
+        let now_d = self.tier.snapshot_deferred();
+        let delta_d: Vec<u32> = now_d.iter().zip(last_d.iter()).map(|(a, b)| a.wrapping_sub(*b)).collect();
+        *last_d = now_d;
+        let any = delta.iter().any(|&d| d > 0);
+        if any {
+            self.saved.learned.fold(&delta, &delta_d, self.top_k, self.tier.nl);
+        }
+        any
+    }
+
     /// The loop, every 200 ms: prefetch run-time moves; every 10 s fold usage; while idle (a 2 s pause) warm the page
     /// cache and extend the SSD buffer; every 2 min save (busy or not), every 10 min log the figures. Ends, with a
-    /// last save, when the tier is stopped (the model is dropped).
+    /// last fold and save, when the tier is stopped (the model is dropped): a run shorter than one fold tick (a short
+    /// `gen`) would otherwise leave nothing learned.
     pub fn run(mut self, m: &'static dyn ExpertBytes) {
         let mut last = self.tier.snapshot_picks();
         let mut last_d = self.tier.snapshot_deferred();
@@ -1759,16 +1776,7 @@ impl Background {
             std::thread::sleep(std::time::Duration::from_millis(TICK_MS));
             if last_fold.elapsed().as_secs() >= FOLD_EVERY_SECS {
                 last_fold = std::time::Instant::now();
-                let now = self.tier.snapshot_picks();
-                let delta: Vec<u32> = now.iter().zip(&last).map(|(a, b)| a.wrapping_sub(*b)).collect();
-                last = now;
-                let now_d = self.tier.snapshot_deferred();
-                let delta_d: Vec<u32> = now_d.iter().zip(&last_d).map(|(a, b)| a.wrapping_sub(*b)).collect();
-                last_d = now_d;
-                if delta.iter().any(|&d| d > 0) {
-                    self.saved.learned.fold(&delta, &delta_d, self.top_k, self.tier.nl);
-                    dirty = true;
-                }
+                dirty |= self.fold_new(&mut last, &mut last_d);
             }
             st.moves_planned += self.prefetch_moves(m) as u64;
             if last_rewarm.elapsed().as_secs() >= REWARM_SECS {
@@ -1793,6 +1801,7 @@ impl Background {
                 last_report = std::time::Instant::now();
             }
         }
+        self.fold_new(&mut last, &mut last_d);
         let _ = self.save_now(&st);
     }
 }
@@ -2239,6 +2248,53 @@ mod tests {
             let b = &self.0[l * 4 + e];
             [&b[..100], &b[100..300], &b[300..]]
         }
+    }
+
+    /// A run shorter than one fold tick (`FOLD_EVERY_SECS`) must still save what it learned. A 64-token `gen` decodes in
+    /// ~4 s, so without a fold at stop its picks never reached the state file and the next start placed from nothing.
+    #[test]
+    fn a_run_shorter_than_a_fold_tick_saves_its_picks_when_stopped() {
+        let tier: &'static Tier = Box::leak(Box::new(Tier::new(2, 4)));
+        let fake: &'static Fake = Box::leak(Box::new(Fake((0..8).map(|i| vec![i as u8; 4300]).collect())));
+        let path = std::env::temp_dir().join(format!("dsx-tier-stop-fold-{}.json", std::process::id()));
+        let bg = Background { tier, state: path.clone(), id: "i".into(), files: vec![], top_k: 2, saved: Saved::new(8), model_disk: None, model_read_mb_s: None, slow_media: false, warm: false };
+        let h = std::thread::spawn(move || bg.run(fake));
+        // decode picks over 0.3 s: the thread takes its baseline at its start, so most of them land after it; all of them
+        // sit far inside the first 10 s tick
+        for _ in 0..30 {
+            tier.note_picks(0, &[1, 3], 2, None);
+            tier.note_picks(1, &[1, 2], 2, None);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        tier.stop();
+        h.join().unwrap();
+        let loaded = load(&path, "i", 2, 4);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(prev_path(&path));
+        let s = loaded.expect("the state is saved when the thread stops");
+        assert!(s.learned.tokens > 0.0, "the picks of a short run were dropped: {} learned tokens", s.learned.tokens);
+        // layer 0 picked experts 1 and 3, layer 1 experts 1 and 2 (score index = layer * 4 + expert)
+        assert!(s.learned.score[1] > 0.0 && s.learned.score[3] > 0.0 && s.learned.score[4 + 1] > 0.0 && s.learned.score[4 + 2] > 0.0);
+        assert_eq!(s.learned.score[0], 0.0, "an expert nobody picked stays at zero");
+    }
+
+    /// With no picks at all (a start that decodes nothing) the stop leaves the state as it was: nothing learned, nothing
+    /// invented, and the saved file still loads (`--tier-reset` and cold starts stay deterministic).
+    #[test]
+    fn stopping_without_picks_saves_a_state_with_no_learning() {
+        let tier: &'static Tier = Box::leak(Box::new(Tier::new(2, 4)));
+        let fake: &'static Fake = Box::leak(Box::new(Fake((0..8).map(|i| vec![i as u8; 4300]).collect())));
+        let path = std::env::temp_dir().join(format!("dsx-tier-stop-empty-{}.json", std::process::id()));
+        let bg = Background { tier, state: path.clone(), id: "i".into(), files: vec![], top_k: 2, saved: Saved::new(8), model_disk: None, model_read_mb_s: None, slow_media: false, warm: false };
+        let h = std::thread::spawn(move || bg.run(fake));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        tier.stop();
+        h.join().unwrap();
+        let loaded = load(&path, "i", 2, 4);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(prev_path(&path));
+        let s = loaded.expect("the state is saved when the thread stops");
+        assert_eq!((s.learned.tokens, s.learned.score), (0.0, vec![0.0; 8]));
     }
 
     #[test]
