@@ -103,13 +103,54 @@ fn layer_rate(moe: &mut CpuMoe, ew: &[ExpertW], t: usize, passes: usize, rng: &m
     (bytes as f64 / dt / 1e9, dt / (passes * groups) as f64 * 1e3)
 }
 
+/// The pool's CPUs for `n` threads. Up to 20 threads: CPUs 0..n (physical cores first on a 20C/40T Xeon, whose SMT
+/// siblings are CPU + 20; on the i7-12700K layout the first 16 are the P-cores' two threads each). 36 threads on a Xeon:
+/// the production pool's 18 physical cores (0..18) plus their SMT siblings (20..38), leaving cores 18 and 19 to the
+/// GPU-issue and coordinator threads. Anything else above 20: CPUs 0..n.
 fn cpus(n: usize) -> Vec<usize> {
+    // CPUB_CPUS=0-15,18,19 pins the pool to exactly those CPUs, whatever `n` is (core-layout experiments)
+    if let Ok(list) = std::env::var("CPUB_CPUS") {
+        let v: Vec<usize> = list
+            .split(',')
+            .flat_map(|p| match p.trim().split_once('-') {
+                Some((a, b)) => (a.parse().unwrap_or(0)..=b.parse().unwrap_or(0)).collect::<Vec<_>>(),
+                None => p.trim().parse().into_iter().collect(),
+            })
+            .collect();
+        if !v.is_empty() {
+            return v;
+        }
+    }
     match n {
         1 => vec![0],
         8 => (0..8).map(|c| 2 * c).collect(), // one thread per P-core
         14 => (0..14).collect(),
+        36 if all_cpus().len() >= 40 => (0..18).chain(20..38).collect(),
         _ => (0..n).collect(),
     }
+}
+
+/// The CPUs this process may run on, read once, before the first `pin_to`: after it the thread's own affinity is one CPU.
+fn all_cpus() -> &'static [usize] {
+    static ALL: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    ALL.get_or_init(dsx::cpu::pool::allowed_cpus)
+}
+
+/// A CPU for the spinning caller outside the pool's `cpus` (the highest allowed one that is free), so it never
+/// time-slices with a worker (a spinner sharing a CPU with a pool thread stalls every barrier for a scheduler
+/// timeslice: throughput halves). With every CPU in the pool it shares the last one.
+fn caller_cpu(pool: &[usize]) -> usize {
+    let allowed = all_cpus();
+    allowed.iter().rev().copied().find(|c| !pool.contains(c)).unwrap_or(allowed[allowed.len() - 1])
+}
+
+/// thread counts of the RAM-streamed sweep: CPUB_THREADS_LIST=1,8,16 overrides; the default spans one thread, the
+/// Xeon's physical cores (18 = the pool, 20 = every core) and its SMT siblings (36 = pool + siblings, 40 = every CPU)
+fn thread_list() -> Vec<usize> {
+    std::env::var("CPUB_THREADS_LIST")
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![1, 8, 16, 18, 20, 36, 40])
 }
 
 fn t16_ex(gu: GType, dn: GType, rng: &mut Rng) -> Ex {
@@ -307,7 +348,68 @@ fn small_bench(nexp: usize, rng: &mut Rng) {
     println!("RAM read, {th} threads: {best:.1} GB/s (best of 5, 1 GB)");
 }
 
+/// `cpubench ab`: IQ2_XXS, the original kernel forced for every T (old) against the default dispatch (new: `rows_iq2_xxs_v2`
+/// for the token counts where it is faster, the original elsewhere), alternating in this process so that both see the
+/// same machine (a shared box's load comes and goes; only the best of many interleaved slices is reported, as load can
+/// only slow a slice down). First one thread on CPUB_CPU with the rows in L2 for T = 1..8, then the pool of each
+/// CPUB_THREADS_LIST entry streaming 64 experts from RAM (6-expert calls, T = 1..8). CPUB_ROUNDS (default 12) slices.
+fn ab_bench(rng: &mut Rng) {
+    use dsx::cpu::qdot::set_iq2xxs_kernel;
+    use GType::Iq2Xxs;
+    let rounds: usize = std::env::var("CPUB_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+    let cpu: usize = std::env::var("CPUB_CPU").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    dsx::cpu::pool::pin_to(cpu);
+    println!("IQ2_XXS in-cache, 1 thread on CPU {cpu}, 64 rows x {DIM}, best of {} interleaved slices each", 4 * rounds);
+    let rows = rand_rows(Iq2Xxs, 64, DIM, rng);
+    println!("{:>3} {:>10} {:>10} {:>7}", "T", "old GB/s", "new GB/s", "new/old");
+    let skip_in_cache = std::env::var("CPUB_SKIP_INCACHE").is_ok_and(|v| v == "1");
+    for t in (1..=8usize).filter(|_| !skip_in_cache) {
+        let x: Vec<f32> = (0..t * DIM).map(|_| rng.normal()).collect();
+        let act = QAct::new(&x, t, DIM, &[Iq2Xxs]);
+        let mut out = vec![0f32; t * 64];
+        let mut best = [0f64; 2];
+        for s in 0..4 * rounds {
+            let old = s % 2 == 0;
+            set_iq2xxs_kernel(if old { Some(false) } else { None });
+            let reps = 150;
+            let t0 = Instant::now();
+            for _ in 0..reps {
+                dot_rows(Iq2Xxs, &rows, DIM, &act, &mut out);
+            }
+            let g = (rows.len() * reps) as f64 / t0.elapsed().as_secs_f64() / 1e9;
+            best[old as usize] = best[old as usize].max(g);
+        }
+        println!("{t:>3} {:>10.2} {:>10.2} {:>6.2}x", best[1], best[0], best[0] / best[1]);
+    }
+    println!("\nIQ2_XXS streamed from RAM, 64 experts, 6-expert calls, best of {rounds} interleaved passes each");
+    println!("{:>7} {:>3} {:>10} {:>10} {:>7}", "threads", "T", "old GB/s", "new GB/s", "new/old");
+    let exs = make(&[(Iq2Xxs, Iq2Xxs)], 64, rng);
+    let ew = views(&exs);
+    let passes: usize = std::env::var("CPUB_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    for th in thread_list() {
+        let pool_cpus = cpus(th);
+        dsx::cpu::pool::pin_to(caller_cpu(&pool_cpus));
+        let mut moe = CpuMoe::new(Pool::new(&pool_cpus, Duration::from_millis(5)));
+        for t in 1..=8usize {
+            let mut best = [0f64; 2];
+            for _ in 0..rounds {
+                for old in [true, false] {
+                    set_iq2xxs_kernel(if old { Some(false) } else { None });
+                    let (g, _) = layer_rate(&mut moe, &ew, t, passes, rng);
+                    best[old as usize] = best[old as usize].max(g);
+                }
+            }
+            println!("{th:>7} {t:>3} {:>10.1} {:>10.1} {:>6.2}x", best[1], best[0], best[0] / best[1]);
+        }
+    }
+}
+
 fn main() {
+    all_cpus(); // before anything pins this thread
+    if std::env::args().any(|a| a == "ab") {
+        ab_bench(&mut Rng(0x2545f4914f6cdd1d));
+        return;
+    }
     if std::env::args().any(|a| a == "small") {
         small_bench(if std::env::args().any(|a| a == "quick") { 24 } else { 64 }, &mut Rng(0x2545f4914f6cdd1d));
         return;
@@ -345,13 +447,17 @@ fn main() {
         return;
     }
 
-    // in-cache single-thread kernel rate on a P-core: the compute ceiling per thread
-    dsx::cpu::pool::pin_to(0);
-    println!("in-cache kernel rate, 1 thread on a P-core (64 rows x 5120, L2-resident)");
-    for ty in [Q2_0, Ptq1_0, Q3K, Q8_0, Iq2Xxs, Iq2Xs, Iq2S, Iq1S] {
+    // in-cache single-thread kernel rate on a P-core: the compute ceiling per thread (CPUB_CPU picks the CPU, default
+    // 0: on a shared box choose one whose SMT sibling is idle too)
+    let in_cache_cpu: usize = std::env::var("CPUB_CPU").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    dsx::cpu::pool::pin_to(in_cache_cpu);
+    println!("in-cache kernel rate, 1 thread on CPU {in_cache_cpu} (64 rows x 5120, L2-resident)");
+    // CPUB_SKIP_INCACHE=1: go straight to the RAM-streamed sweep (repeated sweeps of one thread count)
+    let skip_in_cache = std::env::var("CPUB_SKIP_INCACHE").is_ok_and(|v| v == "1");
+    for ty in [Q2_0, Ptq1_0, Q3K, Q8_0, Iq2Xxs, Iq2Xs, Iq2S, Iq1S].into_iter().filter(|_| !skip_in_cache) {
         let rows = rand_rows(ty, 64, DIM, &mut rng);
         let mut line = format!("  {ty:?}:");
-        for t in [1usize, 6] {
+        for t in [1usize, 2, 4, 6, 8] {
             let x: Vec<f32> = (0..t * DIM).map(|_| rng.normal()).collect();
             let act = QAct::new(&x, t, DIM, &[ty]);
             let mut out = vec![0f32; t * 64];
@@ -383,8 +489,10 @@ fn main() {
         let n = if ty == Q8_0 { nexp.min(24) } else { nexp };
         let exs = make(&[(ty, ty)], n, &mut rng);
         let ew = views(&exs);
-        for th in [1usize, 8, 16] {
-            let mut moe = CpuMoe::new(Pool::new(&cpus(th), Duration::from_millis(5)));
+        for th in thread_list() {
+            let pool_cpus = cpus(th);
+            dsx::cpu::pool::pin_to(caller_cpu(&pool_cpus)); // the caller spins while workers run: off the pool's CPUs
+            let mut moe = CpuMoe::new(Pool::new(&pool_cpus, Duration::from_millis(5)));
             let passes = if th == 1 { 1 } else { 3 };
             let (a, am) = layer_rate(&mut moe, &ew, 1, passes, &mut rng);
             let (b, bm) = layer_rate(&mut moe, &ew, 6, passes, &mut rng);

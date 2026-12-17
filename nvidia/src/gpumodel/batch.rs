@@ -21,7 +21,7 @@
 
 use anyhow::{Result, anyhow, ensure};
 
-use super::{ATTN_SPLITS, GpuModel};
+use super::{GpuModel, RowResidual};
 use crate::gguf::GType;
 use crate::gpu::{Arg, Buf, HostBuf};
 use crate::handoff::MAXT;
@@ -141,7 +141,9 @@ pub struct BatchScratch {
     o: Buf,       // [MAXT][nh * hd] f32
     r: Buf,       // [MAXT][o_groups * o_lora] f32
     mix_a: Buf,   // [MAXT][24] f32
-    mix_f: Buf,   // [MAXT][24] f32
+    /// [2][MAXT][24] f32: layer `li`'s ffn mixes are half `li % 2` (`mix_f(li)`), so the previous layer's, whose post weights
+    /// DSX_DEFER's deferred CPU experts need one layer later, are intact in the other half
+    mix_f: Buf,
     pos: Buf,     // [MAXT] i32
     tokp: Buf,    // [MAXT][256] i32
     eng_in: Buf,  // [MAXT][(ngram - 1) * heads * edim] f32
@@ -154,6 +156,12 @@ pub struct BatchScratch {
     n_h: usize,
     /// pinned: every Engram layer's rows for the active streams, [engram layer][stream][(ngram - 1) * heads * edim] f32
     eng_host: HostBuf,
+}
+
+/// DSX_BATCH_PROF=1: one line per batched decode step (wall time, CPU worker busy / wait, picks, expert reads)
+fn batch_prof() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var("DSX_BATCH_PROF").is_ok_and(|v| v == "1"))
 }
 
 /// Splits of the 16K-long hyper-connection dots: the single-token decode's `hc_mixes` uses 8, and so must every batch row
@@ -185,7 +193,7 @@ impl BatchScratch {
             o: fz(MAXT * c.n_heads * c.head_dim)?,
             r: fz(MAXT * c.o_groups * c.o_lora)?,
             mix_a: fz(MAXT * 24)?,
-            mix_f: fz(MAXT * 24)?,
+            mix_f: fz(2 * MAXT * 24)?,
             pos: fz(MAXT)?,
             tokp: fz(MAXT * 256)?,
             eng_in: fz(MAXT * eng_per.max(1))?,
@@ -196,6 +204,13 @@ impl BatchScratch {
             n_h: MAXT * c.hc * c.dim,
             eng_host: HostBuf::new(4 * MAXT * c.engram_layers.len() * eng_per.max(1))?,
         })
+    }
+
+    /// Layer `li`'s ffn mixes ([MAXT][24] f32). The attention half of layer `li` collapses its input with the previous
+    /// layer's ffn mixes, `mix_f(li + 1)` (for layer 0, the initial pre-mix staged by the step); the final head norm reads
+    /// `mix_f(n_layers - 1)`.
+    fn mix_f(&self, li: usize) -> u64 {
+        self.mix_f.ptr + ((li % 2) * MAXT * 24 * 4) as u64
     }
 
     /// The staging views. `decode_batch_step` holds `&mut GpuModel`, so one step at a time uses them, and the GPU's reads
@@ -244,9 +259,20 @@ impl RowGather {
         RowGather { done, th: Some(th) }
     }
 
-    /// Rows of layer `eidx` for all streams: each is a random 264-byte read from the mmapped table, dealt over 8 plain
-    /// threads (not rayon: its pool shares cores with the spinning CPU-expert workers; uncached rows are NVMe reads, so
-    /// the parallelism is what hides them behind the layers before the first Engram layer)
+    /// helper threads per layer: one per helper CPU, between 2 and 4 (`DSX_ROWGATHER_THREADS` overrides). They are pinned
+    /// to the helper CPUs, so more of them than CPUs only time-slice there; they never touch the expert pool's cores,
+    /// whose barriers a stray thread stalls. The knob is for cold Engram tables: a page fault waiting on NVMe holds no
+    /// CPU, so more threads keep more reads in flight.
+    fn threads() -> usize {
+        std::env::var("DSX_ROWGATHER_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or_else(|| crate::cpu::pool::topology().aux.len().clamp(2, 4), |n| n.clamp(1, 16))
+    }
+
+    /// Rows of layer `eidx` for all streams: each is a random 264-byte read from the mmapped table, dealt over `threads()`
+    /// plain threads (not rayon: its pool shares cores with the spinning CPU-expert workers; uncached rows are NVMe reads,
+    /// so the parallelism is what hides them behind the layers before the first Engram layer)
     fn layer(m: &Model, tails: &[Vec<i64>], eidx: usize, out: &mut [f32]) -> Result<()> {
         let c = &m.cfg;
         let Some(tabs) = m.engram.as_ref() else { return Ok(()) };
@@ -255,11 +281,12 @@ impl RowGather {
         let tab = tabs.layer(eidx, ed)?;
         let tab = &tab;
         let base = eidx * tails.len() * row_floats;
-        let mut groups: Vec<Vec<(usize, &mut [f32])>> = (0..8).map(|_| vec![]).collect();
+        let nt = Self::threads();
+        let mut groups: Vec<Vec<(usize, &mut [f32])>> = (0..nt).map(|_| vec![]).collect();
         let mut i = 0;
         for (tail, dst) in tails.iter().zip(out[base..base + tails.len() * row_floats].chunks_mut(row_floats)) {
             for (&rid, o) in m.engram_hashes_for(tail, eidx).iter().zip(dst.chunks_mut(ed)) {
-                groups[i % 8].push((rid as usize, o));
+                groups[i % nt].push((rid as usize, o));
                 i += 1;
             }
         }
@@ -290,6 +317,20 @@ impl Drop for RowGather {
     }
 }
 
+/// Pin the calling thread to the GPU-issue CPU (`topology().main`), once per thread. `GpuModel::new` does it for the thread
+/// that builds a GGUF model, which is the one `bench-batch` and the server's engine thread step it on; this covers a model
+/// stepped from any other thread or loaded from another source, which would otherwise float over the CPU expert pool's
+/// cores and stall its barriers. `topology()` is read first: its first use must come before any thread pins itself.
+fn pin_issue_thread() {
+    thread_local!(static PINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if !PINNED.with(|p| p.replace(true)) {
+        let main = crate::cpu::pool::topology().main;
+        if !crate::cpu::pool::pin_to(main) {
+            eprintln!("batch: could not pin the stepping thread to cpu {main}");
+        }
+    }
+}
+
 impl GpuModel<'_> {
     /// O(1) zero-copy swap of GPU0's active KV/sequence state with `slot`.
     pub fn swap_slot(&mut self, slot: &mut KvSlot) {
@@ -314,7 +355,8 @@ impl GpuModel<'_> {
 
     /// Prefill one chunk of prompt tokens into `slot` via O(1) zero-copy swap.
     pub fn prefill_slot_chunk(&mut self, slot: &mut KvSlot, tokens: &[u32], last: bool) -> Result<Option<Vec<f32>>> {
-        let pb = self.pb.take().ok_or_else(|| anyhow::anyhow!("prefill buffers not allocated"))?;
+        pin_issue_thread();
+        let pb =self.pb.take().ok_or_else(|| anyhow::anyhow!("prefill buffers not allocated"))?;
         self.swap_slot(slot);
         let res = self.prefill_chunk(&pb, tokens, last);
         self.swap_slot(slot);
@@ -328,9 +370,13 @@ impl GpuModel<'_> {
     /// * When `2 <= B <= 8`, batches all dense projections, shared experts, and routed MoE (`moe_fast_t`) across all
     ///   `B` streams so weights are read once per step.
     ///
-    /// `DSX_DEFER` only applies to `B == 1` (the CPU worker defers a single token's experts, `moe_fast_t` likewise), so a
-    /// stream's output differs between `B == 1` and `B >= 2` when it is set; leave it unset for exact parity
-    /// (`DSX_DEFER=0` means "defer every CPU expert", not "off"). `DSX_DUMP=dir` writes row 0's residual after each layer
+    /// `DSX_DEFER=R` applies to every row: the CPU experts a row's router ranked R or lower enter that row's residual one
+    /// layer later (`moe_fast_rows`), so GPU0 runs the next layer's attention, dense half and own experts while the CPU
+    /// still computes them; the last layer waits for all of them before the head. Row i is split like the single-token
+    /// `step` of its stream, but the bit-exact parity above is only for DSX_DEFER unset (then nothing is deferred and the
+    /// CPU worker's `defer_on` flag stays 0; `DSX_DEFER=0` means "defer every CPU expert", not "off").
+    /// `DSX_BATCH_PROF=1` prints each step's wall time and the CPU worker's busy / wait time, picks and expert reads.
+    /// `DSX_DUMP=dir` writes row 0's residual after each layer
     /// (positions < 4, `bat{row}_p{pos}_l{layer}.bin`, next to the native step's `gpu_*` files).
     pub fn decode_batch_step(
         &mut self,
@@ -341,6 +387,7 @@ impl GpuModel<'_> {
     ) -> Result<Vec<Vec<f32>>> {
         let b = active.len();
         ensure!(b >= 1 && b <= MAXT && tokens.len() == b, "decode_batch_step: invalid batch size {b}");
+        pin_issue_thread();
         if b == 1 {
             let si = active[0];
             self.swap_slot(&mut slots[si]);
@@ -350,6 +397,7 @@ impl GpuModel<'_> {
         }
 
         ensure!(self.worker.is_some() && !self.skip_experts, "decode_batch_step requires the CPU/aux handoff worker");
+        let (t_step, cpu0) = (std::time::Instant::now(), self.cpu_stats());
         self.adapt_flush()?;
         self.mark_tp2_kv_dirty();
         let m = self.m;
@@ -389,7 +437,7 @@ impl GpuModel<'_> {
             tp[w + 1] = ((t + 1) / 2) as i32;
         }
         self.g.htod(scratch.h.ptr, &st.h[..b * hc * d])?;
-        self.g.htod(scratch.mix_f.ptr, &st.pre[..b * 24])?;
+        self.g.htod(scratch.mix_f(1), &st.pre[..b * 24])?; // the "previous layer's" mixes for layer 0's attention collapse
         self.g.htod(scratch.pos.ptr, &st.pos[..b])?;
         self.g.htod(scratch.tokp.ptr, &st.tokp[..b * 256])?;
 
@@ -438,7 +486,7 @@ impl GpuModel<'_> {
             {
                 let l = &self.layers[li];
                 self.hc_mixes_dec(scratch, &l.hc_attn, scratch.mix_a.ptr, b)?;
-                self.g.launch(self.k["hc_pre"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.mix_f.ptr), Arg::I(0), Arg::P(scratch.x.ptr), Arg::I(d as i32)])?;
+                self.g.launch(self.k["hc_pre"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.mix_f(li + 1)), Arg::I(0), Arg::P(scratch.x.ptr), Arg::I(d as i32)])?;
                 self.rms_rows(scratch.x.ptr, &l.attn_norm, scratch.x.ptr, d, b, true)?;
             }
 
@@ -515,8 +563,7 @@ impl GpuModel<'_> {
 
                 let l = &self.layers[li];
                 let comp_ptr = if n_comp_rows > 0 { sl.layers[sl.comp_src].comp_cache.as_ref().unwrap().ptr } else { 0 };
-                let s = (w + n_comp_rows).div_ceil(32);
-                ensure!(s <= ATTN_SPLITS, "batch attention over {} rows exceeds {ATTN_SPLITS} tiles", w + n_comp_rows);
+                let s = self.attn_splits(hd, w + n_comp_rows)?;
                 self.g.launch(
                     self.k[tile_k],
                     (1, (nh / 16) as u32, s as u32),
@@ -574,11 +621,14 @@ impl GpuModel<'_> {
             {
                 let l = &self.layers[li];
                 self.g.launch(self.k["hc_pre"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.mix_a.ptr), Arg::I(0), Arg::P(scratch.x.ptr), Arg::I(d as i32)])?;
-                self.hc_mixes_dec(scratch, &l.hc_ffn, scratch.mix_f.ptr, b)?;
+                self.hc_mixes_dec(scratch, &l.hc_ffn, scratch.mix_f(li), b)?;
                 self.rms_rows(scratch.x.ptr, &l.ffn_norm, scratch.x.ptr, d, b, true)?;
             }
-            self.moe_fast_t(li, scratch.x.ptr, scratch.a.ptr, b)?;
-            self.g.launch(self.k["hc_post"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.a.ptr), Arg::P(scratch.mix_f.ptr), Arg::I(d as i32)])?;
+            // DSX_DEFER: each row's low-ranked CPU experts enter its residual in the next layer, with this layer's post
+            // weights (`mix_f(li)`, read there as `prev_mix`); the last layer waits for all of them inside this call, so
+            // every row's residual is complete before the head. Unset, the call is exact.
+            self.moe_fast_rows(li, scratch.x.ptr, scratch.a.ptr, b, Some(RowResidual { h: scratch.h.ptr, prev_mix: scratch.mix_f(li + 1) }))?;
+            self.g.launch(self.k["hc_post"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.a.ptr), Arg::P(scratch.mix_f(li)), Arg::I(d as i32)])?;
             if dump {
                 // same files as the native step (`gpu_p{pos}_l{li}.bin`), tag `bat{row}`: each row's residual after the layer
                 let hv: Vec<f32> = self.g.download(scratch.h.ptr, b * hc * d)?;
@@ -590,12 +640,25 @@ impl GpuModel<'_> {
         (self.cur_visit, self.cur_pass, self.cur_lora) = (0, 0, None);
 
         // 4. Batched out_norm + head logits across all B streams (head read ONCE!).
-        self.g.launch(self.k["hc_pre"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.mix_f.ptr), Arg::I(0), Arg::P(scratch.x.ptr), Arg::I(d as i32)])?;
+        self.g.launch(self.k["hc_pre"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.mix_f(c.n_layers - 1)), Arg::I(0), Arg::P(scratch.x.ptr), Arg::I(d as i32)])?;
         self.rms_rows(scratch.x.ptr, &self.out_norm, scratch.x.ptr, d, b, false)?;
         self.gemv_t(&self.head, scratch.x.ptr, scratch.logits.ptr, b)?;
         // the step's only host sync (it also completes every async copy out of the pinned staging above)
         let all: Vec<f32> = self.g.download(scratch.logits.ptr, b * c.vocab)?;
         drop(gather);
+        if batch_prof() {
+            let (ms, cs) = (t_step.elapsed().as_secs_f64() * 1e3, self.cpu_stats().since(&cpu0));
+            let busy = cs.busy_ns as f64 * 1e-6;
+            eprintln!(
+                "batch step B={b}: {ms:.1} ms, CPU busy {busy:.1} ms ({:.0}%) wait {:.1} ms, picks {} (CPU {}), CPU expert reads {}, DSX_DEFER {}",
+                100.0 * busy / ms.max(1e-9),
+                cs.idle_ns as f64 * 1e-6,
+                cs.picks,
+                cs.cpu_picks,
+                cs.unique,
+                crate::handoff::defer().map_or("off".to_string(), |r| r.to_string())
+            );
+        }
 
         for &si in active {
             slots[si].pos += 1;

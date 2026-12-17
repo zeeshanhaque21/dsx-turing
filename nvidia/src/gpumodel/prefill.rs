@@ -58,6 +58,32 @@ fn index_tc() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("DSX_INDEX_TC").is_ok_and(|v| v == "0"))
 }
+/// Fused IQ2_XXS prefill expert GEMM on f16 tensor cores (iq2xxs_gemm_hmma75_*, turing_custom.cuh): reads the raw expert
+/// bytes once instead of expanding them to f16 (dequant_f16_iq8) for cuBLAS. On by default on sm_75; DSX_PREFILL_HMMA=0
+/// keeps dequant_f16_iq8 + cuBLAS (kill switch, and the A/B baseline: the fused sums differ from cuBLAS's in the last bits)
+fn prefill_hmma() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("DSX_PREFILL_HMMA").is_ok_and(|v| v == "0"))
+}
+/// DSX_PREFILL_HMMA_MAX_M: the most tokens an expert may have for the fused kernel (default 256, where it still beat
+/// dequant_f16_iq8 + cuBLAS by 1.10x on gate / up and 1.38x on down on a 2080 Ti; 2.1-4.9x at 16-64, 1.4-1.7x at 128)
+fn prefill_hmma_max_m() -> usize {
+    static P: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var("DSX_PREFILL_HMMA_MAX_M").ok().and_then(|v| v.parse().ok()).unwrap_or(256))
+}
+/// the fused kernels by tile: (name, weight rows per block, tokens per block), chosen by `hmma_tile` (grid = (rows /
+/// weight rows, tokens / tokens per block), block 128; the kernel header in turing_custom.cuh)
+const HMMA_TILES: [(&str, usize, usize); 3] = [("iq2xxs_gemm_hmma75_t16", 32, 16), ("iq2xxs_gemm_hmma75_t32", 64, 32), ("iq2xxs_gemm_hmma75_t64", 64, 64)];
+/// index into HMMA_TILES for `m` tokens: up to 16 the first, up to 64 the second, else the third
+fn hmma_tile(m: usize) -> usize {
+    if m <= 16 { 0 } else if m <= 64 { 1 } else { 2 }
+}
+/// whether the fused kernel can read this matrix: IQ2_XXS as GGUF blocks (16, 2-byte aligned) or repacked (2016, 4-byte
+/// aligned), k a whole number of 256-weight blocks (so the f16 rows' stride is a multiple of 8), x 16-byte aligned
+fn hmma_reads(ty: i32, w: u64, x: u64, kin: usize) -> bool {
+    let w_align = if ty == 2016 { 4 } else { 2 };
+    matches!(ty, 16 | 2016) && kin % 256 == 0 && w % w_align == 0 && x % 16 == 0
+}
 /// Preserve diagnostic builds using an archived kernel image when new experiments are disabled.
 pub(crate) fn load_optional_kernels(g: &Gpu, k: &mut std::collections::HashMap<&'static str, crate::gpu::Kernel>) -> Result<()> {
     if g.arch == 75 && index_tc() {
@@ -65,6 +91,12 @@ pub(crate) fn load_optional_kernels(g: &Gpu, k: &mut std::collections::HashMap<&
         g.bind();
         let _ = g.set_smem_carveout(kern, 100); // 3 blocks x 16 KB of static smem per SM need the 64 KB carveout
         k.insert("indexer_score_tc75", kern);
+    }
+    if g.arch == 75 && prefill_hmma() {
+        // static smem <= 25 KB per block; the kernels were measured and tuned under the driver's default carveout
+        for (name, _, _) in HMMA_TILES {
+            k.insert(name, g.kernel(name)?);
+        }
     }
     if t16_warp_had() {
         for name in ["t16_pre_warp", "t16_post_warp"] { k.insert(name, g.kernel(name)?); }
@@ -97,17 +129,136 @@ pub(crate) fn dq_grid(ty: i32, rows: usize, cols: usize) -> (u32, u32, u32) {
     (((cols / per) as u32).div_ceil(256), rows as u32, 1)
 }
 
-/// staging buffers for streamed experts (copies run ahead of compute by up to NSTAGE - 1 experts)
-const NSTAGE: usize = 4;
-
-/// one staging buffer: any expert's raw gate + up + down (at most 8.5 bits per weight)
+/// one worst-case staging buffer: any expert's raw gate + up + down (at most 8.5 bits per weight)
 fn stage_bytes(c: &crate::model::Config) -> usize {
     3 * c.inter * c.dim / 32 * 34 + 4096
 }
 
-/// VRAM an aux GPU's prefill buffers take (placement leaves this free); `stream` adds the expert staging buffers
+/// A GPU's staging ring takes at most this many worst-case experts' bytes of VRAM (`aux_prefill_bytes` reserves them on
+/// an aux GPU); the ring's slots are cut to the model's real experts, so a 2-bit model gets 4x as many as a Q8_0 one
+const RING_BUDGET_SLOTS: usize = 4;
+/// most slots a ring gets, whatever the experts weigh
+const MAX_SLOTS: usize = 16;
+
+/// the most one expert's gate + up + down weigh in `m`: what a staging slot must hold
+fn max_expert_bytes(m: &Model) -> usize {
+    m.layers.iter().flat_map(|l| l.experts.iter()).map(|x| x.gate.bytes().len() + x.up.bytes().len() + x.down.bytes().len()).max().unwrap_or(0)
+}
+
+/// (bytes per slot, slots) of a staging ring for experts of at most `max_expert` bytes: as many slots as `budget` bytes
+/// hold, between 2 and `cap`
+fn ring_slots(max_expert: usize, budget: usize, cap: usize) -> (usize, usize) {
+    let slot = max_expert.div_ceil(256) * 256 + 256;
+    (slot, (budget / slot).clamp(2, cap.clamp(2, MAX_SLOTS)))
+}
+
+/// the old copy-ahead depth: without prefetch a deeper ring has nothing to hold, and its VRAM comes out of GPU0's resident
+/// experts (16 slots of a 9 MB IQ2_XXS expert cost 14 of them, and 4K prefill got slower, not faster)
+const COPY_AHEAD_SLOTS: usize = 4;
+
+/// the ring's slot cap: DSX_PREFILL_RING_SLOTS, else the copy-ahead depth, or MAX_SLOTS when DSX_PREFILL_PREFETCH=1
+/// queues whole layers ahead of the router
+fn ring_cap(env: Option<usize>, prefetch: bool) -> usize {
+    env.unwrap_or(if prefetch { MAX_SLOTS } else { COPY_AHEAD_SLOTS })
+}
+
+fn ring_plan(m: &Model) -> (usize, usize) {
+    let env = std::env::var("DSX_PREFILL_RING_SLOTS").ok().and_then(|v| v.parse().ok());
+    ring_slots(max_expert_bytes(m), RING_BUDGET_SLOTS * stage_bytes(&m.cfg), ring_cap(env, prefill_prefetch_on()))
+}
+
+/// VRAM an aux GPU's prefill buffers take (placement leaves this free); `stream` adds the expert staging ring
 pub(crate) fn aux_prefill_bytes(c: &crate::model::Config, tmax: usize, stream: bool) -> usize {
-    tmax * (c.dim * 16 + c.inter * 10 + 64) + c.inter * c.dim * 2 + (256 << 20) + if stream { NSTAGE * stage_bytes(c) } else { 0 }
+    tmax * (c.dim * 16 + c.inter * 10 + 64) + c.inter * c.dim * 2 + (256 << 20) + if stream { RING_BUDGET_SLOTS * stage_bytes(c) } else { 0 }
+}
+
+/// A GPU's ring of staging buffers for streamed experts. The side stream copies an expert into a slot once the main
+/// stream is done with the slot's previous one (`ev_free`, recorded after every use); the main stream computes from the
+/// slot once the copy is done (`ev_ready`). A slot's `tag` is the (layer, expert) of its latest copy, so a copy queued
+/// ahead of the router (`prefill_prefetch`) is used when the layer then wants that expert in that slot and is simply
+/// overwritten when not: the weights each expert computes with, and the order it computes in, never change.
+struct Ring {
+    buf: Vec<Buf>,
+    ev_ready: Vec<crate::gpu::Event>,
+    ev_free: Vec<crate::gpu::Event>,
+    tag: std::cell::RefCell<Vec<Option<(usize, usize)>>>,
+    /// DSX_PROF: copies queued ahead of the router, slots found already holding their expert, and copies queued late
+    prefetched: std::cell::Cell<usize>,
+    hits: std::cell::Cell<usize>,
+    misses: std::cell::Cell<usize>,
+    /// DSX_PROF: this GPU's expert GEMMs by path: the fused HMMA kernel per tile (HMMA_TILES), dequant + cuBLAS for an
+    /// expert the fused kernel could read but with more than DSX_PREFILL_HMMA_MAX_M tokens, and dequant + cuBLAS for the rest
+    gemm_hmma: [std::cell::Cell<usize>; 3],
+    gemm_big_m: std::cell::Cell<usize>,
+    gemm_other: std::cell::Cell<usize>,
+}
+
+impl Ring {
+    fn new(g: &Gpu, slot: usize, slots: usize) -> Result<Ring> {
+        Ok(Ring {
+            buf: (0..slots).map(|_| g.alloc(slot)).collect::<Result<_>>()?,
+            ev_ready: (0..slots).map(|_| g.event()).collect::<Result<_>>()?,
+            ev_free: (0..slots).map(|_| g.event()).collect::<Result<_>>()?,
+            tag: std::cell::RefCell::new(vec![None; slots]),
+            prefetched: Default::default(),
+            hits: Default::default(),
+            misses: Default::default(),
+            gemm_hmma: Default::default(),
+            gemm_big_m: Default::default(),
+            gemm_other: Default::default(),
+        })
+    }
+    /// a GPU that streams no experts
+    fn none() -> Ring {
+        Ring {
+            buf: vec![],
+            ev_ready: vec![],
+            ev_free: vec![],
+            tag: Default::default(),
+            prefetched: Default::default(),
+            hits: Default::default(),
+            misses: Default::default(),
+            gemm_hmma: Default::default(),
+            gemm_big_m: Default::default(),
+            gemm_other: Default::default(),
+        }
+    }
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+}
+
+/// DSX_PREFILL_ASYNC_AUX=0: the aux GPUs' x and sums go through host waits (`event_sync`, `sync`) as before, instead of
+/// stream waits on events and a sum copied back in slabs
+fn async_aux() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("DSX_PREFILL_ASYNC_AUX").is_ok_and(|v| v == "0"))
+}
+
+/// slabs an aux GPU's sum travels back in: its copy out of slab s overlaps this GPU's copy in of slab s - 1
+const SUM_SLABS: usize = 4;
+
+/// the non-empty row ranges of `n` rows in SUM_SLABS slabs
+fn sum_slabs(n: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..SUM_SLABS).map(move |s| (n * s / SUM_SLABS, n * (s + 1) / SUM_SLABS)).filter(|(lo, hi)| lo < hi)
+}
+
+/// DSX_PREFILL_PREFETCH=1: a layer's experts are queued for streaming before its router has run. Off by default: on 4K
+/// prefill 90-99% of the queued copies were not the experts the router then asked for (3 of 528 slots hit on GPU1), and
+/// the 16-slot ring it wants evicts experts from GPU0 (+0.15 s). Without it a layer's experts queue once its router ran.
+fn prefill_prefetch_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DSX_PREFILL_PREFETCH").is_ok_and(|v| v == "1"))
+}
+
+/// DSX_PREFILL_PREFETCH_MIN_N: layers with fewer rows are not prefetched (default 1024: from there on a layer's router
+/// all but surely gives every expert a token, so the experts queued ahead are the ones it asks for)
+fn prefetch_min_n() -> usize {
+    static P: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var("DSX_PREFILL_PREFETCH_MIN_N").ok().and_then(|v| v.parse().ok()).unwrap_or(1024))
 }
 
 pub struct PrefillBufs {
@@ -148,9 +299,8 @@ pub struct PrefillBufs {
     go: Buf,
     rows: Buf,
     wrow: Buf,
-    estage: [Buf; NSTAGE],
-    ev_ready: [crate::gpu::Event; NSTAGE],
-    ev_free: [crate::gpu::Event; NSTAGE],
+    /// staging ring of the experts no GPU holds
+    ring: Ring,
     /// x shipped to the aux GPUs (prefill_moe_aux): the copy's event and pinned f16 staging
     ev_x: crate::gpu::Event,
     x_host: crate::gpu::HostBuf,
@@ -182,10 +332,10 @@ pub struct AuxPrefill {
     out_host: crate::gpu::HostBuf,
     /// pinned copies of the layer's token rows and weights (uploaded without a host sync)
     idx_host: crate::gpu::HostBuf,
-    /// streamed-expert staging and its events (empty when this GPU takes no share of the stream)
-    estage: Vec<Buf>,
-    ev_ready: Vec<crate::gpu::Event>,
-    ev_free: Vec<crate::gpu::Event>,
+    /// streamed-expert staging ring (empty when this GPU takes no share of the stream)
+    ring: Ring,
+    /// recorded after each slab of the sum is copied to `out_host` (the main GPU's stream waits for them)
+    ev_ret: Vec<crate::gpu::Event>,
     /// host -> device GB/s of this GPU's link: its share of the streamed experts
     pub link_gbs: f64,
     k: std::collections::HashMap<&'static str, crate::gpu::Kernel>,
@@ -201,6 +351,7 @@ impl AuxPrefill {
             k.insert(n, g1.kernel(n)?);
         }
         load_optional_kernels(g1, &mut k)?;
+        let (slot, slots) = ring_plan(m);
         Ok(AuxPrefill {
             x16: g1.alloc(tmax * d * 2)?,
             rows: g1.alloc(tmax * 8 * 4)?,
@@ -215,9 +366,8 @@ impl AuxPrefill {
             out: g1.alloc(tmax * d * 4)?,
             out_host: crate::gpu::HostBuf::new(tmax * d * 4)?,
             idx_host: crate::gpu::HostBuf::new(tmax * 8 * 4 * 2)?,
-            estage: if stream { (0..NSTAGE).map(|_| g1.alloc(stage_bytes(c))).collect::<Result<_>>()? } else { vec![] },
-            ev_ready: if stream { (0..NSTAGE).map(|_| g1.event()).collect::<Result<_>>()? } else { vec![] },
-            ev_free: if stream { (0..NSTAGE).map(|_| g1.event()).collect::<Result<_>>()? } else { vec![] },
+            ring: if stream { Ring::new(g1, slot, slots)? } else { Ring::none() },
+            ev_ret: (0..SUM_SLABS).map(|_| g1.event()).collect::<Result<_>>()?,
             link_gbs,
             k,
         })
@@ -242,19 +392,38 @@ struct ExpQueue<'a> {
     w16: u64,
     out: u64,
     store: Option<&'a crate::experts::GpuExperts>,
-    estage: &'a [Buf],
-    ev_ready: &'a [crate::gpu::Event],
-    ev_free: &'a [crate::gpu::Event],
+    ring: &'a Ring,
+    /// streamed experts queued so far this layer: the next one takes ring slot `nstaged % ring.len()`
     nstaged: usize,
 }
 
 impl ExpQueue<'_> {
-    /// the side stream must not overwrite a staging buffer before the main stream reaches this layer's experts
-    fn start(&self) -> Result<()> {
-        for e in self.ev_free {
-            self.g.record(*e, false)?;
+    /// y[nt][nout] (f32) = x[nt][kin] (f16) . W[nout][kin]^T for one expert matrix of type `ty` at `w` on this GPU's main
+    /// stream: the fused HMMA kernel when it loaded (sm_75, DSX_PREFILL_HMMA != 0), reads this matrix and nt <=
+    /// DSX_PREFILL_HMMA_MAX_M, else the weights expanded to f16 in `w16` and cuBLAS. The two read the same bytes and write the
+    /// same f32 rows, so the callers' stream order (ring events, scatter_add) is the same either way.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm(&self, ty: i32, w: u64, x: u64, y: u64, nt: usize, kin: usize, nout: usize) -> Result<()> {
+        let t = hmma_tile(nt);
+        let (name, rows_per_block, tokens_per_block) = HMMA_TILES[t];
+        let bump = |c: &std::cell::Cell<usize>| c.set(c.get() + 1);
+        match self.k.get(name).filter(|_| hmma_reads(ty, w, x, kin)) {
+            Some(&kern) if nt <= prefill_hmma_max_m() => {
+                bump(&self.ring.gemm_hmma[t]);
+                // (w, ty, x, ldx, y, M, N, k, ldy), grid (row tiles, token tiles), block 128
+                return self.g.launch(
+                    kern,
+                    (nout.div_ceil(rows_per_block) as u32, nt.div_ceil(tokens_per_block) as u32, 1),
+                    128,
+                    0,
+                    &[Arg::P(w), Arg::I(ty), Arg::P(x), Arg::I(kin as i32), Arg::P(y), Arg::I(nt as i32), Arg::I(nout as i32), Arg::I(kin as i32), Arg::I(nout as i32)],
+                );
+            }
+            Some(_) => bump(&self.ring.gemm_big_m),
+            None => bump(&self.ring.gemm_other),
         }
-        Ok(())
+        self.g.launch(dq_kernel(self.k, ty, kin), dq_grid(ty, nout, kin), 256, 0, &[Arg::I(ty), Arg::P(w), Arg::P(0), Arg::P(self.w16), Arg::I(nout as i32), Arg::I(kin as i32)])?;
+        self.g.gemm_f16(x, self.w16, y, nt, kin, nout, nout)
     }
 }
 
@@ -332,6 +501,25 @@ fn stream_main_weight(symmetric_aux: bool) -> f64 {
     if symmetric_aux { 1.0 } else { 2.0 }
 }
 
+/// How the experts no GPU holds are shared over the links that stream them: link 0 is the main GPU's, link j the
+/// streaming aux GPU `streamers[j - 1]`'s. Each expert goes to the link that frees up first with it queued.
+struct LinkPlan {
+    /// each link's relative speed
+    bw: Vec<f64>,
+    /// seconds' worth of bytes (in units of 1 / speed) queued on each link
+    queued: Vec<f64>,
+    streamers: Vec<usize>,
+}
+
+impl LinkPlan {
+    /// the link a streamed expert of `bytes` goes to (queued there)
+    fn pick(&mut self, bytes: f64) -> usize {
+        let j = (0..self.bw.len()).min_by(|&i, &j| (self.queued[i] + bytes / self.bw[i]).total_cmp(&(self.queued[j] + bytes / self.bw[j]))).unwrap();
+        self.queued[j] += bytes / self.bw[j];
+        j
+    }
+}
+
 pub(crate) const SUB: usize = 256; // indexer queries per pass (bounds the [queries][positions] score matrix)
 
 impl PrefillBufs {
@@ -388,9 +576,10 @@ impl PrefillBufs {
             go: f(tmax * c.dim)?,
             rows: g.alloc(tmax * 8 * 4)?,
             wrow: f(tmax * 8)?,
-            estage: (0..NSTAGE).map(|_| g.alloc(stage_bytes(c))).collect::<Result<Vec<_>>>()?.try_into().map_err(|_| anyhow::anyhow!("estage"))?,
-            ev_ready: (0..NSTAGE).map(|_| g.event()).collect::<Result<Vec<_>>>()?.try_into().map_err(|_| anyhow::anyhow!("ev_ready"))?,
-            ev_free: (0..NSTAGE).map(|_| g.event()).collect::<Result<Vec<_>>>()?.try_into().map_err(|_| anyhow::anyhow!("ev_free"))?,
+            ring: {
+                let (slot, slots) = ring_plan(m);
+                Ring::new(g, slot, slots)?
+            },
             ev_x: g.event()?,
             x_host: crate::gpu::HostBuf::new(tmax * c.dim * 2)?,
             stage: crate::gpu::HostBuf::new(8 << 20)?,
@@ -420,23 +609,115 @@ impl GpuModel<'_> {
         self.g.record(pb.ev_x, false)
     }
 
-    /// Copy expert (li, e)'s raw weights (the arena's copy, else the file's) into staging buffer `base` on `g`'s side
-    /// stream once `free` (recorded by the main stream) has passed; the main stream waits for the copy. Returns the
-    /// expert's (gate, up, down) device pointers and (gate, down) type ids.
-    #[allow(clippy::too_many_arguments)]
-    fn stage_expert(&self, g: &Gpu, li: usize, e: usize, base: u64, free: crate::gpu::Event, ready: crate::gpu::Event) -> Result<(u64, u64, u64, i32, i32)> {
+    /// expert (li, e)'s raw gate, up and down weights: the arena's copy, else the file's
+    fn expert_parts(&self, li: usize, e: usize) -> (&[u8], &[u8], &[u8]) {
         let ex = &self.m.layers[li].experts[e];
-        let (gb, ub, db) = match self.arena.and_then(|a| a.get(li, e)) {
+        match self.arena.and_then(|a| a.get(li, e)) {
             Some([g, u, dn]) => (g, u, dn),
             None => (ex.gate.bytes(), ex.up.bytes(), ex.down.bytes()),
-        };
-        g.wait(free, true)?;
+        }
+    }
+
+    /// Copy expert (li, e)'s raw weights into slot `b` of `ring` on `g`'s side stream once the main stream is done with
+    /// the slot's previous expert (`ev_free[b]`, recorded after its last use), and record `ev_ready[b]`.
+    fn ring_copy(&self, g: &Gpu, ring: &Ring, b: usize, li: usize, e: usize) -> Result<()> {
+        let (gb, ub, db) = self.expert_parts(li, e);
+        let (base, room) = (ring.buf[b].ptr, ring.buf[b].bytes);
+        anyhow::ensure!(gb.len() + ub.len() + db.len() <= room, "expert {e} of layer {li} ({} bytes) does not fit its {room}-byte prefill staging slot", gb.len() + ub.len() + db.len());
+        g.bind();
+        g.wait(ring.ev_free[b], true)?;
         g.htod_side(base, gb)?;
         g.htod_side(base + gb.len() as u64, ub)?;
         g.htod_side(base + (gb.len() + ub.len()) as u64, db)?;
-        g.record(ready, true)?;
-        g.wait(ready, false)?;
-        Ok((base, base + gb.len() as u64, base + (gb.len() + ub.len()) as u64, type_id(ex.gate.ty), type_id(ex.down.ty)))
+        g.record(ring.ev_ready[b], true)?;
+        ring.tag.borrow_mut()[b] = Some((li, e));
+        Ok(())
+    }
+
+    /// Expert (li, e) in slot `b` of `ring` for the main stream: copied now unless the slot's latest copy is that expert
+    /// (queued ahead by `prefill_prefetch`); the main stream waits for the copy. Returns the expert's (gate, up, down)
+    /// device pointers and (gate, down) type ids.
+    fn stage_expert(&self, g: &Gpu, ring: &Ring, b: usize, li: usize, e: usize) -> Result<(u64, u64, u64, i32, i32)> {
+        if ring.tag.borrow()[b] == Some((li, e)) {
+            ring.hits.set(ring.hits.get() + 1);
+        } else {
+            ring.misses.set(ring.misses.get() + 1);
+            self.ring_copy(g, ring, b, li, e)?;
+        }
+        g.bind();
+        g.wait(ring.ev_ready[b], false)?;
+        let ex = &self.m.layers[li].experts[e];
+        let (gb, ub, _) = self.expert_parts(li, e);
+        let (gl, ul) = (gb.len() as u64, ub.len() as u64);
+        let base = ring.buf[b].ptr;
+        Ok((base, base + gl, base + gl + ul, type_id(ex.gate.ty), type_id(ex.down.ty)))
+    }
+
+    /// Queue layer `li`'s first streamed experts before its router has run (the copies then run through its attention
+    /// and shared expert, while both PCIe links would otherwise idle). The split is the one `prefill_moe` makes when
+    /// every expert gets a token; where the router then disagrees, the slots are copied again as before, so what is
+    /// computed, and in what order, is the same either way.
+    fn prefill_prefetch(&self, pb: &PrefillBufs, li: usize, n: usize) -> Result<()> {
+        if !prefill_prefetch_on() || n < prefetch_min_n() || self.verify_t > 0 || self.skip_experts {
+            return Ok(());
+        }
+        if self.worker.is_some() && prefill_cpu() && n <= prefill_cpu_max_n() {
+            return Ok(()); // the CPU takes a share of the experts: the split depends on the router
+        }
+        let mut plan = self.link_plan(n);
+        let mut lists: Vec<Vec<usize>> = vec![vec![]; plan.bw.len()];
+        for e in 0..self.m.cfg.n_experts {
+            if !self.resident_any(li, e) {
+                let j = plan.pick(self.expert_bytes(li, e));
+                lists[j].push(e);
+            }
+        }
+        for (j, list) in lists.iter().enumerate() {
+            let (g, ring) = if j == 0 {
+                (&self.g, &pb.ring)
+            } else {
+                let a = &self.aux[plan.streamers[j - 1]];
+                (&a.g, &a.pre.as_ref().unwrap().ring)
+            };
+            for (b, &e) in list.iter().take(ring.len()).enumerate() {
+                // only from the arena (pinned): a copy from the file's pageable mapping makes the host wait for the side
+                // stream, here before the layer's attention is queued, so the main stream could run dry. That slot is
+                // copied when the experts are queued, as before.
+                if self.arena.and_then(|a| a.get(li, e)).is_none() {
+                    continue;
+                }
+                self.ring_copy(g, ring, b, li, e)?;
+                ring.prefetched.set(ring.prefetched.get() + 1);
+            }
+        }
+        self.g.bind();
+        Ok(())
+    }
+
+    /// true when some GPU's store holds expert (li, e): it is not streamed
+    fn resident_any(&self, li: usize, e: usize) -> bool {
+        self.exp0.as_ref().is_some_and(|s| s.has(li, e)) || self.aux.iter().any(|a| a.pre.is_some() && !self.skip_experts && a.exp.has(li, e))
+    }
+
+    /// bytes of expert (li, e) as the file holds them (what a link carries when it is streamed)
+    fn expert_bytes(&self, li: usize, e: usize) -> f64 {
+        let ex = &self.m.layers[li].experts[e];
+        (ex.gate.bytes().len() + ex.up.bytes().len() + ex.down.bytes().len()) as f64
+    }
+
+    /// The links the streamed experts of a layer of `n` rows are shared over: the main GPU's, and each streaming aux
+    /// GPU's, each to start with the f16 x it receives and the f32 sum it sends back. Link speeds count in quarters of
+    /// the main GPU's, so run-to-run noise in the startup measurement does not move experts between GPUs (which changes
+    /// the order of the f32 sums, and so the output in the last bits)
+    fn link_plan(&self, n: usize) -> LinkPlan {
+        let d = self.m.cfg.dim;
+        let streamers: Vec<usize> = (0..self.aux.len()).filter(|&i| !self.skip_experts && self.aux[i].pre.as_ref().is_some_and(|p| !p.ring.is_empty())).collect();
+        let rel = |gbs: f64| ((gbs / self.main_gbs * 4.0).round() / 4.0).max(0.25);
+        let aux_rels: Vec<f64> = streamers.iter().map(|&i| rel(self.aux[i].pre.as_ref().unwrap().link_gbs)).collect();
+        let symmetric_aux = !aux_rels.is_empty() && aux_rels.iter().all(|&r| r >= 0.75);
+        let bw: Vec<f64> = std::iter::once(stream_main_weight(symmetric_aux)).chain(aux_rels).collect();
+        let queued = bw.iter().enumerate().map(|(j, b)| if j == 0 { 0.0 } else { (n * d * 6) as f64 / b }).collect();
+        LinkPlan { bw, queued, streamers }
     }
 
     /// Prepare the aux GPUs for this layer's experts: x (shipped by prefill_ship_x), the token rows and weights, a
@@ -444,9 +725,12 @@ impl GpuModel<'_> {
     /// was given, so the first copies overlap the resident experts' compute).
     fn prefill_aux_begin<'a>(&'a self, pb: &PrefillBufs, li: usize, n: usize, spans: &[Vec<(usize, usize, usize)>], all_rows: &[i32], all_w: &[f32]) -> Result<Vec<(usize, ExpQueue<'a>, Vec<(usize, usize, usize)>)>> {
         let d = self.m.cfg.dim;
-        // the host waits for the x copy only (an event), not for the rest of GPU0's queue: a full sync here stalled
-        // every layer behind the shared expert while no weights were copying
-        self.g.event_sync(pb.ev_x)?;
+        // the aux GPUs' streams wait for the x copy (an event), not the host and not the rest of GPU0's queue: a full
+        // sync here stalled every layer behind the shared expert while no weights were copying, and the host waiting
+        // for the event held back the copies it would have queued meanwhile (DSX_PREFILL_ASYNC_AUX=0: the host waits)
+        if !async_aux() {
+            self.g.event_sync(pb.ev_x)?;
+        }
         let xh = unsafe { std::slice::from_raw_parts(pb.x_host.host_ptr() as *const u16, n * d) };
         let nr = all_rows.len();
         let mut qs = vec![];
@@ -456,22 +740,26 @@ impl GpuModel<'_> {
             }
             let (g1, gp, s1) = (&a.g, a.pre.as_ref().unwrap(), &a.exp);
             // token rows and weights through pinned memory, so the uploads queue without a host sync (the previous
-            // layer's copies are done: prefill_moe synced this GPU before adding its sum)
+            // layer's copies are done: this GPU's stream finished before the sum this GPU's last layer sent back, which
+            // this GPU's stream waited for before the router's download that precedes this call)
             let (rows_h, w_h) = unsafe {
                 let p = gp.idx_host.host_ptr();
                 std::ptr::copy_nonoverlapping(all_rows.as_ptr() as *const u8, p, nr * 4);
                 std::ptr::copy_nonoverlapping(all_w.as_ptr() as *const u8, p.add(nr * 4), nr * 4);
                 (std::slice::from_raw_parts(p as *const i32, nr), std::slice::from_raw_parts(p.add(nr * 4) as *const f32, nr))
             };
+            if async_aux() {
+                g1.bind();
+                g1.wait(pb.ev_x, false)?;
+            }
             g1.htod(gp.x16.ptr, xh)?;
             g1.htod(gp.rows.ptr, rows_h)?;
             g1.htod(gp.wrow.ptr, w_h)?;
             g1.memset(gp.out.ptr, n * d * 4)?;
             let (mut list, streamed): (Vec<_>, Vec<_>) = spans.iter().partition(|s| s1.slot_ptrs(li, s.0).is_some());
-            anyhow::ensure!(streamed.is_empty() || !gp.estage.is_empty(), "streamed experts given to an aux GPU without staging buffers");
+            anyhow::ensure!(streamed.is_empty() || !gp.ring.is_empty(), "streamed experts given to an aux GPU without staging buffers");
             list.extend(streamed);
-            let q = ExpQueue { g: g1, k: &gp.k, gather: "gather_h", x: gp.x16.ptr, rows: gp.rows.ptr, wrow: gp.wrow.ptr, gx16: gp.gx16.ptr, tx16: gp.tx16.ptr, gg: gp.gg.ptr, gu: gp.gu.ptr, h16: gp.h16.ptr, go: gp.go.ptr, w16: gp.w16.ptr, out: gp.out.ptr, store: Some(s1), estage: &gp.estage, ev_ready: &gp.ev_ready, ev_free: &gp.ev_free, nstaged: 0 };
-            q.start()?;
+            let q = ExpQueue { g: g1, k: &gp.k, gather: "gather_h", x: gp.x16.ptr, rows: gp.rows.ptr, wrow: gp.wrow.ptr, gx16: gp.gx16.ptr, tx16: gp.tx16.ptr, gg: gp.gg.ptr, gu: gp.gu.ptr, h16: gp.h16.ptr, go: gp.go.ptr, w16: gp.w16.ptr, out: gp.out.ptr, store: Some(s1), ring: &gp.ring, nstaged: 0 };
             qs.push((i, q, list.into_iter().copied().collect()));
         }
         self.g.bind();
@@ -498,10 +786,10 @@ impl GpuModel<'_> {
         let (gp, up, dp, gt, dt) = match q.store.and_then(|s| s.slot_ptrs(li, e)) {
             Some(p) => p,
             None => {
-                let b = q.nstaged % NSTAGE;
+                let b = q.nstaged % q.ring.len();
                 q.nstaged += 1;
                 staged = Some(b);
-                self.stage_expert(g, li, e, q.estage[b].ptr, q.ev_free[b], q.ev_ready[b])?
+                self.stage_expert(g, q.ring, b, li, e)?
             }
         };
         let fused_post = is_t16(gt) && t16_fused_post_gu();
@@ -510,8 +798,7 @@ impl GpuModel<'_> {
                 t16_linear(g, q.k, gt, wp, q.gx16, q.tx16, q.w16, yp, nt, d, inter, !fused_post)?;
                 continue;
             }
-            g.launch(dq_kernel(q.k, gt, d), dq_grid(gt, inter, d), 256, 0, &[Arg::I(gt), Arg::P(wp), Arg::P(0), Arg::P(q.w16), Arg::I(inter as i32), Arg::I(d as i32)])?;
-            g.gemm_f16(q.gx16, q.w16, yp, nt, d, inter, inter)?;
+            q.gemm(gt, wp, q.gx16, yp, nt, d, inter)?;
         }
         if fused_post {
             let ty = if gt >= 2000 { gt - 2000 } else { gt };
@@ -527,15 +814,15 @@ impl GpuModel<'_> {
         if is_t16(dt) {
             t16_linear(g, q.k, dt, dp, q.h16, q.h16, q.w16, q.go, nt, inter, d, true)?;
         } else {
-            g.launch(dq_kernel(q.k, dt, inter), dq_grid(dt, d, inter), 256, 0, &[Arg::I(dt), Arg::P(dp), Arg::P(0), Arg::P(q.w16), Arg::I(d as i32), Arg::I(inter as i32)])?;
-            g.gemm_f16(q.h16, q.w16, q.go, nt, inter, d, d)?;
+            q.gemm(dt, dp, q.h16, q.go, nt, inter, d)?;
         }
         if let Some(rel) = noise_rel(li) {
             g.launch(q.k["add_noise_rows"], (nt as u32, 1, 1), 256, 0, &[Arg::P(q.go), Arg::I(d as i32), Arg::F(rel), Arg::I((li * 1000 + e + 1) as i32)])?;
         }
         g.launch(q.k["scatter_add"], ((d as u32).div_ceil(256), nt as u32, 1), 256, 0, &[Arg::P(q.go), Arg::P(rows_p), Arg::P(q.out), Arg::I(d as i32)])?;
         if let Some(b) = staged {
-            g.record(q.ev_free[b], false)?;
+            // the slot is free for the side stream's next copy into it once everything queued above has run
+            g.record(q.ring.ev_free[b], false)?;
         }
         Ok(())
     }
@@ -620,6 +907,16 @@ impl GpuModel<'_> {
     }
 
     pub(super) fn prefill_pass(&mut self, pb: &PrefillBufs, tokens: &[u32], last: bool, all_logits: bool) -> Result<Option<Vec<Vec<f32>>>> {
+        // the final chunk of a prompt holds the decoder cone (every earlier chunk skips the decoder half), so a chunk
+        // size below it cannot prefill a longer prompt: say so up front, before any state moves
+        anyhow::ensure!(
+            tokens.len() <= pb.tmax,
+            "a prefill chunk of {} tokens does not fit the prefill buffers ({} tokens, --chunk); a prompt longer than the chunk ends in a chunk of the {}-token decoder cone, so use --chunk >= {} (or a prompt of at most --chunk tokens)",
+            tokens.len(),
+            pb.tmax,
+            self.cone(),
+            self.cone()
+        );
         self.mark_tp2_kv_dirty();
         // tiering: prefill is busy time (no page-cache warming or SSD copies beside it)
         if let Some(t) = self.tier {
@@ -635,7 +932,6 @@ impl GpuModel<'_> {
         let c = &m.cfg;
         let (d, hc, nh, w) = (c.dim, c.hc, c.n_heads, c.window);
         let tn = tokens.len();
-        assert!(tn <= pb.tmax);
         let p0 = self.pos;
         let g = &self.g;
         g.bind();
@@ -668,26 +964,10 @@ impl GpuModel<'_> {
             // image positions take no part in an n-gram (model.py: DEAD)
             self.engram_hist.push(if in_img(t) { -1 } else { c.engram_token_map[tk as usize] as i64 });
         }
-        let mut hbuf = vec![0f32; tn * hc * d];
-        let mut e = vec![0f32; d];
-        for (t, &tk) in tokens.iter().enumerate() {
-            let p = p0 + t;
-            match self.images.iter().find(|(s, r)| p >= *s && p < s + r.len() / d) {
-                Some((s, r)) => e.copy_from_slice(&r[(p - s) * d..(p - s + 1) * d]),
-                None => m.embed.dequant(tk as usize, &mut e),
-            }
-            for k in 0..hc {
-                hbuf[(t * hc + k) * d..(t * hc + k + 1) * d].copy_from_slice(&e);
-            }
-        }
-        g.htod_sync(pb.h.ptr, &hbuf)?;
-        let mut pre = vec![0f32; tn * 24];
-        for t in 0..tn {
-            pre[t * 24] = 1.0;
-        }
-        g.htod_sync(pb.mix_f.ptr, &pre)?;
         // Engram rows depend only on the tokens: gather every Engram layer's rows for the chunk on a helper thread
-        // now (layer 1's first), while the GPUs run the layers before them (DSX_ENGRAM_PREFETCH=0: inline, per layer)
+        // (layer 1's first), while the GPUs run the layers before them (DSX_ENGRAM_PREFETCH=0: inline, per layer). The
+        // thread starts before the embeddings are built and uploaded (~0.1 s of host work at 4K tokens that the first
+        // Engram layer would otherwise wait on top of)
         let prefetch = m.engram.is_some() && !c.engram_layers.is_empty() && std::env::var("DSX_ENGRAM_PREFETCH").map_or(true, |v| v != "0");
         let hist = if prefetch { self.engram_hist.clone() } else { vec![] };
         std::thread::scope(|sc| -> Result<()> {
@@ -702,8 +982,38 @@ impl GpuModel<'_> {
                     }
                 });
             }
+            let mut hbuf = vec![0f32; tn * hc * d];
+            let mut e = vec![0f32; d];
+            for (t, &tk) in tokens.iter().enumerate() {
+                let p = p0 + t;
+                match self.images.iter().find(|(s, r)| p >= *s && p < s + r.len() / d) {
+                    Some((s, r)) => e.copy_from_slice(&r[(p - s) * d..(p - s + 1) * d]),
+                    None => m.embed.dequant(tk as usize, &mut e),
+                }
+                for k in 0..hc {
+                    hbuf[(t * hc + k) * d..(t * hc + k + 1) * d].copy_from_slice(&e);
+                }
+            }
+            self.g.htod_sync(pb.h.ptr, &hbuf)?;
+            let mut pre = vec![0f32; tn * 24];
+            for t in 0..tn {
+                pre[t * 24] = 1.0;
+            }
+            self.g.htod_sync(pb.mix_f.ptr, &pre)?;
             self.prefill_layers(pb, tn, p0, last, all_logits, prefetch.then_some(&rx))
         })?;
+        // a copy queued ahead of a layer that then did not use it (a GPU with fewer streamed experts than slots) must not
+        // outlive the pass: the arena may move experts once prefill is idle, and the main streams' waits never cover it
+        self.g.side_sync()?;
+        for a in &self.aux {
+            if a.pre.as_ref().is_some_and(|p| !p.ring.is_empty()) {
+                a.g.side_sync()?;
+            }
+        }
+        self.g.bind();
+        if self.prof.is_some() {
+            self.ring_stats(pb);
+        }
         let _ = nh;
         self.pos += tn;
         if !last {
@@ -730,6 +1040,35 @@ impl GpuModel<'_> {
             out.push(self.g.download(pb.logits.ptr, c.vocab)?);
         }
         Ok(Some(out))
+    }
+
+    /// DSX_PROF: how the staging rings did this pass (experts queued ahead of the router, found in place when wanted,
+    /// queued late), and which GEMM path each GPU's expert matrices took (fused HMMA per tile, or dequant + cuBLAS)
+    fn ring_stats(&self, pb: &PrefillBufs) {
+        let line = |name: String, r: &Ring| {
+            let (p, h, m) = (r.prefetched.take(), r.hits.take(), r.misses.take());
+            if p + h + m > 0 {
+                eprintln!("prefill ring {name}: {} slots, {p} experts queued ahead of the router, {h} in place when wanted, {m} queued late", r.len());
+            }
+            let t = [r.gemm_hmma[0].take(), r.gemm_hmma[1].take(), r.gemm_hmma[2].take()];
+            let (big, other) = (r.gemm_big_m.take(), r.gemm_other.take());
+            if t.iter().sum::<usize>() + big + other > 0 {
+                eprintln!(
+                    "prefill expert GEMMs {name}: {} fused HMMA (t16 {}, t32 {}, t64 {}), {big} dequant + cuBLAS with more than {} tokens, {other} dequant + cuBLAS otherwise",
+                    t.iter().sum::<usize>(),
+                    t[0],
+                    t[1],
+                    t[2],
+                    prefill_hmma_max_m()
+                );
+            }
+        };
+        line("GPU0".into(), &pb.ring);
+        for (i, a) in self.aux.iter().enumerate() {
+            if let Some(p) = a.pre.as_ref() {
+                line(format!("aux {i}"), &p.ring);
+            }
+        }
     }
 
     /// The layers of one prefill chunk; `rx` delivers the prefetched Engram rows (`engram_gather`) in layer order.
@@ -762,6 +1101,8 @@ impl GpuModel<'_> {
                     self.lp.as_mut().unwrap().np = n;
                 }
             }
+            // this layer's first streamed experts start copying now, under its Engram wait, attention and shared expert
+            self.prefill_prefetch(pb, li, n)?;
             if let Some(eidx) = c.engram_layers.iter().position(|&x| x == li) {
                 let tq = std::time::Instant::now();
                 // image rows pass through untouched (model.py: the gate is shut on image tokens)
@@ -1214,18 +1555,13 @@ impl GpuModel<'_> {
         // GPU starting with the f16 x it receives and the f32 sum it sends back). Link speeds count in quarters of the
         // main GPU's, so run-to-run noise in the startup measurement does not move experts between GPUs (which
         // changes the order of the f32 sums, and so the output in the last bits)
-        let streamers: Vec<usize> = (0..self.aux.len()).filter(|&i| !self.skip_experts && self.aux[i].pre.as_ref().is_some_and(|p| !p.estage.is_empty())).collect();
-        let rel = |gbs: f64| ((gbs / self.main_gbs * 4.0).round() / 4.0).max(0.25);
-        let aux_rels: Vec<f64> = streamers.iter().map(|&i| rel(self.aux[i].pre.as_ref().unwrap().link_gbs)).collect();
-        let symmetric_aux = !aux_rels.is_empty() && aux_rels.iter().all(|&r| r >= 0.75);
-        let bw: Vec<f64> = std::iter::once(stream_main_weight(symmetric_aux)).chain(aux_rels).collect();
-        let mut queued: Vec<f64> = bw.iter().enumerate().map(|(j, b)| if j == 0 { 0.0 } else { (n * d * 6) as f64 / b }).collect();
+        let mut plan = self.link_plan(n);
         let mut aux_spans: Vec<Vec<(usize, usize, usize)>> = vec![vec![]; self.aux.len()];
         let mut main_spans = Vec::with_capacity(spans.len());
         // the CPU worker's share: of the experts no GPU holds, those with the fewest tokens, while the CPU's estimated
         // time (pre_cpu_us per expert-token) stays below what is left for the main GPU's link (a few-token expert
         // costs the link its whole weight, the CPU only a GEMV per token)
-        let resident = |e: usize| self.exp0.as_ref().is_some_and(|s| s.has(li, e)) || self.aux.iter().any(|a| a.pre.is_some() && !self.skip_experts && a.exp.has(li, e));
+        let resident = |e: usize| self.resident_any(li, e);
         let mut on_cpu = vec![false; c.n_experts];
         let mut cpu_spans = vec![];
         if self.worker.is_some() && prefill_cpu() && n <= prefill_cpu_max_n() {
@@ -1265,11 +1601,8 @@ impl GpuModel<'_> {
             } else if let Some(i) = self.aux.iter().position(|a| a.pre.is_some() && !self.skip_experts && a.exp.has(li, e)) {
                 aux_spans[i].push(sp);
             } else {
-                let ex = &ml.experts[e];
-                let bytes = (ex.gate.bytes().len() + ex.up.bytes().len() + ex.down.bytes().len()) as f64;
-                let j = (0..bw.len()).min_by(|&i, &j| (queued[i] + bytes / bw[i]).total_cmp(&(queued[j] + bytes / bw[j]))).unwrap();
-                queued[j] += bytes / bw[j];
-                if j == 0 { main_spans.push(sp) } else { aux_spans[streamers[j - 1]].push(sp) }
+                let j = plan.pick(self.expert_bytes(li, e));
+                if j == 0 { main_spans.push(sp) } else { aux_spans[plan.streamers[j - 1]].push(sp) }
             }
         }
         // GPU0's resident experts with few tokens: decode's T16 kernels over all their picks at once (no f16 copy of the
@@ -1382,8 +1715,10 @@ impl GpuModel<'_> {
         }
         // the aux GPUs start once x has reached pinned memory (queued ahead of the shared expert, which covers the wait)
         let mut qs = if use_aux { self.prefill_aux_begin(pb, li, n, &aux_spans, &all_rows, &all_w)? } else { vec![] };
-        let main = ExpQueue { g: &self.g, k: &self.k, gather: "gather_f16", x, rows: pb.rows.ptr, wrow: pb.wrow.ptr, gx16: pb.gx16.ptr, tx16: pb.tx16.ptr, gg: pb.gg.ptr, gu: pb.gu.ptr, h16: pb.h16.ptr, go: pb.go.ptr, w16: pb.w16.ptr, out: pb.out.ptr, store: self.exp0.as_ref(), estage: &pb.estage, ev_ready: &pb.ev_ready, ev_free: &pb.ev_free, nstaged: 0 };
-        main.start()?;
+        // (a slot is free for the side stream's next copy once the main stream is past its last use, which every use
+        // records: no marker is needed at the start of the layer, and none queued behind the shared expert would let the
+        // first copies start while it runs)
+        let main = ExpQueue { g: &self.g, k: &self.k, gather: "gather_f16", x, rows: pb.rows.ptr, wrow: pb.wrow.ptr, gx16: pb.gx16.ptr, tx16: pb.tx16.ptr, gg: pb.gg.ptr, gu: pb.gu.ptr, h16: pb.h16.ptr, go: pb.go.ptr, w16: pb.w16.ptr, out: pb.out.ptr, store: self.exp0.as_ref(), ring: &pb.ring, nstaged: 0 };
         qs.insert(0, (usize::MAX, main, spans));
         // enqueue round-robin by progress through each GPU's list: a CUDA stream takes ~1K queued operations before
         // the host blocks, so queueing one GPU's whole layer first would idle the others behind it
@@ -1394,8 +1729,18 @@ impl GpuModel<'_> {
             self.queue_expert(&mut qs[j].1, li, e, off, nt)?;
         }
         for (i, q, _) in qs.iter().skip(1) {
-            let oh = unsafe { std::slice::from_raw_parts_mut(self.aux[*i].pre.as_ref().unwrap().out_host.host_ptr() as *mut f32, n * d) };
-            q.g.dtoh(oh, q.out)?;
+            let gp = self.aux[*i].pre.as_ref().unwrap();
+            let oh = unsafe { std::slice::from_raw_parts_mut(gp.out_host.host_ptr() as *mut f32, n * d) };
+            if async_aux() {
+                // the sum leaves in slabs, each followed by its event: this GPU's stream copies a slab in as soon as it
+                // has arrived, while the next slab is still on its way out
+                for (s, (lo, hi)) in sum_slabs(n).enumerate() {
+                    q.g.dtoh(&mut oh[lo * d..hi * d], q.out + (lo * d * 4) as u64)?;
+                    q.g.record(gp.ev_ret[s], false)?;
+                }
+            } else {
+                q.g.dtoh(oh, q.out)?;
+            }
         }
         drop(qs);
         self.g.bind();
@@ -1405,9 +1750,21 @@ impl GpuModel<'_> {
             if sp.is_empty() {
                 continue;
             }
-            a.g.sync()?;
-            self.g.bind();
-            self.g.htod(pb.go.ptr, &a.pre.as_ref().unwrap().out_host.as_slice::<f32>()[..n * d])?;
+            let gp = a.pre.as_ref().unwrap();
+            if async_aux() {
+                // no host wait: this GPU's stream waits for each slab's event, and every later use of the aux GPU's
+                // buffers (next layer's x, token rows, sum) is queued behind the router's download of that layer, which
+                // this stream passes only after these waits
+                self.g.bind();
+                for (s, (lo, hi)) in sum_slabs(n).enumerate() {
+                    self.g.wait(gp.ev_ret[s], false)?;
+                    self.g.htod(pb.go.ptr + (lo * d * 4) as u64, &gp.out_host.as_slice::<f32>()[lo * d..hi * d])?;
+                }
+            } else {
+                a.g.sync()?;
+                self.g.bind();
+                self.g.htod(pb.go.ptr, &gp.out_host.as_slice::<f32>()[..n * d])?;
+            }
             self.g.launch(self.k["add_inplace"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.out.ptr), Arg::P(pb.go.ptr), Arg::I((n * d) as i32)])?;
         }
         self.prof_mark("prefill moe . wait aux GPUs + add", tp2)?;
@@ -1421,8 +1778,7 @@ impl GpuModel<'_> {
                 if std::env::var_os("DSX_PRE_CPU_CMP").is_some() {
                     let cmp = self.g.alloc(n * d * 4)?;
                     self.g.memset(cmp.ptr, n * d * 4)?;
-                    let mut q = ExpQueue { g: &self.g, k: &self.k, gather: "gather_f16", x, rows: pb.rows.ptr, wrow: pb.wrow.ptr, gx16: pb.gx16.ptr, tx16: pb.tx16.ptr, gg: pb.gg.ptr, gu: pb.gu.ptr, h16: pb.h16.ptr, go: pb.go.ptr, w16: pb.w16.ptr, out: cmp.ptr, store: self.exp0.as_ref(), estage: &pb.estage, ev_ready: &pb.ev_ready, ev_free: &pb.ev_free, nstaged: 0 };
-                    q.start()?;
+                    let mut q = ExpQueue { g: &self.g, k: &self.k, gather: "gather_f16", x, rows: pb.rows.ptr, wrow: pb.wrow.ptr, gx16: pb.gx16.ptr, tx16: pb.tx16.ptr, gg: pb.gg.ptr, gu: pb.gu.ptr, h16: pb.h16.ptr, go: pb.go.ptr, w16: pb.w16.ptr, out: cmp.ptr, store: self.exp0.as_ref(), ring: &pb.ring, nstaged: 0 };
                     for &(e, off, nt) in &cpu_spans {
                         self.queue_expert(&mut q, li, e, off, nt)?;
                     }
@@ -1469,8 +1825,39 @@ pub(crate) struct EngramRows {
     gather_s: f64,
 }
 
+unsafe extern "C" {
+    fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+}
+
+/// DSX_ENGRAM_WILLNEED=1: queue the kernel's readahead for every Engram row before reading any. Off by default: the 4K
+/// prefill gather is already hidden behind the layers, cold-cache A/B runs were 7% faster without it (same logits), and
+/// the extra madvise calls cost +0.45 s when they were on. (`engram_gather.rs`'s decode gather has its own switch.)
+fn engram_willneed() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DSX_ENGRAM_WILLNEED").is_ok_and(|v| v == "1"))
+}
+
+/// CPUs the gather threads run on: all but the thread that issues GPU work's (a gather thread time-slicing with it delays
+/// its kernel launches). The expert pool sleeps during prefill, so everything else is free.
+fn gather_cpus() -> &'static [usize] {
+    static C: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    C.get_or_init(|| crate::cpu::pool::topology().all_but_main())
+}
+
+/// Ask the kernel to read the pages of `row` ahead (madvise WILLNEED: queued, not waited for)
+fn willneed(row: &[u8]) {
+    const PAGE: usize = 4096;
+    let a = row.as_ptr() as usize & !(PAGE - 1);
+    let e = (row.as_ptr() as usize + row.len()).div_ceil(PAGE) * PAGE;
+    // ignored when it fails (memory that is not a file mapping has nothing to read ahead)
+    unsafe { madvise(a as *mut std::ffi::c_void, e - a, 3) };
+}
+
 /// Hash the chunk's n-grams, read the distinct rows on 32 plain threads (deep NVMe queue; rayon's pool shares cores
-/// with the spinning CPU-expert workers), then expand them back to per-token order.
+/// with the spinning CPU-expert workers), then expand them back to per-token order. A 4K-token chunk's ~98K rows are
+/// all different and mostly not in the page cache. With DSX_ENGRAM_WILLNEED=1 each thread first queues the reads of its
+/// whole share; by default it faults its rows in one at a time, and the 32 threads keep the drive's queue deep. They run
+/// on every CPU but the GPU-issue thread's (`gather_cpus`).
 pub(crate) fn engram_gather(m: &Model, hist: &[i64], tn: usize, eidx: usize) -> Result<EngramRows> {
     let c = &m.cfg;
     let tabs = m.engram.as_ref().ok_or_else(|| anyhow::anyhow!("engram tables not loaded"))?;
@@ -1487,11 +1874,18 @@ pub(crate) fn engram_gather(m: &Model, hist: &[i64], tn: usize, eidx: usize) -> 
     uniq.dedup();
     let mut ubuf = vec![0f32; uniq.len() * hd];
     let nthreads = 32;
+    let willneed_on = engram_willneed();
+    let cpus = gather_cpus();
     let per_thread = uniq.len().div_ceil(nthreads).max(1);
     std::thread::scope(|sc| {
         for (chunk, idc) in ubuf.chunks_mut(per_thread * hd).zip(uniq.chunks(per_thread)) {
             sc.spawn(move || {
-                crate::cpu::pool::pin_to_set(&crate::cpu::pool::topology().all);
+                crate::cpu::pool::pin_to_set(cpus);
+                if willneed_on {
+                    for &row in idc {
+                        willneed(tab.row_bytes(row as usize));
+                    }
+                }
                 for (o, &row) in chunk.chunks_mut(hd).zip(idc) {
                     tab.row(row as usize, o);
                 }
@@ -1505,4 +1899,68 @@ pub(crate) fn engram_gather(m: &Model, hist: &[i64], tn: usize, eidx: usize) -> 
     }
     let gather_s = t_h.elapsed().as_secs_f64() - hash_s;
     Ok(EngramRows { eidx, rows, n: ids.len(), distinct: uniq.len(), hash_s, gather_s })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 4096 x 2880 experts: Q8_0 (the worst case the budget is cut from) and IQ2_XXS (Maya-S, ~9.14 MB)
+    const Q8: usize = 3 * 4096 * 2880 / 32 * 34;
+    const BUDGET: usize = RING_BUDGET_SLOTS * (Q8 + 4096);
+
+    #[test]
+    fn the_ring_follows_the_experts_within_the_old_budget() {
+        // a Q8_0 model keeps the old four slots; a 2-bit one gets 16 in no more VRAM
+        assert_eq!(ring_slots(Q8, BUDGET, MAX_SLOTS).1, 4);
+        let (slot, slots) = ring_slots(9_140_000, BUDGET, MAX_SLOTS);
+        assert_eq!(slots, 16);
+        assert!(slot >= 9_140_000 && slot % 256 == 0 && slot * slots <= BUDGET);
+        // the cap lowers it (DSX_PREFILL_RING_SLOTS=4 is the old copy-ahead depth), never past MAX_SLOTS or below 2
+        assert_eq!(ring_slots(9_140_000, BUDGET, 4).1, 4);
+        assert_eq!(ring_slots(1_000_000, BUDGET, 1000).1, MAX_SLOTS);
+        assert_eq!(ring_slots(1_000_000, BUDGET, 0).1, 2);
+        // an expert bigger than the budget still gets the two slots that let a copy overlap a compute
+        assert_eq!(ring_slots(BUDGET, BUDGET, MAX_SLOTS).1, 2);
+    }
+
+    #[test]
+    fn the_ring_is_the_copy_ahead_depth_unless_prefetching() {
+        // no prefetch (the default): 4 slots, so GPU0 keeps its experts; the env var wins either way
+        assert_eq!(ring_cap(None, false), 4);
+        assert_eq!(ring_slots(9_140_000, BUDGET, ring_cap(None, false)).1, 4);
+        assert_eq!(ring_cap(None, true), MAX_SLOTS);
+        assert_eq!((ring_cap(Some(8), false), ring_cap(Some(8), true)), (8, 8));
+    }
+
+    #[test]
+    fn a_sum_travels_in_slabs_that_tile_its_rows() {
+        assert_eq!(sum_slabs(0).count(), 0);
+        for n in 1..300 {
+            let slabs: Vec<_> = sum_slabs(n).collect();
+            assert!(!slabs.is_empty() && slabs.len() <= SUM_SLABS, "n {n}");
+            let mut at = 0;
+            for (lo, hi) in slabs {
+                assert!(lo == at && hi > lo, "n {n}: {lo}..{hi} after {at}");
+                at = hi;
+            }
+            assert_eq!(at, n);
+        }
+    }
+
+    /// the streamed experts go to the link that frees up first, in expert order: the same picks whether `prefill_prefetch`
+    /// makes them ahead of the router (every expert present) or `prefill_moe` after it (the same experts, in the same order)
+    #[test]
+    fn links_share_the_experts_deterministically() {
+        let picks = |bw: Vec<f64>, queued: Vec<f64>, n: usize| {
+            let mut p = LinkPlan { streamers: (0..bw.len() - 1).collect(), bw, queued };
+            (0..n).map(|_| p.pick(9.0e6)).collect::<Vec<_>>()
+        };
+        assert_eq!(picks(vec![1.0, 1.0], vec![0.0, 0.0], 6), [0, 1, 0, 1, 0, 1]);
+        // a link twice as fast takes twice as many (a tie goes to the lower link), and one that starts with x queued takes fewer
+        assert_eq!(picks(vec![2.0, 1.0], vec![0.0, 0.0], 6), [0, 0, 1, 0, 0, 1]);
+        assert_eq!(picks(vec![1.0, 1.0], vec![0.0, 2.5e7], 4), [0, 0, 0, 1]);
+        // and the same picks every time
+        assert_eq!(picks(vec![1.0, 1.0, 0.5], vec![0.0; 3], 20), picks(vec![1.0, 1.0, 0.5], vec![0.0; 3], 20));
+    }
 }

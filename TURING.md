@@ -20,6 +20,9 @@ On other architectures the kernels exist as `__trap()` stubs and the host only s
 | `sparse_attn_tc75`, `sparse_attn_tc75_fast` | `nvidia/src/attn.rs`, `dsx.cu` | Sparse attention on fp16 `m16n8k8` tensor cores |
 | `expert_fast` int8 MMA (`imma8816`) | `nvidia/src/kernels/sm75.cuh`, `expert_fast.cuh` | Routed-expert GEMV on Turing's native int8 MMA |
 | `gemv_q5g4`, `gemv_q5s8` (+ `_1`, `_1_col` forms), `gemv_q6g4_1_col` | `dsx.cu` | Q5_K and Q6_K dense GEMVs for 1 and multiple tokens (upstream had the base `q5p` and `q6p` plane kernels) |
+| `iq2xxs_gemm_hmma75_t16`, `_t32`, `_t64` | `turing_custom.cuh`, `nvidia/src/gpumodel/prefill.rs` | Fused IQ2_XXS prefill expert GEMM on f16 `m16n8k8` HMMA: it reads the raw GGUF bytes, so the f16 expansion (`dequant_f16_iq8`) and cuBLAS are skipped for experts with up to 256 tokens (`DSX_PREFILL_HMMA=0` opts out) |
+| `q8a_dot` (the `gemv_q8r*` family) | `dsx.cu` | Coalesced Q8_0 dot: a warp walks 128-element segments with fully coalesced weight and activation loads (452 to 543 GB/s across shapes, about 88% of the 616 GB/s GDDR6 peak at best; on 5120 x 5120 it reads 486 GB/s against 455 GB/s for the old kernel, +7%) |
+| `argmax_f32`, `hc_add_post_rows` | `dsx.cu` | Device-side greedy argmax for decode (`step_argmax`, 8-byte readback) and a row-batched hyper-connection post-add for continuous batching |
 
 `sm75.cuh` holds the shared helpers (`ldmatrix`, int8 and f16 MMA wrappers) and keeps the dp4a fallback for sm_70.
 
@@ -30,13 +33,17 @@ On other architectures the kernels exist as `__trap()` stubs and the host only s
   It reads physical-core sibling groups from sysfs and places one worker per physical core on large servers (tested layout: 20C/40T Xeon E5-2698 v4).
   Two physical cores are kept for GPU issue and the coordinator, two more for Engram and tiering helpers.
   The original 12700K reference layout is used only when exactly CPUs `0..20` are allowed.
+  `DSX_POOL_SMT=1` also runs a worker on the SMT sibling of each pool core (36 workers on the 20C/40T Xeon), and `DSX_POOL_JOIN=1` lets the calling thread run expert work when it is pinned alone outside the pool.
+- `rows_iq2_xxs_asm` in `qdot.rs`: a spill-free inline-asm IQ2_XXS kernel for Haswell and Broadwell AVX2 CPUs, 1 to 4 tokens, bit-exact against the default kernel.
+  In the `cpubench` pool test (T = 1, reading from RAM) 36 threads read 36.5 GB/s, against 29.5 GB/s with the previous kernel.
 
 ### Hybrid Dense-TP2 (`DSX_DENSE_TP2=1`)
 
 `nvidia/src/gpumodel/tp2.rs` splits the bandwidth-heavy dense sub-layers across both GPUs on single-token decode steps while keeping whole-expert placement unchanged.
 Attention is split by heads and groups with one mapped-host all-reduce per layer (about 18 us p50 on 2x 2080 Ti).
 The shared expert is split by rows and columns and adds its partial straight into the existing handoff, with no extra sync.
-It is opt-in because it costs about 4 GB on GPU1, which pushes some experts to the CPU: on Maya-S IQ2_XXS it was 7% slower at B=1 (18.51 against 19.98 tok/s), so measure it on your own model.
+It is opt-in because it costs about 4 GB on GPU1, which pushes some experts to the CPU: on Maya-S IQ2_XXS it was 7% slower at B=1 (18.51 against 19.98 tok/s) before Milestone 2, so measure it on your own model.
+After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with the SMT pool it was 5.5% faster at B=1 (34.18 against 32.41 tok/s, see below).
 
 ### Continuous batching (`dsx-server --parallel N`, N = 2 to 8)
 
@@ -79,6 +86,41 @@ Adaptive expert placement keeps learning during a session, so early and late run
 
 Models: AtomicChat `IQ2_XS-Engram-Q2_K` and Maya-S `IQ2_XXS` (with an Unsloth IQ4_NL Engram table), both DeepSeek-V4.1-Flash-1214.
 
+### Milestone 2 progression (Maya-S IQ2_XXS, ctx 16384)
+
+"Before" is the pre-Wave-1 commit `c38042e`: its recorded bests, and a control binary built from it and run in the same time windows.
+"After" is the Milestone 2 build.
+The tables below this one are the earlier pre-Milestone 2 measurements, kept for reference.
+
+| Measure | Before | After |
+|---|---:|---:|
+| 4K prefill (`--chunk 4096`, 1 token out) | 636 to 642 tok/s | **658 tok/s** (6.22 to 6.23 s) |
+| B=1 decode (`dsx gen`) | 28.0 to 30.3 tok/s | **34.2 tok/s** (29.3 ms per token) |
+| B=4 aggregate (`bench-batch`) | 36.5 to 40.4 tok/s | **56.0 tok/s** (fast mode) |
+| B=8 aggregate (`bench-batch`) | 37.7 to 47.6 tok/s | **68.7 tok/s** (fast mode) |
+| `dsx-server --parallel 8`, 8 concurrent requests | 28.0 tok/s (Wave 1 build) | **48.9 to 49.0 tok/s** |
+
+- **4K prefill:** the fused `iq2xxs_gemm_hmma75_t16/t32/t64` GEMM is 2.1 to 4.9x faster than dequant plus cuBLAS at 16 to 64 tokens per expert, and 94.8% of expert GEMMs take it (the rest have more than 256 tokens).
+  With it off the same build measures 626 tok/s.
+- **B=1 decode:** `DSX_DENSE_TP2=1 DSX_POOL_SMT=1 DSX_POOL_JOIN=1 DSX_DEFER=2 DSX_ENGRAM_PERSIST=1`.
+  Measured steps within the new build: the SMT pool is +8.6% (29.84 to 32.41 tok/s), and TP2 on top of it is +5.5% (34.18).
+  Also in this build and not isolated one by one: the coalesced `q8a_dot`, `rows_iq2_xxs_asm`, `argmax_f32` with a pinned prologue, and the tightened TP2 reserve (51 more experts on GPU1).
+  `DSX_EVPROF` now attributes all but 0.02 ms of each token (5.7 ms was unattributed before), which is accounting and not a measured saving.
+  Same-window control (TP2=1 on both sides): 33.6 to 33.7 against 29.9 to 30.2 tok/s.
+- **B=4 and B=8:** `DSX_DENSE_TP2=0 DSX_POOL_JOIN=1 DSX_ENGRAM_PERSIST=1`.
+  The fast-mode means pool runs with `DSX_POOL_SMT` off and on and `DSX_DEFER` 1 and 2.
+  The runs with `DSX_POOL_SMT=1 DSX_DEFER=2` alone gave B=4 56.6 and 62.0, and B=8 69.4.
+  Also in this build and not isolated: row-batched CPU deferral, `hc_add_post_rows` and the 36-thread pool.
+  SMT=1 against SMT=0 in fast mode was +6 to +18%.
+- **Server:** all 24 requests over three runs returned HTTP 200 with a coherent Rust answer, and the 8 outputs of a run were identical.
+
+Batch throughput on this box is bimodal, and this is not fixed.
+Each `bench-batch` run lands in a fast or a slow mode with about 2x the CPU cost per expert read, and the cause was not found (it is not THP, foreign load, clocks, thermals or the binary).
+The B=4 and B=8 figures above are fast-mode means (B=4: n=5, range 51.1 to 62.0. B=8: n=4, range 63.0 to 74.5).
+Slow mode gave 30.8 (B=4) and 34.2 (B=8) tok/s, and it was 10 of 14 B=8 runs, so it is the common case today.
+The new build still beat the control in all three same-window pairs when both were slow (B=8: +19 to +31%).
+The "before" B=4 and B=8 upper values (40.4 and 47.6) are earlier recorded baselines that the control did not reproduce (its best was 36.5 and 37.7).
+
 ### Continuous batching, aggregate tok/s (`dsx bench-batch`, ctx 16384, 64 tokens per stream, `DSX_DENSE_TP2=0`)
 
 | B | Maya-S IQ2_XXS | AtomicChat IQ2_XS |
@@ -109,8 +151,19 @@ Suffix speculation was enabled in the Maya-S server smoke runs (active only in t
 ### Correctness checks
 
 - `cargo test -p dsx-core`: 95 of 95 pass (79 unit, 1 native-quant, 14 server, 1 t16 golden).
-- CUDA unit tests on real 2080 Ti hardware: 7 of 7 pass (3 in `gpu_expert_fast`, 4 in `gpu_turing_custom`: `indexer_score_tc75`, `sparse_attn_tile75`, `gemv_q8_imma75` against their reference kernels, plus an exact-parity check of `verify_route_mask`).
-- Batch parity: stream 0's 16 greedy tokens are identical at B = 1, 2 and 4 (`bench-batch`, `DSX_TIER=0 DSX_ADAPT=0 DSX_DENSE_TP2=0 DSX_IMMA_Q8=0`, fixed placement).
+- `cargo test -p dsx --features cuda --lib`: 126 of 126 pass.
+- CUDA unit tests on real 2080 Ti hardware: 9 of 9 pass (3 in `gpu_expert_fast`, 6 in `gpu_turing_custom`: `indexer_score_tc75`, `sparse_attn_tile75`, `gemv_q8_imma75` against their reference kernels, an exact-parity check of `verify_route_mask`, the `q8a_dot` GEMV family for exactness, and `iq2xxs_gemm_hmma75` for accuracy at its edge cases).
+- Batch parity, Maya-S: stream 0's 16 greedy tokens are identical at B = 1, 2 and 4 on two prompts, and one of them repeated exactly on a second run (`bench-batch`, `DSX_TIER=0 DSX_ADAPT=0 DSX_DENSE_TP2=0 DSX_IMMA_Q8=0`, fixed placement).
+  Before the fix Maya-S diverged at B >= 2: one token ran the `wo_a` Q8_0 groups in `gemv_q8g` and more than one ran a split-K path, which sums in a different order.
+  `gemv_rows_ld` now keeps `wo_a` on the `gemv_q8g` arithmetic at any token count.
+  Not covered: `DSX_DEFER` set, `DSX_DENSE_TP2=1`, `DSX_IMMA_Q8` on, and `--dspark`.
+  On one prompt the batch path and a native `dsx gen` agree for 7 tokens and then differ at a near-tie (both read as fluent text).
+- Batch parity, AtomicChat: 16 of 16 at B = 1, 2 and 4 on two prompts on the Wave 1 build. It was not re-run on the Milestone 2 build.
+  On the prompt whose first token is EOS (flat logits) the Wave 1 build decoded digits where the control decoded text.
+  That was attributed to the fragile prompt and not isolated.
+- The fused prefill GEMM is not bit-exact against dequant plus cuBLAS (the summation order differs).
+  On a 4K prompt the top 5 next-token ids and their order are identical and the logits shift by up to 0.19.
+  KL divergence and other quality metrics were not measured.
 
 ## Building and testing
 
@@ -133,6 +186,9 @@ cargo run --release -p dsx --features cuda -- bench-batch --model <first-shard.g
 
 - Tuned and measured only on 2x 2080 Ti with one Xeon model.
   Other Turing parts and other CPUs are untested.
-- `DSX_DENSE_TP2` and `DSX_VERIFY_TAIL` are off by default because neither won in the measurements above.
+- `DSX_VERIFY_TAIL` is off by default because it did not win in the measurements above.
+- `DSX_DENSE_TP2`, `DSX_POOL_SMT` and `DSX_POOL_JOIN` are also off by default.
+  The 34.2 tok/s B=1 result used all three (TP2 off with SMT and JOIN on measured 32.4), and TP2 holds about 400 fewer experts on GPU1 (1938 against 2346), so measure it on your own model.
+- `DSX_PREFILL_HMMA` is on by default on sm_75 and is not bit-exact, so set `DSX_PREFILL_HMMA=0` if you need the dequant plus cuBLAS numerics.
 - Suffix speculation does nothing under `--parallel` above 1.
 - The Maya-S quality figures published by its authors assume Maya's own Engram table, which these runs did not use.

@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 
-use super::batch_sched::{DramBudgetAdmission, DramBudgetConfig, DpTimeSlicer, StepKind};
+use super::batch_sched::{prefill_chunk_end, DramBudgetAdmission, DramBudgetConfig, DpTimeSlicer, StepKind};
 use super::engine::{BatchEngine, Engine, Finish, GenParams, GenStats};
 use super::prefix::{
     best_rewind_point, choose_prefix_reuse, classify_lineage, longest_common_prefix, select_session, CacheAction,
@@ -536,25 +536,23 @@ fn prefill_with_anchors(
     };
     let mut anchor_failed = false;
     while s0 < tokens.len() {
-        let mut e = (s0 + pb.tmax).min(tokens.len());
-        if e < tokens.len() && tokens.len() - e < cone {
-            e = tokens.len().saturating_sub(cone).max(s0 + 1);
-        }
-        let last = e == tokens.len();
-        match gm.prefill_chunk(&pb, &tokens[s0..e], last) {
-            Ok(v) => {
+        // plan the next chunk (the last must hold the cone; `--chunk` below it is an error, not one-token chunks), run it
+        let step = prefill_chunk_end(s0, tokens.len(), pb.tmax, cone).and_then(|e| gm.prefill_chunk(&pb, &tokens[s0..e], e == tokens.len()).map(|v| (e, v)));
+        let e = match step {
+            Ok((e, v)) => {
                 if let Some(v) = v {
                     logits = Some(v);
                 }
+                e
             }
-            Err(e) => {
+            Err(err) => {
                 gm.pb = Some(pb);
                 for (_, st) in anchors.drain(..) {
                     st.free(arena);
                 }
-                return Err(e);
+                return Err(err);
             }
-        }
+        };
         s0 = e;
         let abs = gm.pos;
         // the final chunk ends on the prompt boundary (the prompt checkpoint covers it)
@@ -1395,6 +1393,14 @@ pub fn real_batch_engine(args: &RealEngineArgs) -> Result<Box<dyn BatchEngine>> 
         n_layers: m.cfg.n_layers,
         ..DramBudgetConfig::default()
     };
+    // a prefill chunk can hold at most the rows the prefill buffers were sized for (`--chunk`; the engine used to round it
+    // up to 128, which overran a smaller buffer), and every chunk but the last skips the decoder half, so a prompt longer
+    // than one chunk needs a chunk that holds the decoder cone
+    let chunk = gm.pb.as_ref().map_or(args.chunk.max(1), |p| p.tmax);
+    let cone = gm.cone();
+    if chunk < cone {
+        tracing::warn!(chunk, cone, "--chunk is below the decoder cone: prompts longer than one chunk are rejected; start with --chunk >= {cone}");
+    }
     Ok(Box::new(RealBatch {
         gm,
         scratch,
@@ -1403,8 +1409,19 @@ pub fn real_batch_engine(args: &RealEngineArgs) -> Result<Box<dyn BatchEngine>> 
         reqs: Vec::with_capacity(max_slots),
         admission: DramBudgetAdmission::new(cfg),
         slicer: DpTimeSlicer::new(0.50, 250.0),
-        chunk: args.chunk.max(128),
+        chunk,
     }))
+}
+
+impl RealBatch {
+    /// Plan and run request `ri`'s next prefill chunk: (the prompt position it reached, the logits when it was the last).
+    fn prefill_one_chunk(&mut self, ri: usize) -> Result<(usize, Option<Vec<f32>>)> {
+        let (slot_idx, start, total) = (self.reqs[ri].slot_idx, self.reqs[ri].prefilled, self.reqs[ri].prompt.len());
+        let end = prefill_chunk_end(start, total, self.chunk, self.gm.cone())?;
+        let chunk = self.reqs[ri].prompt[start..end].to_vec();
+        let logits = self.gm.prefill_slot_chunk(&mut self.slots[slot_idx], &chunk, end == total)?;
+        Ok((end, logits))
+    }
 }
 
 impl BatchEngine for RealBatch {
@@ -1437,16 +1454,11 @@ impl BatchEngine for RealBatch {
             StepKind::Prefill => {
                 let t0 = Instant::now();
                 let ri = self.reqs.iter().position(|r| !r.ready_decode).unwrap();
-                let (slot_idx, start, total) = (self.reqs[ri].slot_idx, self.reqs[ri].prefilled, self.reqs[ri].prompt.len());
-                let cone = self.gm.cone();
-                let mut end = (start + self.chunk).min(total);
-                if end < total && total - end < cone {
-                    end = total.saturating_sub(cone).max(start + 1);
-                }
-                let is_last = end == total;
-                let chunk = self.reqs[ri].prompt[start..end].to_vec();
-                let logits = self.gm.prefill_slot_chunk(&mut self.slots[slot_idx], &chunk, is_last)?;
+                // `next_action` marked this step in flight: it ends here whether the chunk ran or failed. Propagating the
+                // error first left it in flight for good, and the engine then never stepped again.
+                let r = self.prefill_one_chunk(ri);
                 self.slicer.finish_prefill(t0.elapsed().as_secs_f64() * 1e3);
+                let (end, logits) = r?;
                 self.reqs[ri].prefilled = end;
                 if let Some(mut raw) = logits {
                     if let Some(h) = &self.reqs[ri].hes {
@@ -1471,12 +1483,25 @@ impl BatchEngine for RealBatch {
                 let dec_indices: Vec<usize> = self.reqs.iter().enumerate().filter(|(_, r)| r.ready_decode).map(|(i, _)| i).collect();
                 let active_slots: Vec<usize> = dec_indices.iter().map(|&i| self.reqs[i].slot_idx).collect();
                 let tokens: Vec<u32> = dec_indices.iter().map(|&i| self.reqs[i].next_tok.unwrap()).collect();
-                let picks_before = self.gm.cpu_picks();
-                let logits_batch = self.gm.decode_batch_step(&self.scratch, &mut self.slots, &active_slots, &tokens)?;
-                let picks_after = self.gm.cpu_picks();
-                let cpu_picks_step = picks_after.1.saturating_sub(picks_before.1) as usize;
-                self.admission.observe_step(dec_indices.len(), cpu_picks_step, cpu_picks_step);
-                self.slicer.finish_decode(t0.elapsed().as_secs_f64() * 1e3);
+                let cpu_before = self.gm.cpu_stats();
+                let r = self.gm.decode_batch_step(&self.scratch, &mut self.slots, &active_slots, &tokens);
+                let cpu = self.gm.cpu_stats().since(&cpu_before);
+                // as for prefill: the step ends whether it succeeded or failed
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                self.slicer.finish_decode(ms);
+                let logits_batch = r?;
+                // the step's CPU picks and the distinct CPU experts it read: their ratio is how many rows shared a read, which
+                // is what lets the admission control price B streams below B x one stream's DRAM traffic
+                self.admission.observe_step(dec_indices.len(), cpu.cpu_picks as usize, cpu.unique as usize);
+                tracing::debug!(
+                    b = dec_indices.len(),
+                    step_ms = format_args!("{ms:.1}"),
+                    cpu_busy_ms = format_args!("{:.1}", cpu.busy_ns as f64 * 1e-6),
+                    cpu_wait_ms = format_args!("{:.1}", cpu.idle_ns as f64 * 1e-6),
+                    cpu_picks = cpu.cpu_picks,
+                    cpu_expert_reads = cpu.unique,
+                    "decode step"
+                );
 
                 let mut out = Vec::with_capacity(dec_indices.len());
                 for (&ri, mut raw) in dec_indices.iter().zip(logits_batch.into_iter()) {

@@ -62,6 +62,7 @@ static Q2_IDX: [u8; 128] = q2_idx();
 static T1_IDX: [u8; 160] = t1_idx();
 /// 1 KB L1d-resident sign byte masks for `KSIGNS_IQ2XS` (128 entries x 8 bytes: 0xFF = -1, 0x01 = +1).
 /// Replaces the 6-instruction vector sign expansion in `rows_iq2_xs` and the 256 KB L2-thrashing table in `rows_iq2_xxs`.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))] // only the x86_64 kernels use it
 fn ksigns_mask() -> &'static [u64; 128] {
     static T: std::sync::OnceLock<[u64; 128]> = std::sync::OnceLock::new();
     T.get_or_init(|| {
@@ -74,6 +75,7 @@ fn ksigns_mask() -> &'static [u64; 128] {
 }
 
 /// 2 KB L1d-resident sign byte masks for arbitrary 8-bit sign bytes (`IQ2_S`): 0xFF = -1, 0x01 = +1.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))] // only the x86_64 kernels use it
 fn sign_mask_256() -> &'static [u64; 256] {
     static T: std::sync::OnceLock<[u64; 256]> = std::sync::OnceLock::new();
     T.get_or_init(|| {
@@ -82,6 +84,121 @@ fn sign_mask_256() -> &'static [u64; 256] {
             u64::from_le_bytes(b)
         })
     })
+}
+
+/// `iq2xxs_prep`'s output for up to 32 blocks: sign dwords and scale dwords, 8 per block.
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(32))]
+struct Iq2Scratch {
+    s: [u32; 256],
+    l: [u32; 256],
+}
+
+/// IQ2_XXS kernel choice: 0 = auto (`rows_iq2_xxs_asm` on Haswell/Broadwell-class Intel CPUs for 1 to 4 tokens,
+/// `rows_iq2_xxs_v2` for the token counts it is measurably faster at, the default kernel otherwise), 1 = always the default,
+/// 2 = always `rows_iq2_xxs_v2`, 3 = `rows_iq2_xxs_asm` for 1 to 4 tokens (the default kernel beyond).
+/// DSX_CPU_IQ2XXS=auto|old|v2|asm sets it at start.
+#[cfg(target_arch = "x86_64")]
+fn iq2xxs_mode() -> &'static std::sync::atomic::AtomicU8 {
+    static MODE: std::sync::OnceLock<std::sync::atomic::AtomicU8> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| {
+        std::sync::atomic::AtomicU8::new(match std::env::var("DSX_CPU_IQ2XXS").as_deref() {
+            Ok("old") | Ok("v1") => 1,
+            Ok("v2") => 2,
+            Ok("asm") => 3,
+            _ => 0,
+        })
+    })
+}
+
+/// Auto mode runs `rows_iq2_xxs_v2` for exactly the token counts in this mask (bit t): only 6. Interleaved A/B on a
+/// Xeon E5-2698 v4 (`cpubench ab`, best of 10, 8 and 16 threads, 6-expert calls streamed from RAM): the default kernel's
+/// T=6 instantiation runs at 2.5 / 4.5 GB/s, slower than its own T=8 (4.3 / 6.6), against 4.5 / 8.3 for v2 (1.8x); at
+/// every other T from 1 to 8 the two are within 10% of each other (v2 slightly behind at T=2, 5 and 8).
+#[cfg(target_arch = "x86_64")]
+const IQ2XXS_V2_TOKENS: u16 = 1 << 6;
+
+/// Auto mode runs `rows_iq2_xxs_asm` for the token counts in this mask: 1 to 4 (it holds the token sums in 4 ymm registers).
+/// Measured on a Xeon E5-2698 v4 (numbers in the doc of `rows_iq2_xxs_asm`).
+#[cfg(target_arch = "x86_64")]
+const IQ2XXS_ASM_TOKENS: u16 = 0b1_1110;
+
+/// True on Intel Haswell and Broadwell cores (client and server): `vpmaddubsw` and `vpmaddwd` on port 0 only, one 256-bit
+/// shuffle port, the machine `rows_iq2_xxs_asm` was written and timed on. Other AVX2 CPUs keep the intrinsics kernels
+/// (`DSX_CPU_IQ2XXS=asm` forces the asm kernel anywhere with AVX2 and FMA).
+#[cfg(target_arch = "x86_64")]
+fn haswell_broadwell() -> bool {
+    static YES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *YES.get_or_init(|| {
+        let r = std::arch::x86_64::__cpuid(0);
+        if !(r.ebx == 0x756e_6547 && r.edx == 0x4965_6e69 && r.ecx == 0x6c65_746e) {
+            return false; // not GenuineIntel
+        }
+        let eax = std::arch::x86_64::__cpuid(1).eax;
+        let family = (eax >> 8) & 0xf;
+        let model = ((eax >> 4) & 0xf) | (((eax >> 16) & 0xf) << 4);
+        // Haswell 0x3C 0x3F 0x45 0x46, Broadwell 0x3D 0x47 0x4F 0x56
+        family == 6 && matches!(model, 0x3C | 0x3F | 0x45 | 0x46 | 0x3D | 0x47 | 0x4F | 0x56)
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn iq2xxs_v2(t: usize) -> bool {
+    match iq2xxs_mode().load(std::sync::atomic::Ordering::Relaxed) {
+        1 | 3 => false,
+        2 => true,
+        _ => IQ2XXS_V2_TOKENS >> t & 1 == 1,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn iq2xxs_asm(isa: Isa, t: usize) -> bool {
+    match iq2xxs_mode().load(std::sync::atomic::Ordering::Relaxed) {
+        3 => t <= 4,
+        0 => isa == Isa::Avx2 && IQ2XXS_ASM_TOKENS >> t & 1 == 1 && haswell_broadwell(),
+        _ => false,
+    }
+}
+
+/// The IQ2_XXS kernels, for `set_iq2xxs_mode`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Iq2xxsKernel {
+    /// the measured best per token count (the default)
+    Auto,
+    /// `rows_iq2_xxs`
+    Old,
+    /// `rows_iq2_xxs_v2` for every token count
+    V2,
+    /// `rows_iq2_xxs_asm` for 1 to 4 tokens, `rows_iq2_xxs` beyond
+    Asm,
+}
+
+/// Force an IQ2_XXS kernel (or `Auto`) for the calls that follow, for A/B runs inside one process. Not for use while
+/// another thread is inside `dot_rows`: it would just switch kernels mid-run.
+pub fn set_iq2xxs_mode(k: Iq2xxsKernel) {
+    #[cfg(target_arch = "x86_64")]
+    iq2xxs_mode().store(
+        match k {
+            Iq2xxsKernel::Auto => 0,
+            Iq2xxsKernel::Old => 1,
+            Iq2xxsKernel::V2 => 2,
+            Iq2xxsKernel::Asm => 3,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = k;
+}
+
+/// Force the default IQ2_XXS kernel (`Some(false)`), `rows_iq2_xxs_v2` for every token count (`Some(true)`) or the
+/// auto choice (`None`) for the calls that follow, for A/B runs inside one process (`cpubench ab`). Not for use while
+/// another thread is inside `dot_rows`: it would just switch kernels mid-run.
+pub fn set_iq2xxs_kernel(v2: Option<bool>) {
+    set_iq2xxs_mode(match v2 {
+        None => Iq2xxsKernel::Auto,
+        Some(false) => Iq2xxsKernel::Old,
+        Some(true) => Iq2xxsKernel::V2,
+    });
 }
 
 /// True on x86_64 CPUs with fast hardware BMI2 `pdep` (Intel Haswell/Broadwell+ and AMD Zen 3+).
@@ -93,13 +210,13 @@ fn fast_bmi2() -> bool {
             return false;
         }
         // Check CPUID vendor: Intel always has 3-cycle 1/clk hardware pdep on BMI2 CPUs.
-        let r = unsafe { std::arch::x86_64::__cpuid(0) };
+        let r = std::arch::x86_64::__cpuid(0);
         let is_intel = r.ebx == 0x756e_6547 && r.edx == 0x4965_6e69 && r.ecx == 0x6c65_746e; // "GenuineIntel"
         if is_intel {
             return true;
         }
         // AMD Zen 3+ (family >= 0x19) also has fast hardware pdep.
-        let r1 = unsafe { std::arch::x86_64::__cpuid(1) };
+        let r1 = std::arch::x86_64::__cpuid(1);
         let base_fam = (r1.eax >> 8) & 0xf;
         let ext_fam = (r1.eax >> 20) & 0xff;
         let fam = if base_fam == 0xf { base_fam + ext_fam } else { base_fam };
@@ -228,6 +345,7 @@ impl QAct {
             .collect()
     }
 
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))] // only the x86_64 kernels use it
     fn tok(&self, tok: usize, ty: GType) -> Tok {
         assert!(self.has(ty), "activation lacks the {ty:?} layout");
         let n = self.n;
@@ -325,6 +443,7 @@ fn dword_neg_sums(planes: &[i8], neg: &mut [i32]) {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))] // only the x86_64 kernels use it
 struct Tok {
     x: *const i8,
     o: *const i32,
@@ -455,6 +574,8 @@ fn dot_rows_isa(isa: Isa, ty: GType, rows: &[u8], cols: usize, act: &QAct, toks:
             GType::Iq3Xxs => go!(rows_iq3_xxs),
             GType::Q3K => go!(rows_q3_k),
             GType::Q8_0 => go!(rows_q8_0),
+            GType::Iq2Xxs if iq2xxs_asm(isa, tc.len()) => go!(rows_iq2_xxs_asm),
+            GType::Iq2Xxs if iq2xxs_v2(tc.len()) => go!(rows_iq2_xxs_v2),
             GType::Iq2Xxs => go!(rows_iq2_xxs),
             GType::Iq1S => go!(rows_iq1_s),
             GType::Iq2Xs => go!(rows_iq2_xs),
@@ -493,6 +614,7 @@ pub fn dot_rows_scalar(
 }
 
 #[inline(always)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))] // only the x86_64 kernels use it
 fn q3k_scales(raw: &[u8]) -> [i8; 16] {
     let a = |i: usize| u32::from_le_bytes(raw[4 * i..4 * i + 4].try_into().unwrap());
     let (a0, a1, tmp) = (a(0), a(1), a(2));
@@ -510,6 +632,90 @@ fn q3k_scales(raw: &[u8]) -> [i8; 16] {
     o
 }
 
+/// Inline-asm building blocks of `rows_iq2_xxs_asm` (defined outside `isa_kernels!`: a `macro_rules!` nested in it would
+/// capture its `$` fragments). One 32-weight group is decoded into ymm0 (grid row: 4 `vpbroadcastq` table loads merged by 3
+/// `vpblendd`, none of them a port-5 shuffle), ymm1 (+-1 sign bytes from the prep scratch, `vpshufb` + `vpand` + `vpcmpeqb` +
+/// `vpor`) and ymm2 (the 2 * scale + 1 `madd` factor), then every token adds
+/// `madd(maddubs(grid, sign(x, signs)), factor)` to its accumulator ymm5 + j. Registers are fixed: ymm0..3 temporaries,
+/// ymm5..8 token sums, ymm9..11 constants, ymm12..15 float accumulators; there is nothing for the compiler to spill.
+#[cfg(target_arch = "x86_64")]
+macro_rules! iq2x_dec {
+    ($g:literal) => {
+        concat!(
+            "movzx {i0:e}, byte ptr [{p} + 8*", $g, "]\n",
+            "movzx {i1:e}, byte ptr [{p} + 8*", $g, " + 1]\n",
+            "vpbroadcastq ymm0, qword ptr [{grid} + {i0:r}*8]\n",
+            "vpbroadcastq ymm1, qword ptr [{grid} + {i1:r}*8]\n",
+            "movzx {i0:e}, byte ptr [{p} + 8*", $g, " + 2]\n",
+            "movzx {i1:e}, byte ptr [{p} + 8*", $g, " + 3]\n",
+            "vpbroadcastq ymm2, qword ptr [{grid} + {i0:r}*8]\n",
+            "vpbroadcastq ymm3, qword ptr [{grid} + {i1:r}*8]\n",
+            "vpblendd ymm0, ymm0, ymm1, 0xCC\n",
+            "vpblendd ymm2, ymm2, ymm3, 0xCC\n",
+            "vpblendd ymm0, ymm0, ymm2, 0xF0\n",
+            "vpbroadcastd ymm1, dword ptr [{sb} + 4*", $g, "]\n",
+            "vpshufb ymm1, ymm1, ymm9\n",
+            "vpand ymm1, ymm1, ymm10\n",
+            "vpcmpeqb ymm1, ymm1, ymm10\n",
+            "vpor ymm1, ymm1, ymm11\n",
+            "vpbroadcastd ymm2, dword ptr [{sb} + 1024 + 4*", $g, "]\n",
+        )
+    };
+}
+#[cfg(target_arch = "x86_64")]
+macro_rules! iq2x_tok {
+    ($t:literal, $j:literal, $g:literal) => {
+        concat!(
+            "vmovdqu ymm3, ymmword ptr [{x", $j, "} + 32*", $g, "]\n",
+            "vpsignb ymm3, ymm3, ymm1\n",
+            "vpmaddubsw ymm3, ymm0, ymm3\n",
+            "vpmaddwd ymm3, ymm3, ymm2\n",
+            "vpaddd ymm", $t, ", ymm", $t, ", ymm3\n",
+        )
+    };
+}
+#[cfg(target_arch = "x86_64")]
+macro_rules! iq2x_g1 {
+    ($g:literal) => {
+        concat!(iq2x_dec!($g), iq2x_tok!(5, 0, $g))
+    };
+}
+#[cfg(target_arch = "x86_64")]
+macro_rules! iq2x_g2 {
+    ($g:literal) => {
+        concat!(iq2x_dec!($g), iq2x_tok!(5, 0, $g), iq2x_tok!(6, 1, $g))
+    };
+}
+#[cfg(target_arch = "x86_64")]
+macro_rules! iq2x_g3 {
+    ($g:literal) => {
+        concat!(iq2x_dec!($g), iq2x_tok!(5, 0, $g), iq2x_tok!(6, 1, $g), iq2x_tok!(7, 2, $g))
+    };
+}
+#[cfg(target_arch = "x86_64")]
+macro_rules! iq2x_g4 {
+    ($g:literal) => {
+        concat!(iq2x_dec!($g), iq2x_tok!(5, 0, $g), iq2x_tok!(6, 1, $g), iq2x_tok!(7, 2, $g), iq2x_tok!(8, 3, $g))
+    };
+}
+#[cfg(target_arch = "x86_64")]
+macro_rules! iq2x_block {
+    ($gm:ident) => {
+        concat!($gm!(0), $gm!(1), $gm!(2), $gm!(3), $gm!(4), $gm!(5), $gm!(6), $gm!(7))
+    };
+}
+/// block epilogue of token j: float accumulator ymm($a) += float(sum ymm($t)) * the block scale
+#[cfg(target_arch = "x86_64")]
+macro_rules! iq2x_ep {
+    ($t:literal, $a:literal, $j:literal) => {
+        concat!(
+            "vcvtdq2ps ymm", $t, ", ymm", $t, "\n",
+            "vbroadcastss ymm0, dword ptr [{sc} + 4*", $j, "]\n",
+            "vfmadd231ps ymm", $a, ", ymm", $t, ", ymm0\n",
+        )
+    };
+}
+
 /// The SIMD kernels, compiled once per instruction set (`isa`). They differ only in `dp`, the u8 x i8 -> i32
 /// dot product of four byte pairs added to s: AVX-VNNI's and AVX-512 VNNI's vpdpbusd, or AVX2's
 /// vpmaddubsw + vpmaddwd. The AVX2 form is exact here because no byte pair sums past i16: the largest is
@@ -519,6 +725,7 @@ macro_rules! isa_kernels {
         #[cfg(target_arch = "x86_64")]
         mod $m {
             use super::*;
+            use std::arch::asm;
 
             #[inline]
             #[target_feature(enable = $feat)]
@@ -526,6 +733,7 @@ macro_rules! isa_kernels {
                 $dp
             }
 
+            #[allow(dead_code)] // the `avx2_bmi2` copy is not dispatched to (quantization runs the plain AVX2 one)
             #[target_feature(enable = $feat)]
             pub(super) unsafe fn quantize_block(r: &QActRaw, tok: usize, blk: usize, x: &[f32; QK]) {
                 let xp = x.as_ptr();
@@ -796,6 +1004,7 @@ macro_rules! isa_kernels {
 
             /// Former scalar-build Q2_K kernel, kept only as the bit-identity reference for `rows_q2_k`.
             #[cfg(test)]
+            #[allow(dead_code)] // the tests compare the vnni, vnni512 and avx2 copies; the avx2_bmi2 copy is the same source
             #[target_feature(enable = $feat)]
             pub(super) unsafe fn rows_q2_k_v1<const T: usize>(w: &[u8], nr: usize, cols: usize, tp: &[Tok; MAX_T], out: *mut f32, os: usize) {
                 let nb = cols / 256;
@@ -965,9 +1174,170 @@ macro_rules! isa_kernels {
                 }
             }
 
+            /// IQ2_XXS prep for `nb` consecutive 66-byte blocks of one row: per block 8 dwords of sign bytes and 8 dwords of
+            /// scales, group `ib` at dword `ib`. A sign dword holds the group's four sign bytes (7 stored bits
+            /// per 8 weights spread to one byte each, bit 7 = their parity, as `KSIGNS_IQ2XS`); a scale dword holds
+            /// `2 * sc + 1` in both 16-bit halves (the `madd` operand). 8 groups at once in ymm replace the per-group table
+            /// lookups of `rows_iq2_xxs`: about 2 vector uops per group against 4 loads and 3 shuffles.
+            #[inline]
+            #[target_feature(enable = $feat)]
+            unsafe fn iq2xxs_prep(p: *const u8, nb: usize, s: *mut u32, l: *mut u32) {
+                let m0 = _mm256_set1_epi32(0x0FFF_FFFF);
+                let m1 = _mm256_set1_epi32(0x0000_3FFF);
+                let m2 = _mm256_set1_epi32(0x0FFF_C000);
+                let m3 = _mm256_set1_epi32(0x007F_007F);
+                let m4 = _mm256_set1_epi32(0x3F80_3F80);
+                let m5 = _mm256_set1_epi8(0x0F);
+                let m6 = _mm256_set1_epi32(0x1E);
+                let m7 = _mm256_set1_epi32(1);
+                // parity of a nibble, as bit 7: 0x80 where the nibble has an odd number of bits
+                let par = _mm256_setr_epi8(
+                    0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0, 0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0,
+                    -128, -128, 0,
+                );
+                for i in 0..nb {
+                    unsafe {
+                        let q = p.add(66 * i);
+                        // dwords (g0 a0 g1 a1 g2 a2 g3 a3) and (g4 a4 .. g7 a7): the odd dwords are the sign/scale words
+                        let qa = _mm256_loadu_si256(q.add(2) as *const __m256i);
+                        let qb = _mm256_loadu_si256(q.add(34) as *const __m256i);
+                        let aux = _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(qa), _mm256_castsi256_ps(qb), 0xDD));
+                        // (a0 a1 a4 a5 | a2 a3 a6 a7) -> a0 .. a7
+                        let aux = _mm256_permutevar8x32_epi32(aux, _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7));
+                        // spread the four 7-bit fields (bits 0-6, 7-13, 14-20, 21-27) to one byte each
+                        let t = _mm256_and_si256(aux, m0);
+                        let t1 = _mm256_or_si256(_mm256_and_si256(t, m1), _mm256_slli_epi32(_mm256_and_si256(t, m2), 2));
+                        let t2 = _mm256_or_si256(_mm256_and_si256(t1, m3), _mm256_slli_epi32(_mm256_and_si256(t1, m4), 1));
+                        // bit 7 = parity of the 7 bits: fold the byte onto its low nibble, look the nibble's parity up
+                        let f = _mm256_xor_si256(t2, _mm256_srli_epi16(t2, 4));
+                        let bit7 = _mm256_shuffle_epi8(par, _mm256_and_si256(f, m5));
+                        _mm256_store_si256(s.add(8 * i) as *mut __m256i, _mm256_or_si256(t2, bit7));
+                        let ls = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32(aux, 27), m6), m7);
+                        _mm256_store_si256(l.add(8 * i) as *mut __m256i, _mm256_or_si256(ls, _mm256_slli_epi32(ls, 16)));
+                    }
+                }
+            }
+
+            /// IQ2_XXS, the alternative kernel (`DSX_CPU_IQ2XXS=v2` forces it; by default only 6-token calls use it, see
+            /// `IQ2XXS_V2_TOKENS`): per 32 weights four codebook rows (L1d-resident 2 KB grid of 8 magnitudes each: 8, 25
+            /// or 43), signs and the 2 * scale + 1 `madd` factor. Exact: bit-identical results to `rows_iq2_xxs` (the
+            /// integer sums are the same, the float steps unchanged; test `iq2xxs_v2_bit_identical_to_default`).
+            ///
+            /// STATUS: a speed-up only at T=6, where the default kernel's instantiation is pathologically slow when
+            /// streaming weights (1.8x measured); within +-10% of it at T=1..5, 7 and 8. A standalone prototype of this
+            /// design ran 1.24x (T=1) the old kernel, but compiled inside this crate (LLVM schedules and spills the
+            /// unrolled groups differently) the advantage is gone, so the default stays the old kernel everywhere else.
+            ///
+            /// The design: the old kernel is bound by the dependency chain of each group's decode, not by any one port.
+            ///  - signs and scales for a chunk of blocks are decoded by `iq2xxs_prep`, 8 groups per ymm; per group one
+            ///    `vpbroadcastd` + `vpshufb` + `vpand` + `vpcmpeqb` + `vpor` builds the +-1 mask (the old: 4 table loads,
+            ///    4 index extractions and 3 shuffles), and the scale is one broadcast load (the old: shift + 2 shuffles);
+            ///  - the four grid indices are read straight from the weight bytes (`read_volatile`: LLVM otherwise merges
+            ///    them into one vector load + `vpextrb`, two uops each on Intel);
+            ///  - software pipelined: group g + 1 (the next block's first group after g = 7) is decoded before the
+            ///    multiply-adds of group g, so the load -> shuffle -> multiply chain of a group overlaps the previous
+            ///    group's work instead of filling the scheduler with waiting uops.
+            #[target_feature(enable = $feat)]
+            pub(super) unsafe fn rows_iq2_xxs_v2<const T: usize>(w: &[u8], nr: usize, cols: usize, tp: &[Tok; MAX_T], out: *mut f32, os: usize) {
+                const NBC: usize = 32; // blocks prepared at once (8192 columns; longer rows go in chunks)
+                let grid = crate::iqgrid::IQ2XXS_GRID.as_ptr();
+                let rb = cols / 256 * 66;
+                let nb = cols / 256;
+                // expand a sign dword to a byte mask: weight j of quarter q (8 weights) takes bit j of sign byte q
+                // (lane 0 holds quarters 0 and 1, lane 1 quarters 2 and 3)
+                let ctl = _mm256_setr_epi8(
+                    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+                );
+                let bits = _mm256_setr_epi8(
+                    1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128,
+                );
+                let one = _mm256_set1_epi8(1);
+                let mut scr = std::mem::MaybeUninit::<Iq2Scratch>::uninit();
+                let (s, l) = unsafe {
+                    let p = scr.as_mut_ptr();
+                    ((*p).s.as_mut_ptr(), (*p).l.as_mut_ptr())
+                };
+                for r in 0..nr {
+                    let row = unsafe { w.as_ptr().add(r * rb) };
+                    let mut acc = [_mm256_setzero_ps(); T];
+                    let mut c0 = 0;
+                    while c0 < nb {
+                        let nbc = (nb - c0).min(NBC);
+                        unsafe { iq2xxs_prep(row.add(66 * c0), nbc, s, l) };
+                        // decode the group at weight pointer `gp` (its four grid bytes) and flat chunk group `g`: (grid row, +-1
+                        // mask, madd factor)
+                        macro_rules! dec {
+                            ($gp:expr, $g:expr) => {{
+                                unsafe {
+                                    let p: *const u8 = $gp;
+                                    let i0 = std::ptr::read_volatile(p) as usize;
+                                    let i1 = std::ptr::read_volatile(p.add(1)) as usize;
+                                    let i2 = std::ptr::read_volatile(p.add(2)) as usize;
+                                    let i3 = std::ptr::read_volatile(p.add(3)) as usize;
+                                    let aw = _mm256_set_epi64x(*grid.add(i3) as i64, *grid.add(i2) as i64, *grid.add(i1) as i64, *grid.add(i0) as i64);
+                                    let sb = _mm256_set1_epi32(*s.add($g) as i32);
+                                    let m = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(sb, ctl), bits), bits);
+                                    (aw, _mm256_or_si256(m, one), _mm256_set1_epi32(*l.add($g) as i32))
+                                }
+                            }};
+                        }
+                        let mut xp: [*const i8; T] = std::array::from_fn(|j| unsafe { tp[j].x.add(256 * c0) });
+                        // one group's multiply-adds with a decoded (grid row, mask, factor) against the activations at `xp + $off`
+                        macro_rules! mul {
+                            ($c:expr, $off:expr, $tot:ident) => {{
+                                let (aw, sm, ls) = $c;
+                                for j in 0..T {
+                                    let x = _mm256_sign_epi8(unsafe { ld(xp[j].add($off)) }, sm);
+                                    $tot[j] = _mm256_add_epi32($tot[j], _mm256_madd_epi16(_mm256_maddubs_epi16(aw, x), ls));
+                                }
+                            }};
+                        }
+                        let mut ca = dec!(row.add(66 * c0 + 2), 0usize);
+                        for i in 0..nbc {
+                            let mut tot = [_mm256_setzero_si256(); T];
+                            // the block's first group is at +2; groups are 8 bytes apart, and the next block's first is 10 past
+                            // the last. Two groups per turn, ping-ponging ca / cb so nothing is copied; each group's
+                            // successor is decoded before its multiply-adds (software pipeline). The 4-turn trip count is
+                            // opaque: unrolled, LLVM hoists the loads of the whole block ahead of the math and spills them
+                            // (120+ stack accesses per block).
+                            let bp = unsafe { row.add(66 * (c0 + i) + 2) };
+                            for pair in 0..std::hint::black_box(4usize) {
+                                let g = 8 * i + 2 * pair;
+                                let cb = dec!(bp.add(8 * (2 * pair + 1)), g + 1);
+                                mul!(ca, 0usize, tot);
+                                if i + 1 < nbc || pair < 3 {
+                                    // pair 3: the next block's first group
+                                    ca = dec!(bp.wrapping_add(8 * (2 * pair + 2) + if pair == 3 { 2 } else { 0 }), g + 2);
+                                }
+                                mul!(cb, 32usize, tot);
+                                for x in xp.iter_mut() {
+                                    *x = unsafe { x.add(64) };
+                                }
+                            }
+                            let blk = c0 + i;
+                            let dw = _mm256_set1_ps(unsafe { f16_ld(row.add(66 * blk)) } * 0.125);
+                            for j in 0..T {
+                                unsafe {
+                                    acc[j] = _mm256_fmadd_ps(
+                                        _mm256_cvtepi32_ps(tot[j]),
+                                        _mm256_mul_ps(dw, _mm256_broadcast_ss(&*tp[j].d.add(blk))),
+                                        acc[j],
+                                    );
+                                }
+                            }
+                        }
+                        c0 += nbc;
+                    }
+                    for j in 0..T {
+                        unsafe { *out.add(j * os + r) = hsum(acc[j]) };
+                    }
+                }
+            }
+
             /// IQ2_XXS (ggml's format and tables): per 32 weights, four signed codebook rows from `iq2_signed` (one
             /// IQ2_XXS: L1d-resident 2 KB magnitude grid + 1 KB sign-byte table (replaces 256 KB L2-thrashing table)
             /// and 2-row register-blocked inner loop for Broadwell ILP + activation reuse.
+            /// The default kernel (`rows_iq2_xxs_v2` takes over for 6-token calls).
             #[target_feature(enable = $feat)]
             pub(super) unsafe fn rows_iq2_xxs<const T: usize>(w: &[u8], nr: usize, cols: usize, tp: &[Tok; MAX_T], out: *mut f32, os: usize) {
                 let grid = crate::iqgrid::IQ2XXS_GRID.as_ptr();
@@ -1082,6 +1452,127 @@ macro_rules! isa_kernels {
                         unsafe { *out.add(j * os + r) = hsum(acc[j]) };
                     }
                     r += 1;
+                }
+            }
+
+            /// IQ2_XXS for Haswell/Broadwell-class AVX2 CPUs (plain AVX2, no VNNI), 1 to 4 tokens: the same arithmetic as
+            /// `rows_iq2_xxs` (bit-identical results) as one inline-asm block per 256 weights with every register named,
+            /// so the compiler cannot reorder, hoist or spill anything inside it. `rows_iq2_xxs` spills ymm registers from
+            /// T = 3 up (4, 9, 15, 23, 37 and 47 stack stores at T = 3..8, counted with objdump) and runs 44 uops per 32
+            /// weights at T = 1; this one runs 28 (IQ2XXS_ASM_TOKENS, `DSX_CPU_IQ2XXS=asm`). Per group:
+            ///  - the grid row is four `vpbroadcastq` loads from the 2 KB table merged by three `vpblendd` (the old kernel
+            ///    builds it with `vmovq` + `vpinsrq` + `vinserti128`: three port-5 shuffles);
+            ///  - the signs and scales of a chunk of blocks come from `iq2xxs_prep` (as `rows_iq2_xxs_v2`), one broadcast
+            ///    load each, and the +-1 byte mask is `vpshufb` + `vpand` + `vpcmpeqb` + `vpor`;
+            ///  - each token does `vmovdqu`, `vpsignb`, `vpmaddubsw`, `vpmaddwd`, `vpaddd`; the float step per block is the
+            ///    old kernel's (`float(sum) * (d * 0.125 * dx)` fused into the accumulator), so the results do not change.
+            /// Xeon E5-2698 v4, `cpubench ab` (best of four interleaved runs, GB/s, default dispatch before -> after): one
+            /// thread in L2, T = 1..4: 2.48 -> 3.07, 2.25 -> 2.58, 1.93 -> 2.24, 1.72 -> 1.93; the 6-expert pool streaming from
+            /// RAM, T = 1, 18 / 20 / 36 threads: 27.4 -> 29.5, 27.4 -> 29.2, 29.5 -> 36.5 (T = 2: +15%, +17%, +10%).
+            /// More than 4 tokens would need a second pass over the row (the decode runs again), which measured no faster
+            /// than `rows_iq2_xxs`; those calls (only reachable by forcing the mode) run `rows_iq2_xxs`.
+            #[target_feature(enable = $feat)]
+            pub(super) unsafe fn rows_iq2_xxs_asm<const T: usize>(w: &[u8], nr: usize, cols: usize, tp: &[Tok; MAX_T], out: *mut f32, os: usize) {
+                if T > 4 {
+                    return unsafe { rows_iq2_xxs::<T>(w, nr, cols, tp, out, os) };
+                }
+                const NBC: usize = 32; // blocks prepared at once (8192 columns; longer rows go in chunks)
+                let grid = crate::iqgrid::IQ2XXS_GRID.as_ptr();
+                let rb = cols / 256 * 66;
+                let nb = cols / 256;
+                let (ctl, bits, one) = (
+                    _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3),
+                    _mm256_setr_epi8(
+                        1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128,
+                    ),
+                    _mm256_set1_epi8(1),
+                );
+                let mut scr = std::mem::MaybeUninit::<Iq2Scratch>::uninit();
+                let (s, l) = unsafe {
+                    let p = scr.as_mut_ptr();
+                    ((*p).s.as_mut_ptr(), (*p).l.as_mut_ptr())
+                };
+                debug_assert!(unsafe { l.offset_from(s) } == 256); // the asm reads the scale dwords 1024 bytes after the sign dwords
+                for r in 0..nr {
+                    let row = unsafe { w.as_ptr().add(r * rb) };
+                    // plain locals, bound to ymm12..15 by the asm operands: nothing for the compiler to move through the stack
+                    let (mut a0, mut a1, mut a2, mut a3) = (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
+                    let mut c0 = 0;
+                    while c0 < nb {
+                        let nbc = (nb - c0).min(NBC);
+                        unsafe { iq2xxs_prep(row.add(66 * c0), nbc, s, l) };
+                        for i in 0..nbc {
+                            unsafe {
+                                let b = c0 + i;
+                                let p = row.add(66 * b);
+                                let dw = f16_ld(p) * 0.125;
+                                let mut sc = [0f32; 4];
+                                let mut xs = [std::ptr::null::<i8>(); 4];
+                                for j in 0..T {
+                                    sc[j] = dw * *tp[j].d.add(b);
+                                    xs[j] = tp[j].x.add(256 * b);
+                                }
+                                let (p, sb, sc) = (p.add(2), s.add(8 * i) as *const u32, sc.as_ptr());
+                                match T {
+                                    1 => {
+                                        asm!("vpxor ymm5, ymm5, ymm5\n", iq2x_block!(iq2x_g1), iq2x_ep!(5, 12, 0),
+                                            p = in(reg) p, sb = in(reg) sb, grid = in(reg) grid, sc = in(reg) sc, x0 = in(reg) xs[0],
+                                            i0 = out(reg) _, i1 = out(reg) _,
+                                            in("ymm9") ctl, in("ymm10") bits, in("ymm11") one,
+                                            inout("ymm12") a0,
+                                            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm5") _,
+                                            options(nostack, readonly));
+                                    }
+                                    2 => {
+                                        asm!("vpxor ymm5, ymm5, ymm5\n", "vpxor ymm6, ymm6, ymm6\n",
+                                            iq2x_block!(iq2x_g2), iq2x_ep!(5, 12, 0), iq2x_ep!(6, 13, 1),
+                                            p = in(reg) p, sb = in(reg) sb, grid = in(reg) grid, sc = in(reg) sc,
+                                            x0 = in(reg) xs[0], x1 = in(reg) xs[1],
+                                            i0 = out(reg) _, i1 = out(reg) _,
+                                            in("ymm9") ctl, in("ymm10") bits, in("ymm11") one,
+                                            inout("ymm12") a0, inout("ymm13") a1,
+                                            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm5") _, out("ymm6") _,
+                                            options(nostack, readonly));
+                                    }
+                                    3 => {
+                                        asm!("vpxor ymm5, ymm5, ymm5\n", "vpxor ymm6, ymm6, ymm6\n", "vpxor ymm7, ymm7, ymm7\n",
+                                            iq2x_block!(iq2x_g3), iq2x_ep!(5, 12, 0), iq2x_ep!(6, 13, 1), iq2x_ep!(7, 14, 2),
+                                            p = in(reg) p, sb = in(reg) sb, grid = in(reg) grid, sc = in(reg) sc,
+                                            x0 = in(reg) xs[0], x1 = in(reg) xs[1], x2 = in(reg) xs[2],
+                                            i0 = out(reg) _, i1 = out(reg) _,
+                                            in("ymm9") ctl, in("ymm10") bits, in("ymm11") one,
+                                            inout("ymm12") a0, inout("ymm13") a1, inout("ymm14") a2,
+                                            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
+                                            options(nostack, readonly));
+                                    }
+                                    _ => {
+                                        asm!("vpxor ymm5, ymm5, ymm5\n", "vpxor ymm6, ymm6, ymm6\n", "vpxor ymm7, ymm7, ymm7\n", "vpxor ymm8, ymm8, ymm8\n",
+                                            iq2x_block!(iq2x_g4), iq2x_ep!(5, 12, 0), iq2x_ep!(6, 13, 1), iq2x_ep!(7, 14, 2), iq2x_ep!(8, 15, 3),
+                                            p = in(reg) p, sb = in(reg) sb, grid = in(reg) grid, sc = in(reg) sc,
+                                            x0 = in(reg) xs[0], x1 = in(reg) xs[1], x2 = in(reg) xs[2], x3 = in(reg) xs[3],
+                                            i0 = out(reg) _, i1 = out(reg) _,
+                                            in("ymm9") ctl, in("ymm10") bits, in("ymm11") one,
+                                            inout("ymm12") a0, inout("ymm13") a1, inout("ymm14") a2, inout("ymm15") a3,
+                                            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm5") _, out("ymm6") _, out("ymm7") _, out("ymm8") _,
+                                            options(nostack, readonly));
+                                    }
+                                }
+                            }
+                        }
+                        c0 += nbc;
+                    }
+                    unsafe {
+                        *out.add(r) = hsum(a0);
+                        if T > 1 {
+                            *out.add(os + r) = hsum(a1);
+                        }
+                        if T > 2 {
+                            *out.add(2 * os + r) = hsum(a2);
+                        }
+                        if T > 3 {
+                            *out.add(3 * os + r) = hsum(a3);
+                        }
+                    }
                 }
             }
 
@@ -1582,6 +2073,95 @@ pub mod tests {
                         match isa { Isa::Vnni => by_t!(vnni), Isa::Vnni512 => by_t!(vnni512), _ => by_t!(avx2) }
                         for i in 0..t * nr {
                             assert_eq!(a[i].to_bits(), b[i].to_bits(), "{isa:?} mode {mode} cols {cols} T {t} i {i}: {} vs {}", a[i], b[i]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rows whose groups run through every (grid row, 7-bit sign field) pair, each pair in some group, with the 16
+    /// scales cycling: the whole IQ2_XXS code space of one group quarter.
+    fn iq2xxs_exhaustive_rows(cols: usize, nr: usize, rng: &mut Rng) -> Vec<u8> {
+        let mut rows = rand_rows(GType::Iq2Xxs, nr, cols, rng);
+        let (mut pair, mut group) = (0usize, 0u32);
+        for blk in rows.chunks_exact_mut(66) {
+            for ib in 0..8 {
+                let mut aux = (group % 16) << 28;
+                for k in 0..4 {
+                    let p = pair % (256 * 128);
+                    blk[2 + 8 * ib + k] = (p % 256) as u8;
+                    aux |= ((p / 256) as u32) << (7 * k);
+                    pair += 1;
+                }
+                blk[6 + 8 * ib..10 + 8 * ib].copy_from_slice(&aux.to_le_bytes());
+                group += 1;
+            }
+        }
+        rows
+    }
+
+    /// The IQ2_XXS kernels `rows_iq2_xxs_v2` and `rows_iq2_xxs_asm` must reproduce the default `rows_iq2_xxs` bit for bit (so their
+    /// error against the reference is the default kernel's, 0 here): the whole code space (every grid row x every sign field x every scale), random
+    /// rows, saturated qs, zero qs, negative d, extreme activations, every T, an odd row count and a row longer than
+    /// one prep chunk (37 blocks > 32).
+    #[test]
+    fn iq2xxs_v2_bit_identical_to_default() {
+        let mut rng = Rng(0x1c0f_fee5_0123_4567);
+        for isa in simd_isas() {
+            for mode in 0..5 {
+                for &cols in &[5120usize, 2304, 9472] {
+                    for t in 1..=MAX_T {
+                        let nr = if cols == 9472 { 3 } else { 53 };
+                        let mut rows = if mode == 0 { iq2xxs_exhaustive_rows(cols, nr, &mut rng) } else { rand_rows(GType::Iq2Xxs, nr, cols, &mut rng) };
+                        for blk in rows.chunks_exact_mut(66) {
+                            match mode {
+                                2 => blk[2..].fill(0xff),
+                                3 => blk[2..].fill(0),
+                                4 => blk[1] |= 0x80, // negative d
+                                _ => {}
+                            }
+                        }
+                        let mut x: Vec<f32> = (0..t * cols).map(|_| rng.normal()).collect();
+                        if mode == 2 {
+                            for (i, v) in x.iter_mut().enumerate() {
+                                *v = if i % 3 == 0 { 1.0 } else if i % 3 == 1 { -1.0 } else { 0.0 };
+                            }
+                        }
+                        let act = QAct::new(&x, t, cols, &[GType::Iq2Xxs]);
+                        let mut tp = [Tok { x: std::ptr::null(), o: std::ptr::null(), s: std::ptr::null(), d: std::ptr::null() }; MAX_T];
+                        for (j, p) in tp.iter_mut().enumerate().take(t) {
+                            *p = act.tok(j, GType::Iq2Xxs);
+                        }
+                        let (mut a, mut b, mut c) = (vec![0f32; t * nr], vec![0f32; t * nr], vec![0f32; t * nr]);
+                        macro_rules! both {
+                            ($m:ident, $n:literal) => { unsafe {
+                                $m::rows_iq2_xxs::<$n>(&rows, nr, cols, &tp, a.as_mut_ptr(), nr);
+                                $m::rows_iq2_xxs_v2::<$n>(&rows, nr, cols, &tp, b.as_mut_ptr(), nr);
+                                $m::rows_iq2_xxs_asm::<$n>(&rows, nr, cols, &tp, c.as_mut_ptr(), nr);
+                            } };
+                        }
+                        macro_rules! by_t {
+                            ($m:ident) => { match t { 1 => both!($m, 1), 2 => both!($m, 2), 3 => both!($m, 3), 4 => both!($m, 4),
+                                5 => both!($m, 5), 6 => both!($m, 6), 7 => both!($m, 7), _ => both!($m, 8) } };
+                        }
+                        // the AVX2 kernels are built twice (with and without BMI2): `dot_rows` runs the BMI2 one where it is fast
+                        for bmi2 in [false, true] {
+                            if bmi2 && !(isa == Isa::Avx2 && fast_bmi2()) {
+                                continue;
+                            }
+                            match isa { Isa::Vnni => by_t!(vnni), Isa::Vnni512 => by_t!(vnni512), _ if bmi2 => by_t!(avx2_bmi2), _ => by_t!(avx2) }
+                            for i in 0..t * nr {
+                                assert_eq!(a[i].to_bits(), b[i].to_bits(), "{isa:?} bmi2 {bmi2} mode {mode} cols {cols} T {t} i {i}: {} vs {}", a[i], b[i]);
+                                assert_eq!(a[i].to_bits(), c[i].to_bits(), "asm {isa:?} bmi2 {bmi2} mode {mode} cols {cols} T {t} i {i}: {} vs {}", a[i], c[i]);
+                            }
+                        }
+                        if mode == 0 && t == 3 {
+                            // and the exhaustive rows against the exact int8 scalar reference
+                            let toks: Vec<usize> = (0..t).collect();
+                            let mut sc = vec![0f32; t * nr];
+                            dot_rows_scalar(GType::Iq2Xxs, &rows, cols, &act, &toks, &mut sc, nr);
+                            assert!(rel(&b, &sc) < 1e-6, "{isa:?} exhaustive rows vs scalar: {}", rel(&b, &sc));
                         }
                     }
                 }

@@ -393,3 +393,242 @@ extern "C" __global__ void __launch_bounds__(128) gemv_q8_imma75(const int8_t *_
   __trap();
 }
 #endif
+
+// =============================================================================================================
+// Fused IQ2_XXS prefill GEMM on f16 tensor cores: the expert weights are decoded in registers, never written back as f16
+//   y[t][n] = sum_k x[t][k] W[n][k]   x f16 [M][ldx], W IQ2_XXS [N][k], y f32 [M][ldy]; k % 256 == 0, ldx % 8 == 0
+// Prefill used to expand every expert matrix with dequant_f16_iq8 (writes ~24 MB of f16 per matrix, 76 us) and then run cuBLAS on it
+// (reads those 24 MB again). This reads the 3 MB of raw weights once.
+// W is read straight from the expert bytes, either layout: GGUF blocks (ty 16: 66 B per 256 weights = f16 d, then per 32-weight
+// group a u32 of four 8-weight grid indices and a u32 of four 7-bit sign patterns + a 4-bit scale s) or repack_expert's layout
+// (ty 2016: all blocks' 64 code bytes, then all d). The weight pointer must be 2-byte aligned (4 for ty 2016), x 16-byte aligned.
+// The weights are decoded to the same f16 dequant_f16_iq8 makes, d * (s + 0.5) / 4 * q: here as one f16 product of f16(d * (2 s + 1) / 8)
+// with the grid value, so within one f16 ulp of it (nrms vs an exact f32 reference 2.9e-4, cuBLAS on the dequantized f16 2.1e-4).
+// Activations are the prefill's f16 rows as they are (no quantization). Accumulation is f32 in HMMA m16n8k8.
+// An int8 (IMMA m8n8k16) version was built and measured first: one int8 plane is 7e-3 nrms on gaussian and 3e-2 on outlier-channel
+// activations (above the 5e-3 target), two planes (hi + lo / 32) are exact enough but need two IMMA per 1024 MACs, which is the same
+// tensor time as one f16 HMMA on this chip (88 TFLOPS f16 / f32 accumulate vs 181 TOPS int8 measured), and add an integer scale
+// multiply, a conversion and an activation quantization pass per group. It ran slower than this kernel in every shape.
+// m16n8k8: A = 16 weight rows x 8 k, B = 8 k x 8 tokens, D = f32 [16 rows][8 tokens]. Lane (g, c) holds A rows g and g + 8 and
+// B column g for the k pair (2c, 2c + 1) of the HMMA step. The four k8 steps of a 32-weight group map to k = 8c + 2s + {0, 1}, so
+// lane c decodes grid entry c of each of its two rows (8 weights = 4 half2 = the A fragments of the four steps) and loads 16 bytes of
+// each token's group (the B fragments of the four steps): every group is 4 HMMA per (16 rows, 8 tokens) tile.
+// Block: WR row groups x KSPLIT K-split warps. The block stages, per pass of SG groups, the raw (grid word, sign word) of its BN rows
+// and its BM tokens' f16 activations in shared memory (global loads of the next pass are in flight during the HMMA phase); the K-split
+// warps (group gi of a pass goes to warp gi % KSPLIT) share the same A/B tiles, so nothing is decoded twice and the SM holds 2+ warps per
+// scheduler even for small M. Their f32 partial sums are added in a fixed order through shared memory: the result is deterministic.
+// Tiles (BN rows x BM tokens, 128 threads): _t16 32 x 16 (M <= 16), _t32 64 x 32 (16 < M <= 64), _t64 64 x 64 (M > 64).
+// grid (ceil(N / BN), ceil(M / BM)), block 128, static shared memory <= 25 KB. Tokens past M read as zero, rows past N are dropped.
+// Measured on a 2080 Ti (gate / up 2304 x 5120, down 5120 x 2304) against dequant_f16_iq8 + cublasGemmEx (f16 in, f32 out):
+// 3.0-3.4x at M = 16-32 (gate / up), 4.5-4.9x (down), 2.1x / 2.7-3.0x at M = 64, 1.3x / 1.7x at 128, 1.1x / 1.4x at 256.
+// =============================================================================================================
+#define IQH_SG 4  // 32-weight groups staged per pass (a 256-weight block is 8 / IQH_SG passes)
+
+// A fragments (the four k8 steps, each a half2 of two consecutive weights) of grid entry c of one (row, 32-weight group):
+// w2 = (grid index word, sign + scale word) of the group, dbits = the block's f16 d
+__device__ __forceinline__ uint4 iqh_entry(uint2 w2, unsigned short dbits, int c, const uint2 *Gs, const uint8_t *Ks) {
+  const uint32_t gw = w2.x, sw = w2.y;
+  const uint2 gr = Gs[__byte_perm(gw, 0, 0x4440 | c)];  // entry c's 8 grid values as bytes
+  const uint32_t sb = Ks[(sw >> (7 * c)) & 127];          // its 8 sign bits (ksigns_iq2xs)
+  // db = f16(d) * ((2 s + 1) / 8) as one f16 product; nk = -1024 db (exact), so that fma(db, 1024 + q, nk) = db q with one rounding
+  const uint32_t nsc = (((sw >> 27) & 0x1e) | 1u) | 0x6400u;  // the half 1024 + 2 s + 1
+  const __half sc = __hfma(*(const __half *)&nsc, __float2half(0.125f), __float2half(-128.f));
+  const __half dbh = __hmul(__ushort_as_half(dbits), sc);
+  const __half2 db2 = __half2half2(dbh), nk2 = __hmul2(db2, __float2half2_rn(-1024.f));
+  uint32_t o[4];
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const uint32_t m = __byte_perm(j < 2 ? gr.x : gr.y, 0x64646464u, (j & 1) ? 0x5342 : 0x5140);  // halves 1024 + q, q of weights 2j, 2j + 1
+    const __half2 v = __hfma2(db2, *(const __half2 *)&m, nk2);
+    // sign bits 2j and 2j + 1 of sb to bits 15 and 31 (no other bit of either product lands there)
+    o[j] = *(const uint32_t *)&v ^ ((sb * ((1u << (15 - 2 * j)) + (1u << (30 - 2 * j)))) & 0x80008000u);
+  }
+  return make_uint4(o[0], o[1], o[2], o[3]);
+}
+
+#ifdef DSX_TURING
+template <int WR, int KSPLIT, int RT, int TT, int SG>
+__device__ __forceinline__ void iqh_gemm(const uint8_t *__restrict__ w, int ty, const __half *__restrict__ x, int ldx, float *__restrict__ y, int M,
+                                         int N, int k, int ldy) {
+  constexpr int NW = WR * KSPLIT, NT = NW * 32, BN = WR * RT * 16, BM = TT * 8;
+  constexpr int HN = 8 / SG, RSA = SG * 64 + 64;  // RSA: smem row stride in bytes, 64 mod 128 keeps the 16-byte lane loads conflict-free
+  constexpr int NPAIR = BN * SG, NPP = (NPAIR + NT - 1) / NT, PRE = BM * SG * 4 / NT;
+  constexpr int XSZ = BM * RSA > (KSPLIT - 1) * WR * RT * TT * 512 ? BM * RSA : (KSPLIT - 1) * WR * RT * TT * 512;
+  static_assert((BM * SG * 4) % NT == 0 && 8 % SG == 0 && SG % KSPLIT == 0 && NT % SG == 0, "staging maps whole 16-byte segments to threads");
+  __shared__ __align__(16) uint2 Gs[256];
+  __shared__ __align__(16) uint8_t Ks[128];
+  __shared__ __align__(16) uint2 Wr[BN * SG];
+  __shared__ __align__(16) unsigned short Wd[BN];
+  __shared__ __align__(16) uint8_t Xs[XSZ];
+  const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, c = lane & 3, wid = tid >> 5, wr = wid / KSPLIT, ks = wid % KSPLIT;
+  const int n0 = blockIdx.x * BN, tok0 = blockIdx.y * BM, nkb = k >> 8;
+  const bool rp = ty >= 2000;
+  const size_t nbt = (size_t)N * nkb;
+  for (int i = tid; i < 256; i += NT) Gs[i] = ((const uint2 *)iq2xxs_grid)[i];
+  for (int i = tid; i < 128; i += NT) Ks[i] = ksigns_iq2xs[i];
+
+  float acc[RT][TT][4];
+#pragma unroll
+  for (int rt = 0; rt < RT; rt++)
+#pragma unroll
+    for (int tt = 0; tt < TT; tt++) acc[rt][tt][0] = acc[rt][tt][1] = acc[rt][tt][2] = acc[rt][tt][3] = 0.f;
+
+  uint32_t ww[NPP][3];
+  int shv[NPP];
+  unsigned short dd[NPP];
+  uint4 pre[PRE];
+  // global loads of pass (ch, h): this thread's (row, group) weight words, d at the first pass of a block, and activation segments
+  auto load_pass = [&](int ch, int h) {
+#pragma unroll
+    for (int i = 0; i < NPP; i++) {
+      const int pp = tid + i * NT, q = pp % SG, r = pp / SG;
+      dd[i] = 0;
+      if (NPAIR % NT == 0 || pp < NPAIR) {
+        const size_t b = (size_t)min(n0 + r, N - 1) * nkb + ch;  // rows past N read the last row, their outputs are dropped
+        const int gq = h * SG + q;
+        const uint32_t *wp;
+        int sh;
+        if (rp) {
+          wp = (const uint32_t *)(w + b * 64);
+          sh = 0;
+          if (h == 0 && q == 0) dd[i] = ((const unsigned short *)(w + nbt * 64))[b];
+        } else {
+          const uintptr_t a = (uintptr_t)w + b * 66;  // the code bytes start at a + 2: word aligned when a & 2
+          const bool al = (a & 2) != 0;
+          wp = (const uint32_t *)(a + (al ? 2 : 0));
+          sh = al ? 0 : 16;  // funnel shift that undoes a 2-byte misalignment
+          if (h == 0 && q == 0) dd[i] = *(const unsigned short *)a;
+        }
+        ww[i][0] = wp[2 * gq];
+        ww[i][1] = wp[2 * gq + 1];
+        ww[i][2] = gq < 7 ? wp[2 * gq + 2] : (sh ? (uint32_t)((const unsigned short *)wp)[32] : 0u);  // the block's last 16 bits
+        shv[i] = sh;
+      } else {
+        ww[i][0] = ww[i][1] = ww[i][2] = 0u, shv[i] = 0;
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < PRE; j++) {
+      const int s = tid + j * NT, t = s / (SG * 4), q = s % (SG * 4), tok = tok0 + t;
+      pre[j] = tok < M ? __ldg((const uint4 *)(x + (size_t)tok * ldx + ch * 256 + h * SG * 32) + q) : make_uint4(0, 0, 0, 0);
+    }
+  };
+
+  load_pass(0, 0);
+  for (int ch = 0; ch < nkb; ch++) {
+#pragma unroll
+    for (int h = 0; h < HN; h++) {
+      __syncthreads();  // every warp is done with the previous pass's staged data
+#pragma unroll
+      for (int i = 0; i < NPP; i++) {
+        const int pp = tid + i * NT, q = pp % SG, r = pp / SG;
+        if (NPAIR % NT == 0 || pp < NPAIR) {
+          Wr[pp] = make_uint2(__funnelshift_r(ww[i][0], ww[i][1], shv[i]), __funnelshift_r(ww[i][1], ww[i][2], shv[i]));
+          if (h == 0 && q == 0) Wd[r] = dd[i];
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < PRE; j++) {
+        const int s = tid + j * NT;
+        *(uint4 *)&Xs[(s / (SG * 4)) * RSA + (s % (SG * 4)) * 16] = pre[j];
+      }
+      if (h + 1 < HN || ch + 1 < nkb) load_pass(h + 1 < HN ? ch : ch + 1, h + 1 < HN ? h + 1 : 0);  // in flight during the HMMA phase
+      __syncthreads();
+
+      unsigned short dr[RT][2];
+#pragma unroll
+      for (int rt = 0; rt < RT; rt++) {
+        dr[rt][0] = Wd[(wr * RT + rt) * 16 + g];
+        dr[rt][1] = Wd[(wr * RT + rt) * 16 + g + 8];
+      }
+#pragma unroll
+      for (int gj = 0; gj < SG / KSPLIT; gj++) {
+        const int gi = gj * KSPLIT + ks;
+        uint4 a[RT][2];
+#pragma unroll
+        for (int rt = 0; rt < RT; rt++) {
+          const int ra = (wr * RT + rt) * 16 + g;
+          a[rt][0] = iqh_entry(Wr[ra * SG + gi], dr[rt][0], c, Gs, Ks);
+          a[rt][1] = iqh_entry(Wr[(ra + 8) * SG + gi], dr[rt][1], c, Gs, Ks);
+        }
+#pragma unroll
+        for (int tt = 0; tt < TT; tt++) {
+          const uint4 b = *(const uint4 *)&Xs[(tt * 8 + g) * RSA + gi * 64 + c * 16];
+#pragma unroll
+          for (int rt = 0; rt < RT; rt++) {
+            mma_f16_k8(acc[rt][tt], a[rt][0].x, a[rt][1].x, b.x);
+            mma_f16_k8(acc[rt][tt], a[rt][0].y, a[rt][1].y, b.y);
+            mma_f16_k8(acc[rt][tt], a[rt][0].z, a[rt][1].z, b.z);
+            mma_f16_k8(acc[rt][tt], a[rt][0].w, a[rt][1].w, b.w);
+          }
+        }
+      }
+    }
+  }
+  if (KSPLIT > 1) {  // add the K-split partial sums in a fixed order: warp ks = 0 takes partials 1 .. KSPLIT - 1
+    __syncthreads();
+    float *red = (float *)Xs;
+    if (ks > 0) {
+#pragma unroll
+      for (int rt = 0; rt < RT; rt++)
+#pragma unroll
+        for (int tt = 0; tt < TT; tt++)
+#pragma unroll
+          for (int e = 0; e < 4; e++) red[(((ks - 1) * WR + wr) * RT * TT * 4 + (rt * TT + tt) * 4 + e) * 32 + lane] = acc[rt][tt][e];
+    }
+    __syncthreads();
+    if (ks == 0) {
+#pragma unroll
+      for (int p = 0; p < KSPLIT - 1; p++)
+#pragma unroll
+        for (int rt = 0; rt < RT; rt++)
+#pragma unroll
+          for (int tt = 0; tt < TT; tt++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) acc[rt][tt][e] += red[((p * WR + wr) * RT * TT * 4 + (rt * TT + tt) * 4 + e) * 32 + lane];
+    }
+  }
+  if (ks == 0) {
+#pragma unroll
+    for (int rt = 0; rt < RT; rt++) {
+      const int row = n0 + (wr * RT + rt) * 16 + g;
+#pragma unroll
+      for (int tt = 0; tt < TT; tt++)
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+          const int tok = tok0 + tt * 8 + 2 * c + e;
+          if (tok < M) {
+            if (row < N) y[(size_t)tok * ldy + row] = acc[rt][tt][e];
+            if (row + 8 < N) y[(size_t)tok * ldy + row + 8] = acc[rt][tt][2 + e];
+          }
+        }
+    }
+  }
+}
+#endif
+
+// one body for every arch: sm_75 runs iqh_gemm, the rest trap (the module always exports the kernels, the host picks them on arch 75)
+template <int WR, int KSPLIT, int RT, int TT, int SG>
+__device__ __forceinline__ void iqh_run(const uint8_t *w, int ty, const __half *x, int ldx, float *y, int M, int N, int k, int ldy) {
+#ifdef DSX_TURING
+  iqh_gemm<WR, KSPLIT, RT, TT, SG>(w, ty, x, ldx, y, M, N, k, ldy);
+#else
+  (void)w; (void)ty; (void)x; (void)ldx; (void)y; (void)M; (void)N; (void)k; (void)ldy;
+  __trap();
+#endif
+}
+// 32 rows x 16 tokens, 4 blocks per SM
+extern "C" __global__ void __launch_bounds__(128, 4) iq2xxs_gemm_hmma75_t16(const uint8_t *__restrict__ w, int ty, const __half *__restrict__ x, int ldx,
+                                                                           float *__restrict__ y, int M, int N, int k, int ldy) {
+  iqh_run<2, 2, 1, 2, IQH_SG>(w, ty, x, ldx, y, M, N, k, ldy);
+}
+// 64 rows x 32 tokens
+extern "C" __global__ void __launch_bounds__(128, 3) iq2xxs_gemm_hmma75_t32(const uint8_t *__restrict__ w, int ty, const __half *__restrict__ x, int ldx,
+                                                                           float *__restrict__ y, int M, int N, int k, int ldy) {
+  iqh_run<2, 2, 2, 4, IQH_SG>(w, ty, x, ldx, y, M, N, k, ldy);
+}
+// 64 rows x 64 tokens
+extern "C" __global__ void __launch_bounds__(128, 2) iq2xxs_gemm_hmma75_t64(const uint8_t *__restrict__ w, int ty, const __half *__restrict__ x, int ldx,
+                                                                           float *__restrict__ y, int M, int N, int k, int ldy) {
+  iqh_run<2, 2, 2, 8, IQH_SG>(w, ty, x, ldx, y, M, N, k, ldy);
+}

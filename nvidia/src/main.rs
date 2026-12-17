@@ -334,9 +334,12 @@ fn top(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
     // partial selection, not a full sort of the 129K vocabulary
     let mut v: Vec<(u32, f32)> = logits.iter().enumerate().map(|(i, &x)| (i as u32, x)).collect();
     let k = k.min(v.len());
-    v.select_nth_unstable_by(k - 1, |a, b| b.1.partial_cmp(&a.1).unwrap());
+    // highest logit first, the lowest id among equal ones: the order of the device argmax (GpuModel::step_argmax), so the
+    // greedy token does not depend on which of the two produced it
+    let by = |a: &(u32, f32), b: &(u32, f32)| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0));
+    v.select_nth_unstable_by(k - 1, by);
     v.truncate(k);
-    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    v.sort_by(by);
     v
 }
 
@@ -346,11 +349,100 @@ fn load(p: &std::path::Path, engram: Option<&std::path::Path>) -> Result<Model> 
     if p.is_dir() { Model::load_hf(p) } else { Model::load(p, engram, overlay.as_deref()) }
 }
 
+/// Decoder rows the final prefill chunk must hold (`GpuModel::cone`): every visit after the candidate layer reaches one
+/// window back. Known from the loaded model alone (the loop adapter's visits decide it), so a chunk plan can be made, and
+/// checked, before the minutes it takes to build the model into VRAM.
+#[cfg(feature = "cuda")]
+fn prefill_cone(m: &Model) -> usize {
+    let c = &m.cfg;
+    let lp = dsx::looped::Loop::get().filter(|l| l.passes > 1);
+    (dsx::looped::Loop::visits(lp, c.n_layers).len() - 1 - c.cand_layer) * c.window
+}
+
+/// The prefill chunk plan of a `total`-token prompt for `--chunk`: the chunk size the prefill buffers must have, and the
+/// (start, end) of every chunk. The final chunk holds the decoder cone (`cone` tokens) or the whole prompt, since every
+/// earlier chunk skips the decoder half; a longer prompt therefore needs a chunk of at least that many tokens, and a
+/// smaller `chunk` is raised to it (it used to panic in the final chunk, after the model was built and the first
+/// chunks prefilled).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn plan_chunks(total: usize, chunk: usize, cone: usize) -> (usize, Vec<(usize, usize)>) {
+    let chunk = chunk.max(if total > chunk { cone.min(total) } else { 0 }).max(1);
+    let mut bounds = vec![];
+    let mut s0 = 0;
+    while s0 < total {
+        let mut e = (s0 + chunk).min(total);
+        if e < total && total - e < cone {
+            // the final chunk takes the rest (it must hold the cone; shrinking this one to total - cone made
+            // 1-token chunks once s0 passed total - cone)
+            e = if total - cone > s0 { total - cone } else { total };
+        }
+        bounds.push((s0, e));
+        s0 = e;
+    }
+    (chunk, bounds)
+}
+
+#[cfg(test)]
+mod chunk_plan_tests {
+    use super::plan_chunks;
+
+    /// every plan tiles the prompt, no chunk exceeds the chunk size the buffers get, and the final chunk holds the cone
+    /// (or the whole prompt): over chunk sizes below, at and above the cone and prompts of every length around them
+    #[test]
+    fn plans_fit_their_buffers_and_end_in_the_cone() {
+        let cone = 19 * 128;
+        for total in (0..=cone * 2 + 300).step_by(7).chain([1, 2, cone - 1, cone, cone + 1, 4096, 4097]) {
+            for chunk in [1, 64, 256, 1000, 2047, cone - 1, cone, cone + 1, 4096, 8192] {
+                let (fit, bounds) = plan_chunks(total, chunk, cone);
+                assert!(fit >= chunk && (fit == chunk || total > chunk), "total {total} chunk {chunk}: fit {fit}");
+                let mut at = 0;
+                for &(a, b) in &bounds {
+                    assert_eq!(a, at, "total {total} chunk {chunk}: gap before {a}");
+                    assert!(b > a && b - a <= fit, "total {total} chunk {chunk}: chunk {a}..{b} over {fit}");
+                    at = b;
+                }
+                assert_eq!(at, total, "total {total} chunk {chunk}");
+                if let Some(&(a, b)) = bounds.last() {
+                    assert!(b - a >= cone.min(total), "total {total} chunk {chunk}: final chunk {a}..{b} is short of the cone");
+                }
+            }
+        }
+    }
+
+    /// the reported failure: a 4096-token prompt with --chunk below the 2432-token cone
+    #[test]
+    fn a_small_chunk_is_raised_to_the_cone() {
+        let (fit, bounds) = plan_chunks(4096, 1024, 2432);
+        assert_eq!(fit, 2432);
+        assert_eq!(bounds.last(), Some(&(4096 - 2432, 4096)));
+        // a prompt that fits one chunk keeps its --chunk
+        assert_eq!(plan_chunks(512, 1024, 2432).0, 1024);
+        // a prompt shorter than the cone but longer than the chunk is one chunk of the whole prompt
+        assert_eq!(plan_chunks(2000, 1024, 2432), (2000, vec![(0, 2000)]));
+    }
+}
+
 /// `dsx fetch-mtp`: the draft shards of the official checkpoint, nothing else
 /// A shard name from the index that is safe to join to the target directory: one plain component, no `..`, not absolute.
 fn safe_shard_name(s: &str) -> bool {
     let p = std::path::Path::new(s);
     !s.is_empty() && !s.contains('\\') && p.components().count() == 1 && matches!(p.components().next(), Some(std::path::Component::Normal(_)))
+}
+
+#[cfg(test)]
+mod top_tests {
+    /// the greedy token must be the same whether the device argmax (lowest id among equal logits) or `top` picks it
+    #[test]
+    fn top_breaks_ties_to_the_lowest_id_like_the_device_argmax() {
+        let mut v = vec![0.5f32; 1000];
+        v[700] = 2.0;
+        v[300] = 2.0;
+        v[900] = 2.0;
+        assert_eq!(super::top(&v, 1), vec![(300, 2.0)]);
+        assert_eq!(super::top(&v, 3).iter().map(|p| p.0).collect::<Vec<_>>(), vec![300, 700, 900]);
+        let flat = vec![1.0f32; 64];
+        assert_eq!(super::top(&flat, 1)[0].0, 0);
+    }
 }
 
 #[cfg(test)]
@@ -824,23 +916,19 @@ fn main() -> Result<()> {
                 ids.split(',').map(|x| x.trim().parse().unwrap()).collect()
             };
             let m = load(&model, engram.as_deref())?;
+            // chunk plan, made before the model is built into VRAM (the prefill buffers are sized by it): the final chunk
+            // must hold the decoder cone (19 x 128 tokens, more with --loop) or the whole prompt, so a prompt longer than
+            // --chunk needs a chunk of at least the cone
+            let total = ids.len();
+            let cone = prefill_cone(&m);
+            let (fit, bounds) = plan_chunks(total, chunk, cone);
+            if fit != chunk {
+                eprintln!("--chunk {chunk} raised to {fit}: a {total}-token prompt ends in a chunk of {} tokens (the decoder cone, or the whole prompt when it is shorter), which the {chunk}-token prefill buffers cannot hold", fit.min(cone));
+            }
+            let chunk = fit;
             let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank: rank.clone() })?;
             let pb = gm.pb.take().unwrap();
-            // chunk plan: the final chunk must hold the decoder cone (19 x 128 tokens, more with --loop) or the whole prompt
-            let cone = gm.cone();
-            let total = ids.len();
-            let mut bounds = vec![];
-            let mut s0 = 0;
-            while s0 < total {
-                let mut e = (s0 + chunk).min(total);
-                if e < total && total - e < cone {
-                    // the final chunk takes the rest (it must hold the cone; shrinking this one to total - cone made
-                    // 1-token chunks once s0 passed total - cone)
-                    e = if total - cone > s0 { total - cone } else { total };
-                }
-                bounds.push((s0, e));
-                s0 = e;
-            }
+            anyhow::ensure!(gm.cone() == cone, "the built model's decoder cone is {} tokens, not the {cone} the chunk plan used", gm.cone());
             let t0 = Instant::now();
             let mut logits = vec![];
             for (i, &(a, b)) in bounds.iter().enumerate() {
@@ -871,12 +959,22 @@ fn main() -> Result<()> {
             let split0 = gm.cpu_split_s();
             let td = Instant::now();
             let mut dec_logits: Vec<Vec<f32>> = vec![];
-            for _ in 0..n {
-                let next = top(&logits, 1)[0].0;
-                out.push(next);
-                logits = gm.step(next)?;
-                if dec_logits.len() < check_verify {
-                    dec_logits.push(logits.clone());
+            if !check && check_verify == 0 {
+                // greedy decode needs the next token only: step_argmax reduces the logits on the device and copies 8 bytes,
+                // not the 517 KB vocabulary plus a CPU scan per token (--check and --check-verify compare logits: `step`)
+                let mut next = top(&logits, 1)[0].0;
+                for _ in 0..n {
+                    out.push(next);
+                    next = gm.step_argmax(next)?;
+                }
+            } else {
+                for _ in 0..n {
+                    let next = top(&logits, 1)[0].0;
+                    out.push(next);
+                    logits = gm.step(next)?;
+                    if dec_logits.len() < check_verify {
+                        dec_logits.push(logits.clone());
+                    }
                 }
             }
             let el = td.elapsed().as_secs_f64();
@@ -906,6 +1004,11 @@ fn main() -> Result<()> {
                 for (k, v) in p.iter().filter(|(k, _)| **k != "steps") {
                     println!("  {k:<40} {:.2} ms/token", v / steps);
                 }
+                // the stages 0-9 and A-D partition a token: their sum against the decode loop's wall time per token; the rest
+                // is the sync wake-up and the loop's own bookkeeping
+                let acc = dsx::gpumodel::ev_top_stages().iter().map(|k| p.get(k).copied().unwrap_or(0.0)).sum::<f64>() / steps;
+                let wall = el * 1e3 / n as f64;
+                println!("  {:<40} {acc:.2} of {wall:.2} ms/token wall, {:.2} unattributed", "stages 0-9 + A-D, sum", wall - acc);
             }
             if gm.pregate_stats[0] > 0 {
                 let p = gm.pregate_stats;

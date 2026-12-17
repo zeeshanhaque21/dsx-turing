@@ -819,8 +819,13 @@ impl HostBuf {
             // hugepages, then zero on all cores: zeroing first (alloc_zeroed: posix_memalign + a one-thread memset,
             // 26 s for the 107.6 GB arena) faulted every page in as 4 KiB before the madvise, and 4 KiB pinned pages
             // copy to an RTX 3090 at 13.5 GB/s against 24.6 from hugepages (bench/pcie.cu)
-            libc_madvise(ptr, size);
+            // DSX_ARENA_HUGEPAGE=0 asks for 4 KiB pages instead (A/B runs), the default is 2 MiB ones
+            let advice = if std::env::var("DSX_ARENA_HUGEPAGE").is_ok_and(|v| v == "0") { MADV_NOHUGEPAGE } else { MADV_HUGEPAGE };
+            let advised = libc_madvise(ptr, size, advice);
             fault_in_paced(ptr, size, align);
+            if size >= 1 << 30 {
+                report_backing(ptr as usize, size, advice, advised);
+            }
             // PORTABLE | DEVICEMAP: usable from every context, and addressable by kernels (zero-copy)
             // one cuMemHostRegister of ~100 GB of hugepages raised memory pressure past systemd-oomd's limit within
             // half a minute (a 4 KiB-page buffer of the same size registers in ~8 s without it), so big buffers are
@@ -903,7 +908,6 @@ unsafe fn fault_in_paced(ptr: *mut u8, size: usize, align: usize) {
         off += n;
         while huge && off < size && pressure() > 20.0 {
             if waited >= 60.0 {
-                const MADV_NOHUGEPAGE: i32 = 15;
                 unsafe { madvise((base + off) as *mut c_void, size - off, MADV_NOHUGEPAGE) };
                 eprintln!("host buffer: memory pressure stayed high, 4 KiB pages for the last {:.1} GB", (size - off) as f64 / 1e9);
                 huge = false;
@@ -918,7 +922,99 @@ unsafe fn fault_in_paced(ptr: *mut u8, size: usize, align: usize) {
     }
 }
 
-unsafe fn libc_madvise(p: *mut u8, len: usize) {
-    const MADV_HUGEPAGE: i32 = 14;
-    unsafe { madvise(p as *mut c_void, len, MADV_HUGEPAGE) };
+/// madvise(2) advice values (Linux)
+const MADV_HUGEPAGE: i32 = 14;
+const MADV_NOHUGEPAGE: i32 = 15;
+
+/// madvise(2) on Linux, where the transparent-huge-page advice exists; true when the kernel took it
+unsafe fn libc_madvise(p: *mut u8, len: usize, advice: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe { madvise(p as *mut c_void, len, advice) == 0 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (p, len, advice);
+        false
+    }
+}
+
+/// The bracketed value of a transparent_hugepage knob ("always [madvise] never" -> "madvise")
+fn thp_knob(name: &str) -> String {
+    std::fs::read_to_string(format!("/sys/kernel/mm/transparent_hugepage/{name}"))
+        .ok()
+        .and_then(|s| s.split_once('[').and_then(|(_, r)| r.split_once(']')).map(|(v, _)| v.to_string()))
+        .unwrap_or_else(|| "?".into())
+}
+
+/// (Rss, AnonHugePages) in bytes of this process's mappings that overlap [addr, addr + len)
+fn smaps_huge(addr: usize, len: usize) -> Option<(usize, usize)> {
+    Some(sum_smaps(&std::fs::read_to_string("/proc/self/smaps").ok()?, addr, len))
+}
+
+/// `smaps_huge` over the text of /proc/self/smaps: Rss and AnonHugePages summed over the mappings overlapping the range
+fn sum_smaps(smaps: &str, addr: usize, len: usize) -> (usize, usize) {
+    let (mut inside, mut rss, mut huge) = (false, 0usize, 0usize);
+    for line in smaps.lines() {
+        // a mapping starts with "lo-hi perms ..."; its fields follow as "Key:   N kB"
+        let head = line.split_whitespace().next().unwrap_or("");
+        if let Some((lo, hi)) = head.split_once('-').and_then(|(a, b)| Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?))) {
+            inside = lo < addr + len && hi > addr;
+        } else if inside {
+            let kb = |key: &str| line.strip_prefix(key).and_then(|v| v.trim().strip_suffix("kB")).and_then(|v| v.trim().parse::<usize>().ok());
+            rss += kb("Rss:").unwrap_or(0) << 10;
+            huge += kb("AnonHugePages:").unwrap_or(0) << 10;
+        }
+    }
+    (rss, huge)
+}
+
+/// One line on how a big host buffer (the expert arena) is backed once faulted in, so a run's page size is on record next
+/// to its speed: its experts are read by the CPU through the TLB, which holds 6 MB of 4 KiB pages or 3 GB of 2 MiB ones
+/// on a Broadwell (1536 STLB entries).
+fn report_backing(addr: usize, len: usize, advice: i32, advised: bool) {
+    let asked = match (advice, advised) {
+        (MADV_HUGEPAGE, true) => "hugepage advice applied",
+        (MADV_NOHUGEPAGE, true) => "DSX_ARENA_HUGEPAGE=0: 4 KiB pages asked for",
+        _ => "no madvise (not Linux, or the kernel refused it)",
+    };
+    let backing = match smaps_huge(addr, len) {
+        Some((rss, huge)) if rss > 0 => format!("{:.1} of {:.1} GB resident in 2 MiB pages ({:.0}%)", huge as f64 / 1e9, rss as f64 / 1e9, 100.0 * huge as f64 / rss as f64),
+        _ => "page backing unknown".into(),
+    };
+    eprintln!("host buffer: {:.1} GB, {asked}, {backing}, THP enabled={} defrag={}", len as f64 / 1e9, thp_knob("enabled"), thp_knob("defrag"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smaps_sums_the_mappings_that_overlap_the_buffer() {
+        // a 4 MiB arena at 0x7f0000200000 split by an advice change into a hugepage head and a 4 KiB tail, between two
+        // unrelated mappings (one ends exactly where the arena starts, one starts exactly where it ends)
+        let smaps = "\
+7effffe00000-7f0000200000 rw-p 00000000 00:00 0
+Size:               4096 kB
+Rss:                4096 kB
+AnonHugePages:      4096 kB
+7f0000200000-7f0000400000 rw-p 00000000 00:00 0
+Size:               2048 kB
+Rss:                2048 kB
+AnonHugePages:      2048 kB
+VmFlags: rd wr mr mw me ac hg
+7f0000400000-7f0000600000 rw-p 00000000 00:00 0
+Size:               2048 kB
+Rss:                1024 kB
+AnonHugePages:         0 kB
+VmFlags: rd wr mr mw me ac nh
+7f0000600000-7f0000800000 r--p 00000000 08:01 42 /model.gguf
+Size:               2048 kB
+Rss:                2048 kB
+AnonHugePages:         0 kB
+";
+        assert_eq!(sum_smaps(smaps, 0x7f0000200000, 4 << 20), (3 << 20, 2 << 20));
+        // a range inside no mapping sums to nothing
+        assert_eq!(sum_smaps(smaps, 0x100000, 4096), (0, 0));
+    }
 }

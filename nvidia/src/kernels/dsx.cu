@@ -1594,6 +1594,42 @@ extern "C" __global__ void dsp_argmax_add(const float *logits, const float *bias
   }
 }
 
+// Greedy decode: the argmax of the n logits (first index on ties, NaN never wins: the CPU `top` would panic on one) goes to
+// out[0], and out[1] = 1 when any logit was not finite (the host's non-finite warning). One block of 1024. out is 2 x u32.
+// With it the step downloads 8 bytes instead of the 129K-float vocabulary (517 KB) and scans nothing on the CPU.
+extern "C" __global__ void argmax_f32(const float *logits, int n, unsigned *out) {
+  __shared__ float sv[32];
+  __shared__ int si[32];
+  float bv = -INFINITY;
+  int bi = 0x7fffffff;
+  int bad = 0;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    float v = logits[i];
+    bad |= !isfinite(v);
+    if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+  }
+  bad = __syncthreads_or(bad);
+  for (int o = 16; o > 0; o >>= 1) {
+    float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+    int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+  }
+  int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+  if (lane == 0) { sv[wid] = bv; si[wid] = bi; }
+  __syncthreads();
+  if (wid == 0) {
+    int nw = blockDim.x >> 5;
+    bv = lane < nw ? sv[lane] : -INFINITY;
+    bi = lane < nw ? si[lane] : 0x7fffffff;
+    for (int o = 16; o > 0; o >>= 1) {
+      float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+      int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { out[0] = bi == 0x7fffffff ? 0u : (unsigned)bi; out[1] = bad ? 1u : 0u; }
+  }
+}
+
 extern "C" __global__ void gemv_bf16(const __nv_bfloat16 *__restrict__ w, const float *__restrict__ x, float *__restrict__ y,
                                      int rows, int k, int T, int ldx, int ldy) {
   int r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
@@ -2008,8 +2044,93 @@ extern "C" __global__ void pack_f16(const float *x, int ldx, __half *y, int k) {
 // ---------------------------------------------------------------- Q8_0 repacked for coalesced loads
 // Layout (built at upload): qs int8 [rows][k] contiguous, then d f16 [rows][k/32]. A lane loads 16 int8 at a time.
 // One warp per row, 4 rows per block, T <= 8 tokens.
+#ifdef DSX_TURING
+// Turing (sm_75) Q8_0 dot, the core of every repacked-Q8_0 GEMV (gemv_q8r / _q8r1 / _col / _post / _rope / _gu / _q8g / _sk).
+// A warp walks a row in 128-element segments and lane L owns elements 4L..4L+3 of each: one u32 of qs and one float4 of x per
+// segment, both fully coalesced. The 16-bytes-per-lane layout loads x as four float4 at a 64-byte lane stride, 16 L1 lines
+// per warp load instead of 4: gemv_q8r1 was L1-wavefront bound at 455 GB/s on a 2080 Ti at steady clocks (cold L2, 5120 x 5120;
+// 326 GB/s with the GPU still in its idle P-state), this reaches 486 GB/s in the same launch (grid ceil(rows / 4), block 128),
+// 452-543 GB/s over the 2560..129280-row shapes.
+// RW rows x TT tokens per warp share the x loads, U segments' loads are issued before any is used. For each (row, token) the
+// operations are fixed: segment by segment, 4 products (first rounded, 3 fma) and one fma with the 32-weight group's scale. The
+// result depends on none of RW, TT, T, U, so every kernel built on this is bit-identical to the others at any token count.
+// Not bit-identical to the 16-per-lane arrangement (sums reordered): nrms against an f64 dot stays ~1.4e-7, same as before.
+template <int TT, int RW, int U>
+__device__ __forceinline__ void q8a_dot(float (&acc)[RW][TT], const int8_t *const (&qr)[RW], const __half *const (&dr)[RW],
+                                        const float *__restrict__ x, int kend, int T, int ldx, int lane) {
+  for (int s0 = 0; s0 * 128 < kend; s0 += U) {
+    uint32_t wv[U][RW];
+    float sc[U][RW];
+    float4 xv[U][TT];
+#pragma unroll
+    for (int u = 0; u < U; u++) {
+      const int e = (s0 + u) * 128 + 4 * lane;
+      if (e < kend) {
+#pragma unroll
+        for (int rr = 0; rr < RW; rr++) {
+          wv[u][rr] = __ldg((const unsigned int *)(qr[rr] + e));
+          sc[u][rr] = __half2float(dr[rr][e >> 5]);
+        }
+#pragma unroll
+        for (int t = 0; t < TT; t++)
+          if (t < T) xv[u][t] = __ldg((const float4 *)(x + (size_t)t * ldx + e));
+      } else {
+#pragma unroll
+        for (int rr = 0; rr < RW; rr++) { wv[u][rr] = 0u; sc[u][rr] = 0.f; }
+#pragma unroll
+        for (int t = 0; t < TT; t++) xv[u][t] = make_float4(0.f, 0.f, 0.f, 0.f);
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < U; u++) {
+#pragma unroll
+      for (int rr = 0; rr < RW; rr++) {
+        const int w = (int)wv[u][rr];
+        const float q0 = (float)(int8_t)w, q1 = (float)(int8_t)(w >> 8), q2 = (float)(int8_t)(w >> 16), q3 = (float)(w >> 24);
+#pragma unroll
+        for (int t = 0; t < TT; t++) {
+          if (t < T) {
+            float p = __fmul_rn(q0, xv[u][t].x);
+            p = fmaf(q1, xv[u][t].y, p);
+            p = fmaf(q2, xv[u][t].z, p);
+            p = fmaf(q3, xv[u][t].w, p);
+            acc[rr][t] = fmaf(sc[u][rr], p, acc[rr][t]);
+          }
+        }
+      }
+    }
+  }
+}
+
+// one warp per row, 4 rows per block (grid ceil(rows / 4), block 128), TT >= T tokens
+template <int TT, int U>
+__device__ __forceinline__ void q8a_body(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y, int rows,
+                                         int k, int T, int ldx, int ldy, const __half *__restrict__ d) {
+  const int r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  if (r >= rows) return;
+  const int8_t *qr[1] = {qs + (size_t)r * k};
+  const __half *dr[1] = {d + (size_t)r * (k / 32)};
+  float acc[1][TT];
+#pragma unroll
+  for (int t = 0; t < TT; t++) acc[0][t] = 0.f;
+  q8a_dot<TT, 1, U>(acc, qr, dr, x, k, T, ldx, lane);
+#pragma unroll
+  for (int t = 0; t < TT; t++) {
+    if (t < T) {
+      const float s = warp_sum(acc[0][t]);
+      if (lane == 0) y[(size_t)t * ldy + r] = s;
+    }
+  }
+}
+#endif  // DSX_TURING
+
+// Turing: 90 registers, no stack. Capping it at 64 (__launch_bounds__(128, 8)) makes nvcc keep the per-token arrays in a stack
+// frame and the kernel drops to ~50 GB/s, so leave it unconstrained (T = 2 is 3-5% below the old 16-per-lane kernel, T >= 4 is 1.7-2.7x above).
 extern "C" __global__ void gemv_q8r(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y,
                                     int rows, int k, int T, int ldx, int ldy, const __half *__restrict__ d) {
+#ifdef DSX_TURING
+  q8a_body<MAXT, 1>(qs, x, y, rows, k, T, ldx, ldy, d);
+#else
   int r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (r >= rows) return;
   const int8_t *qr = qs + (size_t)r * k;
@@ -2033,6 +2154,7 @@ extern "C" __global__ void gemv_q8r(const int8_t *__restrict__ qs, const float *
     float s = warp_sum(acc[t]);
     if (lane == 0) y[(size_t)t * ldy + r] = s;
   }
+#endif
 }
 
 // ---------------------------------------------------------------- hc mixes split across blocks
@@ -2237,6 +2359,9 @@ extern "C" __global__ void hc_reduce_finish(const float *part, float *mixes, int
 template <int TT, int U>
 __device__ __forceinline__ void gemv_q8h_body(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y,
                                               int rows, int k, int T, int ldx, int ldy, const __half *__restrict__ d) {
+#ifdef DSX_TURING
+  q8a_body<TT, U>(qs, x, y, rows, k, T, ldx, ldy, d);  // U counts 128-element segments here, not 512
+#else
   int r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (r >= rows) return;
   const int8_t *qr = qs + (size_t)r * k;
@@ -2281,12 +2406,18 @@ __device__ __forceinline__ void gemv_q8h_body(const int8_t *__restrict__ qs, con
       if (lane == 0) y[(size_t)t * ldy + r] = s;
     }
   }
+#endif
 }
 // decode (T = 1): gemv_q8r in 40 registers instead of 62 (no MAXT accumulators): more warps per SM, bit-identical.
 // 3090 (bench/q8h_gemv.cu, interleaved): o_b -21..-30%, q_b -10..-15%, shared gate/up -12%, shared down equal.
+// Turing: q8a_body<1, 4> (coalesced x, see q8a_dot), bit-identical to gemv_q8r at any T.
 extern "C" __global__ void gemv_q8r1(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y,
                                      int rows, int k, int T, int ldx, int ldy, const __half *__restrict__ d) {
+#ifdef DSX_TURING
+  q8a_body<1, 4>(qs, x, y, rows, k, 1, ldx, ldy, d);
+#else
   gemv_q8h_body<1, 1>(qs, x, y, rows, k, 1, ldx, ldy, d);
+#endif
 }
 
 // Column-range T=1 Q8_0 GEMV for Hybrid Dense-TP2: sums columns [0, col_end) with full row stride k.
@@ -2296,6 +2427,14 @@ extern "C" __global__ void gemv_q8r1_col(const int8_t *__restrict__ qs, const fl
   if (r >= rows) return;
   const int8_t *qr = qs + (size_t)r * k;
   const __half *dr = d + (size_t)r * (k / 32);
+#ifdef DSX_TURING
+  const int8_t *qrr[1] = {qr};
+  const __half *drr[1] = {dr};
+  float a1[1][1] = {{0.f}};
+  q8a_dot<1, 1, 4>(a1, qrr, drr, x, col_end, 1, 0, lane);
+  float s = warp_sum(a1[0][0]);
+  if (lane == 0) y[r] = s;
+#else
   float acc = 0.f;
   for (int i = lane * 16; i < col_end; i += 512) {
     uint4 raw = __ldg((const uint4 *)(qr + i));
@@ -2310,6 +2449,7 @@ extern "C" __global__ void gemv_q8r1_col(const int8_t *__restrict__ qs, const fl
   }
   float s = warp_sum(acc);
   if (lane == 0) y[r] = s;
+#endif
 }
 
 // decode o_b: gemv_q8r1, then hc_post (hc_post_mb with mixes) for each output element in the epilogue (rows = d).
@@ -2320,6 +2460,13 @@ extern "C" __global__ void gemv_q8r1_post(const int8_t *__restrict__ qs, const f
   if (r >= rows) return;
   const int8_t *qr = qs + (size_t)r * k;
   const __half *dr = d + (size_t)r * (k / 32);
+#ifdef DSX_TURING
+  const int8_t *qrr[1] = {qr};
+  const __half *drr[1] = {dr};
+  float a1[1][1] = {{0.f}};
+  q8a_dot<1, 1, 4>(a1, qrr, drr, x, k, 1, 0, lane);
+  float s = warp_sum(a1[0][0]);
+#else
   float acc = 0.f;
   for (int i = lane * 16; i < k; i += 512) {
     int4 raw = __ldg((const int4 *)(qr + i));
@@ -2334,6 +2481,7 @@ extern "C" __global__ void gemv_q8r1_post(const int8_t *__restrict__ qs, const f
            wv[8] * c.x + wv[9] * c.y + wv[10] * c.z + wv[11] * c.w + wv[12] * e.x + wv[13] * e.y + wv[14] * e.z + wv[15] * e.w;
   }
   float s = warp_sum(acc);
+#endif
   if (lane == 0) {
     y[r] = s;
     hc_post_elem(h, r, rows, mixes, s);
@@ -2350,6 +2498,13 @@ extern "C" __global__ void gemv_q8r1_rope(const int8_t *__restrict__ qs, const f
   int w = threadIdx.x >> 5, r = blockIdx.x * 4 + w, lane = threadIdx.x & 31;
   const int8_t *qr = qs + (size_t)r * k;
   const __half *dr = d + (size_t)r * (k / 32);
+#ifdef DSX_TURING
+  const int8_t *qrr[1] = {qr};
+  const __half *drr[1] = {dr};
+  float a1[1][1] = {{0.f}};
+  q8a_dot<1, 1, 4>(a1, qrr, drr, x, k, 1, 0, lane);
+  float v = warp_sum(a1[0][0]);
+#else
   float acc = 0.f;
   for (int i = lane * 16; i < k; i += 512) {
     int4 raw = __ldg((const int4 *)(qr + i));
@@ -2364,6 +2519,7 @@ extern "C" __global__ void gemv_q8r1_rope(const int8_t *__restrict__ qs, const f
            wv[8] * c.x + wv[9] * c.y + wv[10] * c.z + wv[11] * c.w + wv[12] * e.x + wv[13] * e.y + wv[14] * e.z + wv[15] * e.w;
   }
   float v = warp_sum(acc);
+#endif
   if (lane == 0) sv[w] = v;
   __syncthreads();
   if (threadIdx.x < 4) {
@@ -2440,6 +2596,13 @@ __device__ __forceinline__ void gemv_q8g_body(const int8_t *__restrict__ qs, con
   const int8_t *qr = qs + (size_t)r * k;
   const __half *dr = d + (size_t)r * (k / 32);
   const float *xr = x + (size_t)(r / rpg) * xgs;
+#ifdef DSX_TURING
+  const int8_t *qrr[1] = {qr};
+  const __half *drr[1] = {dr};
+  float a1[1][1] = {{0.f}};
+  q8a_dot<1, 1, 4>(a1, qrr, drr, xr, k, 1, 0, lane);
+  float acc = warp_sum(a1[0][0]);
+#else
   float acc = 0.f;
   for (int i = lane * 16; i < k; i += 512) {
     int4 raw = __ldg((const int4 *)(qr + i));
@@ -2451,6 +2614,7 @@ __device__ __forceinline__ void gemv_q8g_body(const int8_t *__restrict__ qs, con
                                        q[12] * e.x + q[13] * e.y + q[14] * e.z + q[15] * e.w);
   }
   acc = warp_sum(acc);
+#endif
   if (lane == 0) y[r] = RND ? bf16r(acc) : acc;
 }
 extern "C" __global__ void gemv_q8g(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y,
@@ -2470,6 +2634,14 @@ extern "C" __global__ void gemv_q8r_gu(const int8_t *__restrict__ gq, const __ha
                                        int inter, int k, float lim) {
   int r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (r >= inter) return;
+#ifdef DSX_TURING
+  // gate and up rows share every x load (RW = 2); each dot is q8a_dot's, so bit-identical to gemv_q8r1 on each matrix
+  const int8_t *qrr[2] = {gq + (size_t)r * k, uq + (size_t)r * k};
+  const __half *drr[2] = {gd + (size_t)r * (k / 32), ud + (size_t)r * (k / 32)};
+  float acc[2][1] = {{0.f}, {0.f}};
+  q8a_dot<1, 2, 2>(acc, qrr, drr, x, k, 1, 0, lane);
+  float g = warp_sum(acc[0][0]), u = warp_sum(acc[1][0]);
+#else
   float acc[2] = {0.f, 0.f};
 #pragma unroll
   for (int m = 0; m < 2; m++) {
@@ -2489,6 +2661,7 @@ extern "C" __global__ void gemv_q8r_gu(const int8_t *__restrict__ gq, const __ha
     }
   }
   float g = warp_sum(acc[0]), u = warp_sum(acc[1]);
+#endif
   if (lane == 0) {
     float gv = fminf(g, lim);
     float uv = fminf(fmaxf(u, -lim), lim);
@@ -2547,6 +2720,20 @@ extern "C" __global__ void hc_add_post(float *h, const float *y, const float *po
   float v = y[i];
 #pragma unroll
   for (int k = 0; k < 4; k++) h[k * d + i] = bf16r(h[k * d + i] + post[k] * v);
+}
+
+// hc_add_post for T rows of a batched step in one launch: row r's y [r][d] enters its own residual h [r][4][d] with its own
+// post weights post [r][24] (the caller points `post` at the first row's weights, mix + 4). Per element the expression is
+// hc_add_post's, so every row is bit-identical to a single-row launch. grid (ceil(d/256), T)
+extern "C" __global__ void hc_add_post_rows(float *h, const float *y, const float *post, int d) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= d) return;
+  const size_t r = blockIdx.y;
+  float *hr = h + r * 4 * d;
+  const float *pr = post + r * 24;
+  float v = y[r * d + i];
+#pragma unroll
+  for (int k = 0; k < 4; k++) hr[k * d + i] = bf16r(hr[k * d + i] + pr[k] * v);
 }
 
 extern "C" __global__ void to_bf16(const float *x, __nv_bfloat16 *y, int n) {
@@ -2628,6 +2815,47 @@ __device__ void gemv_q8r_sk_body(const int8_t *__restrict__ qs, const float *__r
   const int8_t *qr = qs + (size_t)r * k;
   const __half *dr = d + (size_t)r * (k / 32);
   float acc[TT] = {0};
+#ifdef DSX_TURING
+  // thread t owns elements 4t..4t+3 of every (4 * blockDim.x)-element segment: one u32 of qs and one float4 of x, coalesced
+  // across the block (same reasoning and per-element operations as q8a_dot); T = 1 keeps 4 segments' loads in flight
+  constexpr int U = TT == 1 ? 4 : 1;
+  const int seg = blockDim.x * 4;
+  for (int e0 = 0; e0 < k; e0 += U * seg) {
+    uint32_t wv[U];
+    float sc[U];
+    float4 xv[U][TT];
+#pragma unroll
+    for (int u = 0; u < U; u++) {
+      const int e = e0 + u * seg + threadIdx.x * 4;
+      wv[u] = 0u;
+      sc[u] = 0.f;
+#pragma unroll
+      for (int t = 0; t < TT; t++) xv[u][t] = make_float4(0.f, 0.f, 0.f, 0.f);
+      if (e < k) {
+        wv[u] = __ldg((const unsigned int *)(qr + e));
+        sc[u] = __half2float(dr[e >> 5]);
+#pragma unroll
+        for (int t = 0; t < TT; t++)
+          if (t < T) xv[u][t] = __ldg((const float4 *)(x + (size_t)t * ldx + e));
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < U; u++) {
+      const int w = (int)wv[u];
+      const float q0 = (float)(int8_t)w, q1 = (float)(int8_t)(w >> 8), q2 = (float)(int8_t)(w >> 16), q3 = (float)(w >> 24);
+#pragma unroll
+      for (int t = 0; t < TT; t++) {
+        if (t < T) {
+          float p = __fmul_rn(q0, xv[u][t].x);
+          p = fmaf(q1, xv[u][t].y, p);
+          p = fmaf(q2, xv[u][t].z, p);
+          p = fmaf(q3, xv[u][t].w, p);
+          acc[t] = fmaf(sc[u], p, acc[t]);
+        }
+      }
+    }
+  }
+#else
   for (int i = threadIdx.x * 16; i < k; i += blockDim.x * 16) {
     int4 raw = __ldg((const int4 *)(qr + i));
     const int8_t *q = (const int8_t *)&raw;
@@ -2642,6 +2870,7 @@ __device__ void gemv_q8r_sk_body(const int8_t *__restrict__ qs, const float *__r
       }
     }
   }
+#endif
 #pragma unroll
   for (int t = 0; t < TT; t++) {
     if (t < T) {

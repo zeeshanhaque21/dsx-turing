@@ -13,7 +13,10 @@ pub const SWIGLU_LIMIT: f32 = 10.0;
 /// tokens per call (verify batch)
 pub const MAX_TOKENS: usize = 16;
 const RU: usize = 64; // gate/up rows per work unit (4 units per 256-block of h)
-const RD: usize = 64; // down rows per work unit
+// down rows per work unit: dim / RD units go to the pool's workers (dim 5120: 160 units of 32 rows). With 64 rows there
+// were 80 units, which 18 workers share in 5 rounds, the last with 8 of them busy (an 11% tail); 160 units are 9 rounds,
+// the last 16 of 18 busy (1.2%). Smaller units cost only a `dot_rows_sel` call and one atomic each.
+const RD: usize = 32;
 
 /// One expert's weights: gate/up [inter][dim] in `gu`, down [dim][inter] in `dn`, rows contiguous.
 #[derive(Clone, Copy)]

@@ -102,26 +102,73 @@ pub(crate) fn supported(m: &Model) -> bool {
     })
 }
 
-/// Estimate GPU1 VRAM required for mirrored half dense weights + KV/window rings + scratch.
+/// What `cuMemAlloc` takes from the device for one buffer of `n` bytes. Measured on the 2080 Ti (CUDA 13.5, 100 buffers per size
+/// through cuMemGetInfo): up to 512 KiB they share pages (about n each), (512 KiB, 1 MiB] costs 1 MiB (a 0.8 MiB buffer measured
+/// exactly 1 MiB, a 0.6 MiB one 0.68), above 1 MiB it is a whole number of 2 MiB pages (1 MiB + 1 B costs 2 MiB, 2 MiB + 1 B costs 4,
+/// 3 MiB + 5 B costs 4, 20 MiB + 123 B costs 22). The mirror is ~25 buffers per layer, so the rounding is ~0.26 GB on the
+/// AtomicChat IQ2_XS model: it has to be in the reserve.
+fn dev_alloc(n: usize) -> usize {
+    if n > (1 << 20) {
+        n.next_multiple_of(2 << 20)
+    } else if n > (512 << 10) {
+        1 << 20
+    } else {
+        n
+    }
+}
+
+/// Bytes of each device buffer `upload_rows` / `upload_cols` allocate for a `rows` x `k` slice of a `ty` matrix (keep in step with them).
+fn plane_sizes(ty: GType, rows: usize, k: usize) -> Vec<usize> {
+    let n = rows * k;
+    match ty {
+        GType::Q5K => vec![n / 2, n / 8, n / 16, n / 128 * 2],
+        GType::Q6K => vec![n / 2, n / 4, n / 16, n / 256 * 2],
+        GType::Q8_0 => vec![n, n / 32 * 2],
+        ty => vec![rows * ty.row_bytes(k)],
+    }
+}
+
+/// GPU1 VRAM the mirror needs: every buffer `Tp2State::new` allocates (half of q_b / o_a / o_b, the shared expert's I1 share, window
+/// and KV rings, rope tables, scratch) at its size after the allocator's rounding, plus 48 MiB for the small-allocation pages and
+/// anything unforeseen. It was b + b / 5 + 128 MiB: 4.19 GB on Maya-S IQ2_XXS, whose mirror is 3.38 GB packed and takes 3.64 GB on
+/// the device (cuMemAlloc rounding, ~0.26 GB). Now 3.72 GB, so 51 more experts (1887 -> 1938, 0.47 GB) stay on GPU1 with
+/// DSX_DENSE_TP2=1. The mirror's log line prints what the device really took against this reserve, and warns if it was short.
 pub(crate) fn estimate_vram_bytes(m: &Model, max_ctx: usize) -> usize {
     let c = &m.cfg;
+    let (nh, hd) = (c.n_heads, c.head_dim);
+    let nh1 = nh - nh / 2;
+    let ng1 = c.o_groups - c.o_groups / 2;
+    let ob_c1 = ng1 * c.o_lora;
     let inter0 = (c.inter / 2) & !255;
     let inter1 = c.inter - inter0;
-    let mut b = 0usize;
+    // rope tables, then the scratch buffers of Tp2State::new
+    let mut bufs: Vec<usize> = vec![
+        m.ropes.0.freqs.len() * 4,
+        m.ropes.1.freqs.len() * 4,
+        c.q_lora * 4,
+        nh1 * hd * 4,
+        nh1 * hd * 4,
+        ob_c1 * 4,
+        c.dim * 4,
+        ATTN_SPLITS * nh1 * (hd + 2) * 4,
+        256 * 4,
+        c.idx_topk * 4,
+        3 * inter1 * 4,
+    ];
     for l in &m.layers {
-        // Half of q_b, o_a, o_b plus inter1/inter of shared experts
-        b += (l.q_b.bytes().len() / 2) + (l.o_a.bytes().len() / 2) + (l.o_b.bytes().len() / 2);
-        let sh_frac = |mat: &Mat| mat.bytes().len() * inter1 / c.inter;
-        b += sh_frac(&l.sh_gate) + sh_frac(&l.sh_up) + sh_frac(&l.sh_down);
-        // Window ring [W][hd] bf16
-        b += c.window * c.head_dim * 2;
+        bufs.extend(plane_sizes(l.q_b.ty, nh1 * hd, l.q_b.cols));
+        bufs.push(std::mem::size_of_val(&l.sinks[nh / 2..nh]));
+        bufs.extend(plane_sizes(l.o_a.ty, ob_c1, l.o_a.cols));
+        bufs.extend(plane_sizes(l.o_b.ty, l.o_b.rows, ob_c1));
+        bufs.extend(plane_sizes(l.sh_gate.ty, inter1, l.sh_gate.cols));
+        bufs.extend(plane_sizes(l.sh_up.ty, inter1, l.sh_up.cols));
+        bufs.extend(plane_sizes(l.sh_down.ty, l.sh_down.rows, inter1));
+        bufs.push(c.window * hd * 2);
         if c.kv_sources.contains(&l.id) {
-            let ratio = l.ratio.max(1);
-            b += (max_ctx / ratio + 1) * c.head_dim * 2;
+            bufs.push((max_ctx / l.ratio.max(1) + 1) * hd * 2);
         }
     }
-    // ~15% overhead for Q5_K/Q6_K unpacked planes + scratch (attn_part etc., ~128 MB)
-    b + b / 5 + (128 << 20)
+    bufs.iter().map(|&n| dev_alloc(n)).sum::<usize>() + (48 << 20)
 }
 
 /// Upload rows `r0..r0+nr` of `w` onto `g` in the exact same packed layout as `GpuModel::new`.
@@ -322,6 +369,7 @@ impl Tp2State {
         let xdev1 = xch.dev_ptr(g1)?;
 
         g1.bind();
+        let free_before = g1.mem_info()?.0;
         let mut k1 = HashMap::new();
         for &name in TP2_KERNELS {
             k1.insert(name, g1.kernel(name)?);
@@ -374,12 +422,20 @@ impl Tp2State {
         let sh_tmp = g1.alloc_zeroed(3 * inter1 * 4)?;
         vram_bytes += qr.bytes + q.bytes + o.bytes + r.bytes + a1.bytes + attn_part.bytes + tokp.bytes + comp_idx.bytes + sh_tmp.bytes;
 
+        // what the device really gave up, against the reserve gpumodel set aside (a short reserve would have failed the allocations)
+        let on_device = free_before.saturating_sub(g1.mem_info()?.0);
+        let reserved = estimate_vram_bytes(m, max_ctx);
         g0.bind();
         eprintln!(
-            "hybrid dense-TP2: GPU1 mirrors upper half of q_b/o_a/o_b (heads {nh0}..{nh}, groups {ng0}..{}) + shared expert ({inter0}+{inter1}) ({:.2} GB VRAM on GPU1)",
+            "hybrid dense-TP2: GPU1 mirrors upper half of q_b/o_a/o_b (heads {nh0}..{nh}, groups {ng0}..{}) + shared expert ({inter0}+{inter1}) ({:.2} GB VRAM on GPU1: {:.2} GB on the device after allocator rounding, {:.2} GB reserved)",
             c.o_groups,
-            vram_bytes as f64 / 1e9
+            vram_bytes as f64 / 1e9,
+            on_device as f64 / 1e9,
+            reserved as f64 / 1e9
         );
+        if on_device > reserved {
+            eprintln!("hybrid dense-TP2: the mirror took {:.0} MiB more than estimate_vram_bytes reserved", (on_device - reserved) as f64 / (1 << 20) as f64);
+        }
         Ok(Self {
             nh0,
             nh1,
@@ -673,5 +729,33 @@ impl Tp2State {
             0,
             &[Arg::P(out_ptr), Arg::P(self.a1.ptr), Arg::I(c.dim as i32)],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_alloc_rounds_big_buffers_to_2mib_pages() {
+        assert_eq!(dev_alloc(4), 4);
+        assert_eq!(dev_alloc(512 << 10), 512 << 10);
+        assert_eq!(dev_alloc(700 << 10), 1 << 20);
+        assert_eq!(dev_alloc(1 << 20), 1 << 20);
+        assert_eq!(dev_alloc((1 << 20) + 1), 2 << 20);
+        assert_eq!(dev_alloc(2 << 20), 2 << 20);
+        assert_eq!(dev_alloc((2 << 20) + 1), 4 << 20);
+        assert_eq!(dev_alloc((3 << 20) + 5), 4 << 20);
+        assert_eq!(dev_alloc((20 << 20) + 123), 22 << 20);
+    }
+
+    #[test]
+    fn plane_sizes_match_the_upload_layouts() {
+        // Q8_0 repacked: qs 1 B per weight + one f16 scale per 32 = 17/16 B per weight
+        assert_eq!(plane_sizes(GType::Q8_0, 128, 1024).iter().sum::<usize>(), 128 * 1024 * 17 / 16);
+        // Q6_K planes add up to the 210 B / 256 weights block, Q5_K's lo / hb / sm / dd to 45/64 B per weight
+        assert_eq!(plane_sizes(GType::Q6K, 64, 512).iter().sum::<usize>(), 64 * 512 / 256 * 210);
+        assert_eq!(plane_sizes(GType::Q5K, 64, 512).iter().sum::<usize>(), 64 * 512 * 45 / 64);
+        assert_eq!(plane_sizes(GType::F16, 8, 256), vec![8 * 256 * 2]);
     }
 }

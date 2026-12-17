@@ -142,7 +142,7 @@ pub struct GpuModel<'m> {
     iq: Buf,
     iw: Buf,
     score: Buf,
-    /// split-K attention partials [8 tokens][ATTN_SPLITS tiles][heads][head_dim + 2] f32
+    /// split-K attention partials [8 tokens][ATTN_SPLITS_MAIN splits][heads][head_dim + 2] f32
     attn_part: Buf,
     nvis: Buf,
     win_idx: Buf,
@@ -175,6 +175,19 @@ pub struct GpuModel<'m> {
     /// per-token constants (window slots, visible compressed rows per ratio), uploaded once per token
     tokp: Buf,
     tokp_host: crate::gpu::HostBuf,
+    /// pinned staging of a decode step's host-built inputs and its 8-byte result (SH_* f32-word offsets): copies in and
+    /// out of it are plain async DMA, with no driver staging copy and no host sync before the layers
+    step_host: crate::gpu::HostBuf,
+    /// `step_argmax`: argmax_f32's [token, non-finite flag] (2 x u32) on the device
+    amax: Buf,
+    /// DSX_EVPROF: when the previous `step` returned and the position it left (the caller's time between two tokens is a
+    /// stage of its own; a prefill, restore or slot swap in between moves the position and voids the gap)
+    ev_last_end: Option<(std::time::Instant, usize)>,
+    /// device addresses of every layer's wo_a weights, sorted. One token runs wo_a's groups in one warp-per-row launch
+    /// (gemv_q8g), so `gemv_rows_ld` must keep a Q8_0 group slice of it on that arithmetic at any token count, never the
+    /// split-K kernel it picks below 2048 rows (a block per row, 4 warps splitting k: another summation order, so another
+    /// last bit and, after the bf16 rounding, an occasional other value): B = 1 and B >= 2 agree to the bit only then
+    oa_bufs: Vec<u64>,
     topk: crate::topk::TopK,
     topk_scratch: Buf,
     keep: Buf,
@@ -367,6 +380,7 @@ pub const KERNELS: &[&str] = &[
     "sparse_attn_tile75", "gemv_q8_imma75", "quant_act_q8_75", "verify_route_mask", "dsp_cut_len",
     "gemv_q5g4", "gemv_q5g4_1", "gemv_q5s8", "gemv_q5s8_1",
     "gemv_q8r1_col", "gemv_q6g4_1_col", "gemv_q5g4_1_col", "tp2_publish", "tp2_fetch", "add_inplace_vol",
+    "hc_add_post_rows", "argmax_f32",
 ];
 
 fn f32buf(g: &Gpu, v: &[f32]) -> Result<Buf> {
@@ -548,7 +562,7 @@ impl<'m> GpuModel<'m> {
             iq: fz(c.idx_heads * c.idx_dim)?,
             iw: fz(c.idx_heads)?,
             score: fz(max_ctx)?,
-            attn_part: fz(8 * ATTN_SPLITS * c.n_heads * (c.head_dim + 2))?,
+            attn_part: fz(8 * ATTN_SPLITS_MAIN * c.n_heads * (c.head_dim + 2))?,
             nvis: g.alloc_zeroed(4 * 8)?,
             win_idx: g.alloc_zeroed(4 * c.window)?,
             comp_idx: g.alloc_zeroed(4 * c.idx_topk)?,
@@ -558,6 +572,9 @@ impl<'m> GpuModel<'m> {
             out0: fz(crate::handoff::MAXT * c.dim)?, // [t][dim]: verify passes run up to MAXT tokens
             tokp: g.alloc_zeroed(4 * 256)?,
             tokp_host: crate::gpu::HostBuf::new(1 << 20)?,
+            step_host: crate::gpu::HostBuf::new((SH_H + c.hc * c.dim) * 4)?,
+            amax: g.alloc_zeroed(16)?,
+            ev_last_end: None,
             topk: crate::topk::TopK::new(&g)?,
             // shared by decode (1 row) and the prefill indexer (up to prefill::SUB rows per pass)
             topk_scratch: g.alloc_zeroed(crate::topk::TopK::topk_scratch(max_ctx, c.idx_topk, prefill::SUB).max(crate::topk::TopK::blocks_scratch(max_ctx, c.cand_block, c.cand_blocks, prefill::SUB)).max(64))?,
@@ -618,6 +635,11 @@ impl<'m> GpuModel<'m> {
             xch_dev: 0,
             main_gbs: probe.iter().find(|p| p.ordinal == ordinal).map_or(1.0, |p| p.h2d_gbs),
             seq_base: 0,
+            oa_bufs: {
+                let mut v: Vec<u64> = layers.iter().map(|l| l.o_a.buf.ptr).collect();
+                v.sort_unstable();
+                v
+            },
             layers,
             k,
             g,
@@ -1210,8 +1232,16 @@ impl<'m> GpuModel<'m> {
 
     /// Router, shared expert and the main GPU's resident experts here; CPU and aux GPUs through the exchange; no host
     /// sync.
-    /// `x` [t][dim] in, `a` [t][dim] out (t <= 8).
+    /// `x` [t][dim] in, `a` [t][dim] out (t <= 8). One decode token (`step`) defers under DSX_DEFER; a verify pass (t
+    /// tokens of one stream, `prefill_moe`) stays exact.
     fn moe_fast_t(&mut self, li: usize, x: u64, a: u64, t: usize) -> Result<()> {
+        self.moe_fast_rows(li, x, a, t, None)
+    }
+
+    /// `moe_fast_t`, and with `rows` (a batched decode step: t rows, each its own stream's token) DSX_DEFER defers per row:
+    /// the CPU's low-ranked experts of every row enter that row's residual one layer later, with the post weights of the
+    /// layer they belong to (`RowResidual`).
+    fn moe_fast_rows(&mut self, li: usize, x: u64, a: u64, t: usize, rows: Option<RowResidual>) -> Result<()> {
         let m = self.m;
         let c = &m.cfg;
         let d = c.dim;
@@ -1280,8 +1310,13 @@ impl<'m> GpuModel<'m> {
             self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
             return self.gemv_t(&l.sh_down, hm, a, t);
         }
-        // DSX_DEFER (decode): the CPU may still be reading the previous layer's picks and input; publishing overwrites them
-        let deferred = crate::handoff::defer().is_some() && t == 1;
+        // DSX_DEFER (decode): the CPU may still be reading the previous layer's picks and input; publishing overwrites them.
+        // One token, or the rows of a batched step; never a verify pass (its residual is not self.h, and it must stay exact).
+        // The CPU worker learns which from the exchange flag, stored before this pass's publish is enqueued.
+        let deferred = crate::handoff::defer().is_some() && self.verify_t == 0 && (t == 1 || rows.is_some());
+        if let Some(xc) = self.xch {
+            xc.set_defer(deferred);
+        }
         if deferred && vi > 0 {
             self.flag_wait(d0 + crate::handoff::XACK as u64, seq - 1)?;
         }
@@ -1348,7 +1383,7 @@ impl<'m> GpuModel<'m> {
         self.flag_wait(d0 + crate::handoff::CPU as u64, seq)?;
         let mut cpu_mask = 1;
         // one token, deferred: the injection and the 16-byte post-weights copy go into the combine launch (combine_post)
-        let fuse = deferred && self.combine_fused;
+        let fuse = deferred && rows.is_none() && self.combine_fused;
         let mut inj_off = -1i32;
         if deferred {
             // deferred slots: even visits bit 1, odd visits bit 2
@@ -1356,8 +1391,10 @@ impl<'m> GpuModel<'m> {
             // deferred experts enter the residual with their own layer's output weights (adding them to the next layer's
             // expert output instead mixes them with the wrong weights: KL 0.395 vs 0.383 at DSX_DEFER=3)
             let inject = true;
-            if inject {
-                // this layer's output weights (mix_f, from the par stream), for its own deferred experts next layer
+            if inject && rows.is_none() {
+                // this layer's output weights (mix_f, from the par stream), for its own deferred experts next layer. (A
+                // batched step computes its mixes on the main stream and alternates their buffers by layer, so the post
+                // weights of the previous layer are still in `rows.prev_mix`.)
                 self.hc_join_main()?;
                 if !fuse {
                     self.g.dtod(self.dpost.ptr + ((vi % 2) * 16) as u64, self.mix_f.ptr + 16, 16)?;
@@ -1367,7 +1404,14 @@ impl<'m> GpuModel<'m> {
                 self.flag_wait(d0 + crate::handoff::CPUD as u64, seq - 1)?;
                 if inject {
                     let off = if (vi - 1) % 2 == 0 { crate::handoff::y_cpu2(d) } else { crate::handoff::y_cpu3(d) };
-                    if fuse {
+                    if let Some(r) = rows {
+                        // every row's deferred sum into its own [hc][dim] residual with its own previous-layer post weights
+                        // (mixes are [t][24] f32, post at +4): one launch, grid (ceil(dim / 256), t), per row hc_add_post's
+                        // arithmetic (it was t launches per layer, up to 8 x 40 per step)
+                        debug_assert_eq!(c.hc, 4, "hc_add_post_rows, like hc_add_post, is written for 4 streams");
+                        let (y, post) = (d0 + off as u64, r.prev_mix + 16);
+                        self.g.launch(self.k["hc_add_post_rows"], ((d as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(r.h), Arg::P(y), Arg::P(post), Arg::I(d as i32)])?;
+                    } else if fuse {
                         inj_off = off as i32;
                     } else {
                         self.hc_join_main()?;
@@ -1410,6 +1454,23 @@ impl<'m> GpuModel<'m> {
         self.ev(li, 7)
     }
 
+    /// Splits of `rows` attention rows (window + compressed) for the small-T attention. sparse_attn_tile75's preferred launch
+    /// is 16-row splits: one pass per block, twice the blocks of sparse_attn_tile's 32-row splits (turing_custom.cuh). With
+    /// Dense-TP2 on, GPU1's half of the heads (tp2.rs) runs 32-row splits, and this half must partition alike for TP2 to stay
+    /// bit-identical to one GPU, so tile75 keeps 32 rows there. Every launch of this attention on the main GPU takes its
+    /// split count from here (sparse_attn_small, the fused decode paths, batch.rs), so a batch row and a single-token step
+    /// run the same partition.
+    /// DSX_ATTN_TILE16=0 keeps 32-row splits everywhere (the A/B switch for this change: the kernel's own test covers 16-row
+    /// splits, the end-to-end decode time has not been measured).
+    pub(crate) fn attn_splits(&self, hd: usize, rows: usize) -> Result<usize> {
+        static TILE16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let tile16 = *TILE16.get_or_init(|| std::env::var("DSX_ATTN_TILE16").map_or(true, |v| v != "0"));
+        let tile = if tile16 && self.attn_tile75 && hd == 512 && self.tp2.is_none() { 16 } else { 32 };
+        let s = rows.div_ceil(tile);
+        anyhow::ensure!(s <= ATTN_SPLITS_MAIN, "attention over {rows} rows: more than {ATTN_SPLITS_MAIN} splits");
+        Ok(s)
+    }
+
     /// attention for t <= 8 queries (sparse_attn's contract): split-K partials, then the merge with the sink.
     /// DSX_OLD_ATTN=1 runs the serial single-kernel version.
     #[allow(clippy::too_many_arguments)]
@@ -1420,8 +1481,7 @@ impl<'m> GpuModel<'m> {
         if std::env::var_os("DSX_OLD_ATTN").is_some() {
             return self.g.launch(self.k["sparse_attn"], (t as u32, (nh / 8) as u32, 1), 256, 0, &[Arg::P(q), Arg::P(win), Arg::P(win_idx), Arg::I(w as i32), Arg::P(comp), Arg::P(comp_idx), Arg::I(k as i32), Arg::P(sinks), Arg::P(o), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale)]);
         }
-        let s = (w + k).div_ceil(32);
-        anyhow::ensure!(s <= ATTN_SPLITS, "attention over {} rows: more than {ATTN_SPLITS} tiles", w + k);
+        let s = self.attn_splits(hd, w + k)?;
         let tile_k = if self.attn_tile75 && hd == 512 { "sparse_attn_tile75" } else { "sparse_attn_tile" };
         self.g.launch(self.k[tile_k], (t as u32, (nh / 16) as u32, s as u32), 256, 0, &[Arg::P(q), Arg::P(win), Arg::P(win_idx), Arg::I(w as i32), Arg::P(comp), Arg::P(comp_idx), Arg::I(k as i32), Arg::P(self.attn_part.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale)])?;
         self.g.launch(self.k["sparse_attn_merge"], (t as u32, nh as u32, 1), 256, 0, &[Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(sinks), Arg::P(o), Arg::I(nh as i32), Arg::I(hd as i32)])
@@ -1834,7 +1894,7 @@ impl<'m> GpuModel<'m> {
         if self.ev0.is_empty() {
             return Ok(());
         }
-        const N0: [&str; 7] = ["0 layer start -> moe (attn, engram, hc)", "1 router", "2 publish + GPU0 experts", "3 shared expert", "4 wait CPU experts", "5 wait aux GPUs", "6 combine"];
+        const N0: [&str; 7] = EV_LAYER;
         // (from, to, name) inside stage 0; attention parts split encoder (0-19) / decoder
         const SUB: [(usize, usize, &str); 8] = [(0, 8, "0a engram"), (8, 9, "0b hc+norm"), (9, 11, "0c q"), (11, 12, "0d kv"), (12, 13, "0e compress+indexer"), (13, 14, "0f sparse_attn"), (14, 10, "0g o proj"), (10, 1, "0h hc post/pre+norm")];
         let mut acc = std::collections::BTreeMap::new();
@@ -1855,9 +1915,14 @@ impl<'m> GpuModel<'m> {
                 *acc.entry(LW[li]).or_insert(0f64) += self.g.elapsed_ms(self.ev0[li * EV_N + 4], self.ev0[li * EV_N + 5])? as f64;
             }
             if li + 1 < self.m.cfg.n_layers {
-                *acc.entry("7 combine -> next layer").or_insert(0f64) += self.g.elapsed_ms(self.ev0[li * EV_N + 7], self.ev0[(li + 1) * EV_N])? as f64;
+                *acc.entry(EV_NEXT).or_insert(0f64) += self.g.elapsed_ms(self.ev0[li * EV_N + 7], self.ev0[(li + 1) * EV_N])? as f64;
             }
         }
+        // outside the layer walk: the token's start (host-built inputs, their copies, the Engram publish) up to layer 0's
+        // first event, and the last layer's combine up to the end of the head (post, out norm, logits, argmax, 8-byte copy)
+        let last = self.visit(self.n_visits() - 1).0;
+        *acc.entry(EV_PROLOGUE).or_insert(0f64) += self.g.elapsed_ms(self.ev0[15], self.ev0[0])? as f64;
+        *acc.entry(EV_HEAD).or_insert(0f64) += self.g.elapsed_ms(self.ev0[last * EV_N + 7], self.ev0[last * EV_N + 15])? as f64;
         // aux GPUs: summed over all of them
         for a in &self.aux {
             const N1: [&str; 3] = ["aux: htod", "aux: experts", "aux: dtoh"];
@@ -1911,6 +1976,12 @@ impl<'m> GpuModel<'m> {
     /// routed picks so far and how many the CPU computed
     pub fn cpu_picks(&self) -> (u64, u64) {
         self.worker.as_ref().map_or((0, 0), |w| (w.picks[0].load(std::sync::atomic::Ordering::Relaxed), w.picks[1].load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
+    /// the CPU worker's decode counters (zeros without a worker); `cpu_stats().since(&before)` is what the steps in between
+    /// cost: picks, CPU picks, expert weight reads, CPU busy and wait time
+    pub fn cpu_stats(&self) -> crate::handoff::CpuStats {
+        self.worker.as_ref().map_or_else(Default::default, |w| w.stats())
     }
 
     /// CPU worker [idle, prep, forward] seconds
@@ -2021,8 +2092,11 @@ impl<'m> GpuModel<'m> {
                 &[Arg::P(wp), Arg::P(xq_ptr), Arg::P(xd_ptr), Arg::P(y), Arg::I(n as i32), Arg::I(cols), Arg::I(t as i32), Arg::I(ldy as i32), Arg::P(sp)],
             );
         }
-        // few rows: one block per row with the warps splitting k (measured faster below ~2K rows)
-        let sk = n < 2048 && matches!(kname, "gemv_q8r" | "gemv_f16" | "gemv_bf16" | "gemv_f32");
+        // few rows: one block per row with the warps splitting k (measured faster below ~2K rows). Not for wo_a's Q8_0 group
+        // slices (`oa_bufs`): one token reads them with gemv_q8g, one warp per row, and a batched step or a short prefill
+        // tail must sum each row the same way or B = 1 and B >= 2 differ in the last bit (Maya-S, dense Q8_0)
+        let oa_q8 = kname == "gemv_q8r" && self.oa_bufs.binary_search(&w.buf.ptr).is_ok();
+        let sk = n < 2048 && !oa_q8 && matches!(kname, "gemv_q8r" | "gemv_f16" | "gemv_bf16" | "gemv_f32");
         let kname = if sk { match kname { "gemv_q8r" => "gemv_q8r_sk", "gemv_f16" => "gemv_f16_sk", "gemv_bf16" => "gemv_bf16_sk", _ => "gemv_f32_sk" } } else { kname };
         // several tokens (verify passes, DSpark drafts): 4 rows per warp share each x load; at 1 row per warp the x reads
         // are T times the weight bytes (the 129K-row head: 3.4 ms for 5 rows). With DSpark only (`q8r4`): it changes the
@@ -2284,8 +2358,7 @@ impl<'m> GpuModel<'m> {
             // GPU0 lower-half sparse attention (nh0 = 32 heads) + merged inverse RoPE + fake FP8.
             let l = &self.layers[li];
             let comp_ptr = if n_comp_rows > 0 { self.layers[self.comp_src].comp_cache.as_ref().unwrap().ptr } else { 0 };
-            let s = (w + n_comp_rows).div_ceil(32);
-            anyhow::ensure!(s <= ATTN_SPLITS, "attention over {} rows: more than {ATTN_SPLITS} tiles", w + n_comp_rows);
+            let s = self.attn_splits(hd, w + n_comp_rows)?;
             let scale = 1.0 / (hd as f32).sqrt();
             let tile_k = if self.attn_tile75 && hd == 512 { "sparse_attn_tile75" } else { "sparse_attn_tile" };
             self.g.launch(
@@ -2442,8 +2515,7 @@ impl<'m> GpuModel<'m> {
         // the merge, the inverse RoPE and fake FP8 in one launch (sparse_attn_merge_rf) when the shapes fit it
         let fuse3 = self.fuse3 && hd == 512 && std::env::var_os("DSX_OLD_ATTN").is_none() && lora.is_none();
         if fuse3 {
-            let s = (w + n_comp_rows).div_ceil(32);
-            anyhow::ensure!(s <= ATTN_SPLITS, "attention over {} rows: more than {ATTN_SPLITS} tiles", w + n_comp_rows);
+            let s = self.attn_splits(hd, w + n_comp_rows)?;
             let scale = 1.0 / (hd as f32).sqrt();
             let tile_k = if self.attn_tile75 && hd == 512 { "sparse_attn_tile75" } else { "sparse_attn_tile" };
             self.g.launch(self.k[tile_k], (1, (nh / 16) as u32, s as u32), 256, 0, &[Arg::P(self.q.ptr), Arg::P(l.window.ptr), Arg::P(self.tokp.ptr), Arg::I(w as i32), Arg::P(comp_ptr), Arg::P(self.comp_idx.ptr), Arg::I(n_comp_rows as i32), Arg::P(self.attn_part.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale)])?;
@@ -2754,8 +2826,38 @@ impl<'m> GpuModel<'m> {
         Ok(())
     }
 
+    /// One decode token: the next-token logits (the whole vocabulary, downloaded). A caller that only needs the greedy
+    /// token uses `step_argmax`.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        self.step_core(token, false, |s| {
+            let l = s.g.download::<f32>(s.logits.ptr, s.m.cfg.vocab)?;
+            Ok((l.iter().any(|v| !v.is_finite()), l))
+        })
+    }
+
+    /// `step` for greedy decoding: the id of the highest logit (the lowest id among equal ones, as `dsp_argmax_add`)
+    /// without the vocabulary download or any CPU scan. The logits stay in `self.logits`; argmax_f32 reduces them in the
+    /// stream and 8 bytes reach pinned memory. The layers, adapt and tiering are `step`'s, bit for bit.
+    pub fn step_argmax(&mut self, token: u32) -> Result<u32> {
+        self.step_core(token, true, |s| {
+            let r = s.step_host.as_slice::<u32>();
+            Ok((r[1] != 0, r[0]))
+        })
+    }
+
+    /// `step`'s body. `argmax` adds argmax_f32 + an 8-byte copy to the stream after the head; `read` runs once the GPU is
+    /// done (adapt's early scan overlaps the wait) and returns (any non-finite logit, the result).
+    fn step_core<T>(&mut self, token: u32, argmax: bool, read: impl FnOnce(&mut Self) -> Result<(bool, T)>) -> Result<T> {
         let t_step = std::time::Instant::now();
+        // DSX_EVPROF: the token starts here on an idle stream (the previous step ended in a sync); the caller's time since
+        // the previous step returned is a stage of its own (a pause over a second is an idle server or a prompt, not a gap)
+        self.ev(0, 15)?;
+        if let (Some((last, last_pos)), Some(p)) = (self.ev_last_end, self.evprof.as_mut()) {
+            let gap = t_step.duration_since(last).as_secs_f64();
+            if last_pos == self.pos && p.get("steps").is_some_and(|&s| s > 0.0) && gap < 1.0 {
+                *p.entry(EV_GAP).or_default() += gap * 1e3;
+            }
+        }
         // DSX_ADAPT_EARLY=1: scan and start replacements before the sync (off: window 30 measured the same swap count but
         // CPU picks 22.9 -> 26.2% and KL 0.151 -> 0.159; cause not found yet)
         let early = adapt_early();
@@ -2763,13 +2865,17 @@ impl<'m> GpuModel<'m> {
         self.tier_tokens += 1;
         self.tier_sample = (self.tier.is_some() && self.tier_tokens % crate::tier::SAMPLE_EVERY == 0)
             .then_some((self.tier_tokens / crate::tier::SAMPLE_EVERY) as usize % self.m.cfg.n_layers);
-        let r = self.step_inner(token).and_then(|()| {
+        let r = self.step_inner(token, argmax).and_then(|()| {
             let t = std::time::Instant::now();
             if self.adapt > 0 && early {
                 self.adapt_step()?;
             }
             self.adapt_s += t.elapsed().as_secs_f64();
-            let l = self.g.download::<f32>(self.logits.ptr, self.m.cfg.vocab)?;
+            // the GPU's own time is in the stage events; what follows the wait is the host's
+            self.g.sync()?;
+            let t = std::time::Instant::now();
+            let (bad, out) = read(self)?;
+            self.ev_add(EV_READBACK, t.elapsed());
             let t = std::time::Instant::now();
             if self.adapt > 0 || self.tier_swap {
                 self.adapt_commit()?;
@@ -2787,16 +2893,21 @@ impl<'m> GpuModel<'m> {
                 }
             }
             self.adapt_s += t.elapsed().as_secs_f64();
-            Ok(l)
+            self.ev_add(EV_ADAPT, t.elapsed());
+            Ok((bad, out))
         });
-        if let Ok(l) = &r {
-            if l.iter().any(|v| !v.is_finite()) && !self.warned_nan {
-                self.warned_nan = true;
-                eprintln!("warning: non-finite logits at position {} (token {token}); the routers fall back to valid experts", self.pos);
-            }
+        if r.is_err() {
+            // a copy out of `step_host` (or into it) may still be queued: the next step's prologue must not overwrite it
+            let _ = self.g.sync();
+        }
+        if matches!(&r, Ok((true, _))) && !self.warned_nan {
+            self.warned_nan = true;
+            eprintln!("warning: non-finite logits at position {} (token {token}); the routers fall back to valid experts", self.pos);
         }
         if r.is_ok() {
+            let t = std::time::Instant::now();
             self.ev_collect()?;
+            self.ev_add(EV_COLLECT, t.elapsed());
             if let Some(pg) = self.pregate.as_ref() {
                 let (nl, ne, k) = (self.m.cfg.n_layers, self.m.cfg.n_experts, self.m.cfg.top_k);
                 let v: Vec<i32> = self.g.download(pg.ptr, nl * 16)?;
@@ -2817,11 +2928,19 @@ impl<'m> GpuModel<'m> {
         if let Some(p) = self.prof.as_mut() {
             *p.entry("step total").or_default() += t_step.elapsed().as_secs_f64();
         }
-        r
+        self.ev_last_end = Some((std::time::Instant::now(), self.pos));
+        r.map(|(_, v)| v)
     }
 
-    /// Enqueue one token through the head; `step` downloads the logits.
-    fn step_inner(&mut self, token: u32) -> Result<()> {
+    /// DSX_EVPROF: add host time to a stage (ms)
+    fn ev_add(&mut self, stage: &'static str, d: std::time::Duration) {
+        if let Some(p) = self.evprof.as_mut() {
+            *p.entry(stage).or_default() += d.as_secs_f64() * 1e3;
+        }
+    }
+
+    /// Enqueue one token through the head; `step_core` reads the result (`argmax`: argmax_f32's 8 bytes, else the logits).
+    fn step_inner(&mut self, token: u32, argmax: bool) -> Result<()> {
         let t_enq = std::time::Instant::now();
         let m = self.m;
         let c = &m.cfg;
@@ -2843,14 +2962,20 @@ impl<'m> GpuModel<'m> {
             hp[w + 1] = ((t + 1) / 2) as i32;
             self.g.htod(self.tokp.ptr, &hp[..w + 2])?;
         }
-        let mut e = vec![0f32; d];
-        m.embed.dequant(token as usize, &mut e);
-        let h: Vec<f32> = (0..c.hc).flat_map(|_| e.iter().cloned()).collect();
-        self.g.htod_sync(self.h.ptr, &h)?;
-        // pre_mix for layer 0 = one-hot; kept in mix_f[0..4] as the "previous ffn pre"
-        let mut pre = vec![0f32; 24];
-        pre[0] = 1.0;
-        self.g.htod_sync(self.mix_f.ptr, &pre)?;
+        {
+            // the embedding in each hc stream, and the layer-0 pre_mix (a one-hot, kept in mix_f[0..4] as the "previous ffn
+            // pre"), built in pinned memory and copied in stream order: no heap vectors, no driver staging copy of a pageable
+            // source and no host sync (the stream is idle: the previous step ended in a sync, so the buffer is free to reuse)
+            let hb = self.step_host.as_mut_slice::<f32>();
+            m.embed.dequant(token as usize, &mut hb[SH_H..SH_H + d]);
+            for k in 1..c.hc {
+                hb.copy_within(SH_H..SH_H + d, SH_H + k * d);
+            }
+            hb[SH_PRE..SH_PRE + 24].fill(0.0);
+            hb[SH_PRE] = 1.0;
+            self.g.htod(self.h.ptr, &hb[SH_H..SH_H + c.hc * d])?;
+            self.g.htod(self.mix_f.ptr, &hb[SH_PRE..SH_PRE + 24])?;
+        }
         // GPU1's work for the token is enqueued after GPU0's layer-0 attention (below): it cannot start before layer 0's
         // router publishes, and enqueueing it first (~0.15 ms of host calls) kept GPU0 idle at the token's start
         let mut aux_pending = self.worker.is_some() && !self.skip_experts;
@@ -2985,6 +3110,13 @@ impl<'m> GpuModel<'m> {
         (self.cur_visit, self.cur_pass, self.cur_lora) = (0, 0, None);
         self.hc_pre_norm(&self.mix_f, &self.out_norm, false)?;
         self.gemv(&self.head, self.x.ptr, self.logits.ptr)?;
+        if argmax {
+            // greedy: reduce the logits in the stream and copy 8 bytes to pinned memory (step_host[0..2])
+            self.g.launch(self.k["argmax_f32"], (1, 1, 1), 1024, 0, &[Arg::P(self.logits.ptr), Arg::I(c.vocab as i32), Arg::P(self.amax.ptr)])?;
+            self.g.dtoh_ptr(self.step_host.host_ptr(), self.amax.ptr, 8)?;
+        }
+        // DSX_EVPROF: the head's end, in the last visit's layer (the loop adapter's last visit is not layer n - 1)
+        self.ev(self.visit(self.n_visits() - 1).0, 15)?;
         self.pos += 1;
         self.seq_base += self.n_visits() as u32;
         if self.tp2_active() {
@@ -3003,11 +3135,47 @@ fn adapt_early() -> bool {
     std::env::var("DSX_ADAPT_EARLY").is_ok_and(|v| v == "1")
 }
 
-/// most 32-row tiles of the small-T attention (window 128 + top-512 = 20)
+/// What a batched decode step (batch.rs) hands `moe_fast_rows` so DSX_DEFER can add each row's deferred CPU experts to
+/// that row's own residual: `h` [t][hc * dim] f32, and `prev_mix` [t][24] f32, the previous layer's ffn mixes (post
+/// weights at +4). The step alternates two mix buffers by layer, so these are still intact one layer later.
+#[derive(Clone, Copy)]
+pub(crate) struct RowResidual {
+    pub h: u64,
+    pub prev_mix: u64,
+}
+
+/// most 32-row tiles of the small-T attention (window 128 + top-512 = 20); dspark.rs and tp2.rs size their partials by it
 const ATTN_SPLITS: usize = 32;
 
-/// timed events per decode layer on GPU0 (DSX_EVPROF)
+/// most splits the main GPU's partials hold per token: sparse_attn_tile75 runs 16-row splits (window 128 + top-512 = 40),
+/// the same 1024-row ceiling as ATTN_SPLITS x 32 rows
+const ATTN_SPLITS_MAIN: usize = 64;
+
+/// timed events per decode layer on GPU0 (DSX_EVPROF). Slots 0-14 are the layer's stages; slot 15 of layer 0 is the
+/// token's start on the stream and slot 15 of the last visited layer the end of the head (outside the layer walk)
 const EV_N: usize = 16;
+
+/// `GpuModel::step_host` layout in f32 words: [0, 2) the argmax result (u32 token, u32 non-finite flag), the layer-0
+/// pre-mix (24 f32) at SH_PRE, the embedding in each of the hc streams from SH_H; 256-byte aligned
+const SH_PRE: usize = 64;
+const SH_H: usize = 128;
+
+/// DSX_EVPROF stages (ms per token). The layer stages and EV_NEXT come from the events of the layer walk; EV_PROLOGUE and
+/// EV_HEAD from slot 15; the host ones are timed on the CPU after the GPU is done. Together (`ev_top_stages`) they add up to
+/// the token's wall time, and `main.rs gen` prints what is left over.
+const EV_LAYER: [&str; 7] = ["0 layer start -> moe (attn, engram, hc)", "1 router", "2 publish + GPU0 experts", "3 shared expert", "4 wait CPU experts", "5 wait aux GPUs", "6 combine"];
+const EV_NEXT: &str = "7 combine -> next layer";
+const EV_PROLOGUE: &str = "8 token start -> layer 0 (embed, HtoD, engram publish)";
+const EV_HEAD: &str = "9 head: last combine -> logits (+argmax, 8 B copy)";
+const EV_READBACK: &str = "A host: result readback after the GPU (logits dtoh + scan | argmax 8 B)";
+const EV_ADAPT: &str = "B host: adapt + tier + worker flags after readback";
+const EV_COLLECT: &str = "C host: DSX_EVPROF collect (profiler cost)";
+const EV_GAP: &str = "D host: caller between steps (top, sampling, copies)";
+
+/// every DSX_EVPROF stage that partitions the time of a token (the sub-stages `0a`.. and the per-layer waits are not here)
+pub fn ev_top_stages() -> Vec<&'static str> {
+    EV_LAYER.iter().copied().chain([EV_NEXT, EV_PROLOGUE, EV_HEAD, EV_READBACK, EV_ADAPT, EV_COLLECT, EV_GAP]).collect()
+}
 
 /// Decode state at a prompt boundary: enough to rewind there. Compressed KV and index-key caches are append-only,
 /// so their row counters suffice; the window rings and the compressor's half groups are copied.
@@ -3642,10 +3810,8 @@ impl GpuModel<'_> {
         let mut s0 = 0;
         let mut logits = None;
         while s0 < total {
-            let mut e = (s0 + pb.tmax).min(total);
-            if e < total && total - e < cone {
-                e = total.saturating_sub(cone).max(s0 + 1);
-            }
+            // the last chunk holds the cone; a `tmax` below it is an error here, not a run of one-token chunks
+            let e = crate::server::batch_sched::prefill_chunk_end(s0, total, pb.tmax, cone)?;
             logits = self.prefill_chunk(pb, &tokens[s0..e], e == total)?;
             s0 = e;
         }

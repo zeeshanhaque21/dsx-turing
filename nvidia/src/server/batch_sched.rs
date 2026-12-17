@@ -152,7 +152,9 @@ impl DramBudgetAdmission {
 
     /// Update the predictor after observing a real D-step of `b` tokens across all layers:
     /// - `total_cpu_picks`: total `(token, expert)` pairs sent to CPU across all layers in the step.
-    /// - `unique_cpu_experts`: sum across layers of distinct CPU experts executed in the step.
+    /// - `unique_cpu_experts`: sum across layers of distinct CPU experts executed in the step (`handoff::CpuStats::unique`).
+    ///   Not the picks count: equal arguments read as zero cross-stream overlap (`nbar = 1`, `rho = 0`) and throttle
+    ///   `--parallel 8` admission to about B <= 5.
     pub fn observe_step(&mut self, b: usize, total_cpu_picks: usize, unique_cpu_experts: usize) {
         if b == 0 || self.cfg.n_layers == 0 {
             return;
@@ -175,6 +177,27 @@ impl DramBudgetAdmission {
     pub fn ema_rho(&self) -> f64 {
         self.ema_rho
     }
+}
+
+/// End of the next prefill chunk of a `total`-token prompt that has `start` tokens done, for prefill buffers of `tmax`
+/// rows and a decoder cone of `cone` tokens.
+///
+/// Earlier chunks skip the decoder half, so the last one must hold the whole cone (unless the prompt fits one chunk). When
+/// fewer than `cone` tokens would be left after a full chunk, this chunk ends `cone` tokens before the prompt's end, so the
+/// last one is exactly the cone. That needs `cone <= tmax`; with a smaller `--chunk` the old `.max(start + 1)` fallback
+/// turned a long prompt into one-token chunks (one prefill step each, thousands of them), so it is an error instead.
+pub fn prefill_chunk_end(start: usize, total: usize, tmax: usize, cone: usize) -> anyhow::Result<usize> {
+    anyhow::ensure!(start < total, "prefill position {start} is past the prompt ({total} tokens)");
+    let end = (start + tmax).min(total);
+    if end == total || total - end >= cone {
+        return Ok(end);
+    }
+    let end = total - cone.min(total);
+    anyhow::ensure!(
+        cone <= tmax && end > start,
+        "a {total}-token prompt cannot be prefilled in chunks of {tmax} tokens: the last chunk must hold the {cone}-token decoder cone (start the server with --chunk >= {cone})"
+    );
+    Ok(end)
 }
 
 /// Decision returned by [`DpTimeSlicer::next_action`]: never overlaps D and P.
@@ -382,6 +405,48 @@ mod tests {
         // If no decode streams are active, P-step may continue immediately even with debt.
         assert_eq!(s.next_action(false, true), StepKind::Prefill);
         s.finish_prefill(1000.0);
+    }
+
+    /// chunk bounds of a whole prompt, or the planner's error
+    fn plan(total: usize, tmax: usize, cone: usize) -> anyhow::Result<Vec<(usize, usize)>> {
+        let (mut s, mut out) = (0, vec![]);
+        while s < total {
+            let e = prefill_chunk_end(s, total, tmax, cone)?;
+            out.push((s, e));
+            s = e;
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn prefill_plan_ends_on_the_cone_and_never_exceeds_the_buffers() {
+        let cone = 19 * 128;
+        for tmax in [cone, cone + 1, 3000, 4096] {
+            for total in 1..(3 * tmax + 50) {
+                let p = plan(total, tmax, cone).unwrap();
+                assert!(p.iter().all(|&(a, b)| b > a && b - a <= tmax), "total {total} tmax {tmax}: {p:?}");
+                assert_eq!(p.last().unwrap().1, total);
+                if p.len() > 1 {
+                    let (a, b) = *p.last().unwrap();
+                    assert!(b - a >= cone, "last chunk {} < cone {cone} for total {total} tmax {tmax}", b - a);
+                }
+                assert!(p.len() <= total.div_ceil(tmax) + 1, "total {total} tmax {tmax}: {} chunks", p.len());
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_below_the_cone_is_an_error_not_one_token_chunks() {
+        // --chunk 1024 with a 2432-token cone and a 2176-token prompt: used to plan 2176 one-token chunks
+        let e = plan(2176, 1024, 2432).unwrap_err().to_string();
+        assert!(e.contains("--chunk >= 2432"), "{e}");
+        // a prompt that fits one chunk never needs the cone split
+        assert_eq!(plan(1000, 1024, 2432).unwrap(), vec![(0, 1000)]);
+        assert_eq!(plan(1024, 1024, 2432).unwrap(), vec![(0, 1024)]);
+        // one token over the chunk is the first prompt that cannot be planned
+        assert!(plan(1025, 1024, 2432).is_err());
+        // a long prompt plans cleanly until its tail, where the last chunk would have to hold the cone: still an error
+        assert!(plan(10_000, 1024, 2432).is_err());
     }
 
     #[test]

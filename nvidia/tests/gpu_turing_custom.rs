@@ -4,6 +4,8 @@
 //!   2. sparse_attn_tile75 vs sparse_attn_tile (AP_R=16, 3 blocks/SM split-K decode/verify attention)
 //!   3. gemv_q8_imma75 + quant_act_q8_75 vs gemv_q8r (INT8 m8n8k16 multi-token dense Q8_0 GEMM)
 //!   4. verify_route_mask vs exact CPU reference (singleton-tail pruning, bit-identical untouched rows, union counts)
+//!   5. iq2xxs_gemm_hmma75_{t16,t32,t64} (fused IQ2_XXS prefill GEMM on f16 tensor cores) vs an exact CPU decode and vs
+//!      dequant_f16_iq8 + cuBLAS: both weight layouts, misaligned weights, M and N tails, padded ldy, determinism, speed
 //!
 //! Run on a Turing (sm_75) GPU, e.g. the second GPU of a 2x RTX 2080 Ti box:
 //!   CUDA_VISIBLE_DEVICES=1 cargo test --release -p dsx --features cuda --test gpu_turing_custom -- --nocapture
@@ -505,4 +507,419 @@ fn test_verify_route_mask_exact_parity() {
     // prefix 4 (+row 3=copy of row 2): +0 = 15
     assert_eq!(union_out, vec![0, 6, 10, 15, 15]);
     println!("verify_route_mask exact parity PASSED: union_out={union_out:?}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Repacked Q8_0 GEMV family (gemv_q8r / _q8r1 / _col / _post / _rope / _gu / _q8g(_bf) / _sk(1)): on sm_75 they share one
+// coalesced-x dot (q8a_dot): 455 -> 486 GB/s on 5120 x 5120 at steady clocks, cold L2 (a GPU still in its idle P-state measured the old kernel at 326).
+// What the engine relies on, checked on any arch: every kernel is within fp32 noise of an f64 dot, gemv_q8r at T tokens is bit-identical to
+// gemv_q8r1 on each token (batch invariance), the fused kernels equal their unfused launches, split-K equals itself at T = 1.
+// ---------------------------------------------------------------------------------------------------------------------
+fn q8_dot_ref(qs: &[i8], d: &[f16], k: usize, kend: usize, r: usize, x: &[f32]) -> f64 {
+    (0..kend).map(|i| qs[r * k + i] as f64 * d[r * (k / 32) + i / 32].to_f64() * x[i] as f64).sum()
+}
+
+fn nrms_f32(y: &[f32], r: &[f64]) -> f64 {
+    let (mut e, mut s) = (0.0f64, 0.0f64);
+    for (a, b) in y.iter().zip(r) {
+        e += (*a as f64 - b).powi(2);
+        s += b * b;
+    }
+    (e / s).sqrt()
+}
+
+fn same_bits(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+#[test]
+fn test_q8_gemv_family_exactness_and_speed() {
+    let g = Gpu::new(0).unwrap();
+    let kern = |n: &str| g.kernel(n).unwrap();
+    let (q8r, q8r1, col, post, rope) = (kern("gemv_q8r"), kern("gemv_q8r1"), kern("gemv_q8r1_col"), kern("gemv_q8r1_post"), kern("gemv_q8r1_rope"));
+    let (gu, q8g, q8g_bf, sk, sk1, swiglu) = (kern("gemv_q8r_gu"), kern("gemv_q8g"), kern("gemv_q8g_bf"), kern("gemv_q8r_sk"), kern("gemv_q8r_sk1"), kern("swiglu_s"));
+    let mut rng = Rng(0x51CA_77E5_0000_0001);
+    // rows % 4 != 0, k % 128 != 0 and k % 512 != 0 stress the tails; the last two are Maya-S dense shapes
+    for &(rows, k) in &[(37usize, 2592usize), (2051, 1280), (130, 96), (4096, 5120), (5120, 5120)] {
+        let nb = k / 32;
+        let qs: Vec<i8> = (0..rows * k).map(|_| ((rng.next() % 255) as i32 - 127) as i8).collect();
+        let d: Vec<f16> = (0..rows * nb).map(|_| f16::from_f32(0.002 + rng.unif().abs() * 0.01)).collect();
+        let x: Vec<f32> = (0..8 * k).map(|_| rng.unif() * 2.0).collect();
+        let (dqs, dd, dx) = (g.upload(&qs).unwrap(), g.upload(&d).unwrap(), g.upload(&x).unwrap());
+        let blocks = (rows as u32).div_ceil(4);
+        let args = |xp: u64, yp: u64, t: usize| [Arg::P(dqs.ptr), Arg::P(xp), Arg::P(yp), Arg::I(rows as i32), Arg::I(k as i32), Arg::I(t as i32), Arg::I(k as i32), Arg::I(rows as i32), Arg::P(dd.ptr)];
+        let run1 = |kk, grid: u32, tok: usize| -> Vec<f32> {
+            let y = g.alloc_zeroed(rows * 4).unwrap();
+            g.launch(kk, (grid, 1, 1), 128, 0, &args(dx.ptr + (tok * k * 4) as u64, y.ptr, 1)).unwrap();
+            g.sync().unwrap();
+            read_vec(&g, y.ptr, rows)
+        };
+
+        // gemv_q8r1 against an f64 dot (the old 16-per-lane kernel measured nrms 1.1e-7 here)
+        let y1 = run1(q8r1, blocks, 0);
+        let ref0: Vec<f64> = (0..rows).map(|r| q8_dot_ref(&qs, &d, k, k, r, &x[..k])).collect();
+        let n1 = nrms_f32(&y1, &ref0);
+        assert!(n1 < 1e-6, "gemv_q8r1 {rows}x{k}: nrms {n1:.3e}");
+
+        // gemv_q8r at T tokens: each token bit-identical to gemv_q8r1 on it (batch invariance)
+        for &t in &[2usize, 3, 5, 8] {
+            let yt = g.alloc_zeroed(t * rows * 4).unwrap();
+            g.launch(q8r, (blocks, 1, 1), 128, 0, &args(dx.ptr, yt.ptr, t)).unwrap();
+            g.sync().unwrap();
+            let ht: Vec<f32> = read_vec(&g, yt.ptr, t * rows);
+            for tok in 0..t {
+                assert!(same_bits(&ht[tok * rows..(tok + 1) * rows], &run1(q8r1, blocks, tok)), "gemv_q8r {rows}x{k} T={t} token {tok} differs from gemv_q8r1");
+            }
+        }
+
+        // column range [0, col_end) with the full row stride (TP2's GPU0 half of o_b / sh_down)
+        let col_end = (k / 2) & !31;
+        let yc = g.alloc_zeroed(rows * 4).unwrap();
+        g.launch(col, (blocks, 1, 1), 128, 0, &[Arg::P(dqs.ptr), Arg::P(dx.ptr), Arg::P(yc.ptr), Arg::I(rows as i32), Arg::I(k as i32), Arg::I(col_end as i32), Arg::P(dd.ptr)]).unwrap();
+        g.sync().unwrap();
+        let refc: Vec<f64> = (0..rows).map(|r| q8_dot_ref(&qs, &d, k, col_end, r, &x[..k])).collect();
+        let nc = nrms_f32(&read_vec::<f32>(&g, yc.ptr, rows), &refc);
+        assert!(nc < 1e-6, "gemv_q8r1_col {rows}x{k} [0,{col_end}): nrms {nc:.3e}");
+
+        // split-K: gemv_q8r_sk1 == gemv_q8r_sk at T = 1, accurate
+        let ys1 = run1(sk1, rows as u32, 0);
+        assert!(same_bits(&ys1, &run1(sk, rows as u32, 0)), "gemv_q8r_sk1 {rows}x{k} differs from gemv_q8r_sk");
+        let ns = nrms_f32(&ys1, &ref0);
+        assert!(ns < 1e-6, "gemv_q8r_sk1 {rows}x{k}: nrms {ns:.3e}");
+
+        // grouped (o_a): row r reads x + (r / rpg) * xgs; the bf16 variant is exactly the f32 one rounded to bf16
+        let (rpg, xgs) = if rows % 2 == 0 { (rows / 2, k) } else { (rows, 0) };
+        let run_g = |kk| -> Vec<f32> {
+            let y = g.alloc_zeroed(rows * 4).unwrap();
+            let a = [Arg::P(dqs.ptr), Arg::P(dx.ptr), Arg::P(y.ptr), Arg::I(rows as i32), Arg::I(k as i32), Arg::I(rpg as i32), Arg::I(xgs as i32), Arg::P(dd.ptr)];
+            g.launch(kk, (blocks, 1, 1), 128, 0, &a).unwrap();
+            g.sync().unwrap();
+            read_vec(&g, y.ptr, rows)
+        };
+        let (yg, ygb) = (run_g(q8g), run_g(q8g_bf));
+        let refg: Vec<f64> = (0..rows).map(|r| q8_dot_ref(&qs, &d, k, k, r, &x[(r / rpg) * xgs..])).collect();
+        let ng = nrms_f32(&yg, &refg);
+        assert!(ng < 1e-6, "gemv_q8g {rows}x{k}: nrms {ng:.3e}");
+        let rounded: Vec<f32> = yg.iter().map(|v| bf16::from_f32(*v).to_f32()).collect();
+        assert!(same_bits(&ygb, &rounded), "gemv_q8g_bf {rows}x{k} is not bf16(gemv_q8g)");
+
+        // gate + up + swiglu in one launch == gemv_q8r1 x 2 + swiglu_s (gate = first half of the rows, up = second half)
+        let inter = rows / 2;
+        let lim = 10.0f32;
+        let (gq, gd) = (dqs.ptr, dd.ptr);
+        let (uq, ud) = (dqs.ptr + (inter * k) as u64, dd.ptr + (inter * nb * 2) as u64);
+        let hf = g.alloc_zeroed(inter * 4).unwrap();
+        g.launch(gu, ((inter as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(gq), Arg::P(gd), Arg::P(uq), Arg::P(ud), Arg::P(dx.ptr), Arg::P(hf.ptr), Arg::I(inter as i32), Arg::I(k as i32), Arg::F(lim)]).unwrap();
+        let (yg1, yu1, hm) = (g.alloc_zeroed(inter * 4).unwrap(), g.alloc_zeroed(inter * 4).unwrap(), g.alloc_zeroed(inter * 4).unwrap());
+        let one = |w: u64, s: u64, y: u64| [Arg::P(w), Arg::P(dx.ptr), Arg::P(y), Arg::I(inter as i32), Arg::I(k as i32), Arg::I(1), Arg::I(k as i32), Arg::I(inter as i32), Arg::P(s)];
+        g.launch(q8r1, ((inter as u32).div_ceil(4), 1, 1), 128, 0, &one(gq, gd, yg1.ptr)).unwrap();
+        g.launch(q8r1, ((inter as u32).div_ceil(4), 1, 1), 128, 0, &one(uq, ud, yu1.ptr)).unwrap();
+        g.launch(swiglu, ((inter as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(yg1.ptr), Arg::P(yu1.ptr), Arg::P(hm.ptr), Arg::I(inter as i32), Arg::F(lim), Arg::F(1.0)]).unwrap();
+        g.sync().unwrap();
+        assert!(same_bits(&read_vec::<f32>(&g, hf.ptr, inter), &read_vec::<f32>(&g, hm.ptr, inter)), "gemv_q8r_gu {inter}x{k} differs from gemv_q8r1 x 2 + swiglu_s");
+
+        // gemv_q8r1_post: y is gemv_q8r1's (the hc_post update goes to h, whose mixes are zero here)
+        if rows >= 4 {
+            let (h, mixes, yp) = (g.alloc_zeroed(4 * rows * 4).unwrap(), g.alloc_zeroed(24 * 4).unwrap(), g.alloc_zeroed(rows * 4).unwrap());
+            g.launch(post, (blocks, 1, 1), 128, 0, &[Arg::P(dqs.ptr), Arg::P(dx.ptr), Arg::P(yp.ptr), Arg::I(rows as i32), Arg::I(k as i32), Arg::P(dd.ptr), Arg::P(h.ptr), Arg::P(mixes.ptr)]).unwrap();
+            g.sync().unwrap();
+            assert!(same_bits(&read_vec::<f32>(&g, yp.ptr, rows), &y1), "gemv_q8r1_post {rows}x{k}: y differs from gemv_q8r1");
+        }
+        // gemv_q8r1_rope (rows % 4 == 0, head width hd): rows outside each head's last rd are gemv_q8r1's, the rotated ones are finite
+        if rows % 512 == 0 {
+            let (hd, rd) = (512usize, 64usize);
+            let fr = g.upload(&vec![0.01f32; rd / 2]).unwrap();
+            let yr = g.alloc_zeroed(rows * 4).unwrap();
+            g.launch(rope, (blocks, 1, 1), 128, 0, &[Arg::P(dqs.ptr), Arg::P(dx.ptr), Arg::P(yr.ptr), Arg::I(rows as i32), Arg::I(k as i32), Arg::P(dd.ptr), Arg::P(fr.ptr), Arg::I(hd as i32), Arg::I(rd as i32), Arg::I(3)]).unwrap();
+            g.sync().unwrap();
+            let hr: Vec<f32> = read_vec(&g, yr.ptr, rows);
+            for r in 0..rows {
+                assert!(hr[r].is_finite(), "gemv_q8r1_rope {rows}x{k} row {r} not finite");
+                if r % hd < hd - rd {
+                    assert_eq!(hr[r].to_bits(), y1[r].to_bits(), "gemv_q8r1_rope {rows}x{k} row {r} differs from gemv_q8r1");
+                }
+            }
+        }
+
+        if rows >= 4096 {
+            let yt = g.alloc_zeroed(rows * 4).unwrap();
+            let ms = time_ms(&g, 40, || g.launch(q8r1, (blocks, 1, 1), 128, 0, &args(dx.ptr, yt.ptr, 1)));
+            println!("gemv_q8r1 {rows}x{k}: nrms={n1:.2e} {:.1} us (warm L2, {:.0} GB/s)", ms * 1e3, rows as f64 * k as f64 * 17.0 / 16.0 / ms / 1e6);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 5. iq2xxs_gemm_hmma75_{t16,t32,t64}: the fused IQ2_XXS prefill GEMM (f16 tensor cores, weights decoded in registers) vs an
+//    exact CPU decode and vs dequant_f16_iq8 + cuBLAS, the path it replaces
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// random IQ2_XXS matrix as GGUF blocks: 66 B per 256 weights = f16 d, then per 32 weights a u32 of four 8-weight grid indices and a
+/// u32 of four 7-bit sign patterns + a 4-bit scale
+fn gen_iq2xxs(rng: &mut Rng, rows: usize, k: usize) -> Vec<u8> {
+    let mut w = vec![0u8; rows * (k / 256) * 66];
+    for blk in w.chunks_exact_mut(66) {
+        blk[..2].copy_from_slice(&f16::from_f32(0.0006 + 0.0003 * (rng.unif() + 1.0)).to_le_bytes());
+        for ib in 0..8 {
+            let g = rng.next() as u32;
+            let s = (rng.next() as u32 & 0x0fff_ffff) | ((rng.next() as u32 & 15) << 28);
+            blk[2 + 8 * ib..6 + 8 * ib].copy_from_slice(&g.to_le_bytes());
+            blk[6 + 8 * ib..10 + 8 * ib].copy_from_slice(&s.to_le_bytes());
+        }
+    }
+    w
+}
+
+/// repack_expert's IQ2_XXS layout (ty 2016): every block's 64 code bytes, then every block's f16 d
+fn repack_iq2xxs(w: &[u8]) -> Vec<u8> {
+    let nb = w.len() / 66;
+    let mut o = vec![0u8; w.len()];
+    for b in 0..nb {
+        o[b * 64..b * 64 + 64].copy_from_slice(&w[b * 66 + 2..b * 66 + 66]);
+        o[nb * 64 + b * 2..nb * 64 + b * 2 + 2].copy_from_slice(&w[b * 66..b * 66 + 2]);
+    }
+    o
+}
+
+/// y[t][n] = sum_k x[t][k] W[n][k] with W decoded by the crate's own CPU dequantizer (f32 per 256, f64 across blocks)
+fn iq2xxs_ref(raw: &[u8], x: &[f16], m: usize, n: usize, k: usize) -> Vec<f64> {
+    let rb = k / 256 * 66;
+    let mut wf = vec![0f32; n * k];
+    for r in 0..n {
+        dsx::formats::dequant_row(dsx::gguf::GType::Iq2Xxs, &raw[r * rb..(r + 1) * rb], &mut wf[r * k..(r + 1) * k]);
+    }
+    let xf: Vec<f32> = x.iter().map(|v| v.to_f32()).collect();
+    let mut y = vec![0f64; m * n];
+    let threads = std::thread::available_parallelism().map_or(4, |v| v.get());
+    let tp = m.div_ceil(threads).max(1);
+    let (wf, xf) = (&wf, &xf);
+    std::thread::scope(|s| {
+        for (ci, ych) in y.chunks_mut(tp * n).enumerate() {
+            s.spawn(move || {
+                for (tl, yt) in ych.chunks_mut(n).enumerate() {
+                    let xt = &xf[(ci * tp + tl) * k..][..k];
+                    for (r, out) in yt.iter_mut().enumerate() {
+                        let wr = &wf[r * k..][..k];
+                        let mut acc = 0f64;
+                        for b in 0..k / 256 {
+                            let (mut a0, mut a1, mut a2, mut a3) = (0f32, 0f32, 0f32, 0f32);
+                            for i in (0..256).step_by(4) {
+                                let o = b * 256 + i;
+                                a0 += wr[o] * xt[o];
+                                a1 += wr[o + 1] * xt[o + 1];
+                                a2 += wr[o + 2] * xt[o + 2];
+                                a3 += wr[o + 3] * xt[o + 3];
+                            }
+                            acc += ((a0 + a1) + (a2 + a3)) as f64;
+                        }
+                        *out = acc;
+                    }
+                }
+            });
+        }
+    });
+    y
+}
+
+/// the kernel and its tile (rows, tokens) for `m` tokens, as the kernel header's rule: _t16 for m <= 16, _t32 up to 64, _t64 above
+fn hmma_tile(m: usize) -> (&'static str, usize, usize) {
+    if m <= 16 {
+        ("iq2xxs_gemm_hmma75_t16", 32, 16)
+    } else if m <= 64 {
+        ("iq2xxs_gemm_hmma75_t32", 64, 32)
+    } else {
+        ("iq2xxs_gemm_hmma75_t64", 64, 64)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_hmma(g: &Gpu, kern: Kernel, tile: (&str, usize, usize), w: u64, ty: i32, x: u64, y: u64, m: usize, n: usize, k: usize, ldy: usize) -> anyhow::Result<()> {
+    g.launch(
+        kern,
+        (n.div_ceil(tile.1) as u32, m.div_ceil(tile.2) as u32, 1),
+        128,
+        0,
+        &[Arg::P(w), Arg::I(ty), Arg::P(x), Arg::I(k as i32), Arg::P(y), Arg::I(m as i32), Arg::I(n as i32), Arg::I(k as i32), Arg::I(ldy as i32)],
+    )
+}
+
+/// the path the fused kernel replaces: dequant_f16_iq8 into `w16`, then cuBLAS (f16 in, f32 accumulate, f32 out)
+#[allow(clippy::too_many_arguments)]
+fn iq2xxs_baseline(g: &Gpu, dq: Kernel, w: u64, ty: i32, w16: u64, x16: u64, y: u64, m: usize, n: usize, k: usize) -> anyhow::Result<()> {
+    g.launch(dq, ((k / 8).div_ceil(256) as u32, n as u32, 1), 256, 0, &[Arg::I(ty), Arg::P(w), Arg::P(0), Arg::P(w16), Arg::I(n as i32), Arg::I(k as i32)])?;
+    g.gemm_f16(x16, w16, y, m, k, n, n)
+}
+
+/// (nrms, max abs error, rms of the reference) of `y` against `r`
+fn nrms_f64(y: &[f32], r: &[f64]) -> (f64, f64, f64) {
+    let (mut num, mut den, mut mx) = (0f64, 0f64, 0f64);
+    for (a, b) in y.iter().zip(r) {
+        let e = *a as f64 - b;
+        num += e * e;
+        den += b * b;
+        mx = mx.max(e.abs());
+    }
+    ((num / den).sqrt(), mx, (den / r.len() as f64).sqrt())
+}
+
+#[test]
+fn test_iq2xxs_gemm_hmma75_accuracy_edges_and_speed() {
+    let g = Gpu::new(0).unwrap();
+    if g.arch != 75 {
+        println!("skipping iq2xxs_gemm_hmma75 on sm_{}", g.arch);
+        return;
+    }
+    let dq = g.kernel("dequant_f16_iq8").unwrap();
+    let mut rng = Rng(0x1F2E_3D4C_5B6A_7988);
+    // (tokens, rows, k, layout): 0 = GGUF blocks, 1 = repack_expert layout (ty 2016), 2 = GGUF blocks 2 bytes into the allocation
+    // (the word alignment of every block flips). Maya-S expert shapes gate / up 2304 x 5120 and down 5120 x 2304 at the typical
+    // and the largest per-expert token counts, plus every tail: tokens 1 / 7 / 9 / 17 / 33 / 65 / 100 / 127 / 200 (not a multiple of
+    // 8 or of any tile), rows 16 / 32 / 77 / 130 / 328 / 1000 / 2008 (not a multiple of 16 or 64), k = 256 (one block) and 2304 / 768
+    // (odd block counts: the word alignment alternates by row).
+    let cases: [(usize, usize, usize, u8); 17] = [
+        (64, 2304, 5120, 0),
+        (32, 2304, 5120, 1),
+        (16, 2304, 5120, 2),
+        (127, 2304, 5120, 0),
+        (256, 2304, 5120, 0),
+        (64, 5120, 2304, 0),
+        (127, 5120, 2304, 2),
+        (65, 5120, 2304, 1),
+        (1, 2304, 2304, 0),
+        (7, 640, 256, 1),
+        (17, 2008, 2304, 0),
+        (33, 1000, 2304, 2),
+        (100, 77, 512, 0),
+        (48, 328, 768, 0),
+        (16, 32, 256, 2),
+        (9, 16, 256, 0),
+        (200, 130, 1280, 1),
+    ];
+    let mut worst = 0f64;
+    for &(m, n, k, layout) in &cases {
+        let raw = gen_iq2xxs(&mut rng, n, k);
+        let (ty, bytes): (i32, Vec<u8>) = match layout {
+            1 => (2016, repack_iq2xxs(&raw)),
+            2 => (16, [vec![0xA5u8; 2], raw.clone()].concat()),
+            _ => (16, raw.clone()),
+        };
+        let dw = g.upload(&bytes).unwrap();
+        let wp = dw.ptr + if layout == 2 { 2 } else { 0 };
+        // the baseline kernel reads the same weights from an aligned allocation in the same layout
+        let dw_base = if layout == 2 { g.upload(&raw).unwrap() } else { g.upload(&bytes).unwrap() };
+        let w16 = g.alloc_zeroed(n * k * 2).unwrap();
+        let (kname, bn, bm) = hmma_tile(m);
+        let kern = g.kernel(kname).unwrap();
+
+        for outlier in [false, true] {
+            if outlier && !(m == 64 || m == 127) {
+                continue;
+            }
+            let mut xf: Vec<f32> = (0..m * k).map(|_| rng.unif() * 2.0).collect();
+            if outlier {
+                // a few fixed channels 25x larger on every token, like post-norm LLM hidden states
+                for _ in 0..12 {
+                    let c = (rng.next() % k as u64) as usize;
+                    for t in 0..m {
+                        xf[t * k + c] *= 25.0;
+                    }
+                }
+            }
+            let x: Vec<f16> = xf.iter().map(|&v| f16::from_f32(v)).collect();
+            let dx = g.upload(&x).unwrap();
+            let refy = iq2xxs_ref(&raw, &x, m, n, k);
+
+            // y with row stride n + 8 inside a buffer of m + 3 rows, pre-filled with a sentinel: nothing outside [m][n] may be written
+            let ldy = n + 8;
+            let sentinel = 1234.5f32;
+            let dy = g.upload(&vec![sentinel; (m + 3) * ldy]).unwrap();
+            launch_hmma(&g, kern, (kname, bn, bm), wp, ty, dx.ptr, dy.ptr, m, n, k, ldy).unwrap();
+            g.sync().unwrap();
+            let all: Vec<f32> = read_vec(&g, dy.ptr, (m + 3) * ldy);
+            for (i, v) in all.iter().enumerate() {
+                let (t, c) = (i / ldy, i % ldy);
+                if t >= m || c >= n {
+                    assert_eq!(v.to_bits(), sentinel.to_bits(), "{kname} m={m} n={n} k={k}: wrote outside the [m][n] output at row {t} col {c}");
+                }
+            }
+            let y: Vec<f32> = (0..m * n).map(|i| all[(i / n) * ldy + i % n]).collect();
+            let (nrms, maxe, rms_ref) = nrms_f64(&y, &refy);
+            assert!(y.iter().all(|v| v.is_finite()), "{kname} m={m} n={n} k={k}: non-finite output");
+            assert!(nrms < 1e-3, "{kname} m={m} n={n} k={k} layout={layout} outlier={outlier}: nrms {nrms:.3e} vs the exact decode");
+            assert!(maxe < 0.02 * rms_ref, "{kname} m={m} n={n} k={k} layout={layout} outlier={outlier}: max abs error {maxe:.3e} (rms of y {rms_ref:.3e})");
+            worst = worst.max(nrms);
+
+            // the path it replaces, on the same weights: the two agree to the f16 rounding of the weights
+            let dyb = g.alloc_zeroed(m * n * 4).unwrap();
+            iq2xxs_baseline(&g, dq, dw_base.ptr, if layout == 1 { 2016 } else { 16 }, w16.ptr, dx.ptr, dyb.ptr, m, n, k).unwrap();
+            g.sync().unwrap();
+            let yb: Vec<f32> = read_vec(&g, dyb.ptr, m * n);
+            let (nb, _, _) = nrms_f64(&y, &yb.iter().map(|&v| v as f64).collect::<Vec<_>>());
+            assert!(nb < 1e-3, "{kname} m={m} n={n} k={k}: nrms {nb:.3e} vs dequant_f16_iq8 + cuBLAS");
+
+            // deterministic: the K-split partial sums are added in a fixed order
+            let dy2 = g.upload(&vec![sentinel; (m + 3) * ldy]).unwrap();
+            launch_hmma(&g, kern, (kname, bn, bm), wp, ty, dx.ptr, dy2.ptr, m, n, k, ldy).unwrap();
+            g.sync().unwrap();
+            let all2: Vec<f32> = read_vec(&g, dy2.ptr, (m + 3) * ldy);
+            assert!(all.iter().zip(&all2).all(|(a, b)| a.to_bits() == b.to_bits()), "{kname} m={m} n={n} k={k}: two runs differ");
+
+            // every tile is right at every token count (the host picks by m, but the tails must hold for all three)
+            if !outlier {
+                for (alt, abn, abm) in [("iq2xxs_gemm_hmma75_t16", 32, 16), ("iq2xxs_gemm_hmma75_t32", 64, 32), ("iq2xxs_gemm_hmma75_t64", 64, 64)] {
+                    let ka = g.kernel(alt).unwrap();
+                    let dya = g.alloc_zeroed(m * n * 4).unwrap();
+                    launch_hmma(&g, ka, (alt, abn, abm), wp, ty, dx.ptr, dya.ptr, m, n, k, n).unwrap();
+                    g.sync().unwrap();
+                    let ya: Vec<f32> = read_vec(&g, dya.ptr, m * n);
+                    let (na, _, _) = nrms_f64(&ya, &refy);
+                    assert!(na < 1e-3, "{alt} m={m} n={n} k={k}: nrms {na:.3e}");
+                }
+            }
+            println!(
+                "{kname} m={m:3} n={n:4} k={k:4} layout={layout} outlier={}: nrms {nrms:.2e} (cuBLAS path vs exact {:.2e}, vs fused {nb:.2e}) max err {maxe:.1e} / rms {rms_ref:.1}",
+                outlier as u8,
+                nrms_f64(&yb, &refy).0
+            );
+        }
+    }
+    println!("iq2xxs_gemm_hmma75: worst nrms over {} cases {worst:.2e}", cases.len());
+
+    // speed: the expert shapes at the token counts that matter (warm clocks, the weights come from a 16-deep rotation, so cold in L2)
+    let mut fused_wins = true;
+    for &(m, n, k) in &[(16usize, 2304usize, 5120usize), (32, 2304, 5120), (64, 2304, 5120), (128, 2304, 5120), (32, 5120, 2304), (64, 5120, 2304), (128, 5120, 2304)] {
+        let raw = gen_iq2xxs(&mut rng, n, k);
+        let bufs: Vec<Buf> = (0..16).map(|_| g.upload(&raw).unwrap()).collect();
+        let x: Vec<f16> = (0..m * k).map(|_| f16::from_f32(rng.unif() * 2.0)).collect();
+        let dx = g.upload(&x).unwrap();
+        let w16 = g.alloc_zeroed(n * k * 2).unwrap();
+        let dy = g.alloc_zeroed(m * n * 4).unwrap();
+        let (kname, bn, bm) = hmma_tile(m);
+        let kern = g.kernel(kname).unwrap();
+        let mut i = 0usize;
+        for _ in 0..40 {
+            iq2xxs_baseline(&g, dq, bufs[i % 16].ptr, 16, w16.ptr, dx.ptr, dy.ptr, m, n, k).unwrap();
+            i += 1;
+        }
+        let ms_base = time_ms(&g, 30, || {
+            i += 1;
+            iq2xxs_baseline(&g, dq, bufs[i % 16].ptr, 16, w16.ptr, dx.ptr, dy.ptr, m, n, k)
+        });
+        let ms_fused = time_ms(&g, 30, || {
+            i += 1;
+            launch_hmma(&g, kern, (kname, bn, bm), bufs[i % 16].ptr, 16, dx.ptr, dy.ptr, m, n, k, n)
+        });
+        println!(
+            "iq2xxs_gemm_hmma75 {n}x{k} m={m}: dequant_f16_iq8 + cuBLAS {:.1} us | fused {:.1} us ({:.2}x)  {:.1} TFLOPS {:.0} GB/s of weights",
+            ms_base * 1e3,
+            ms_fused * 1e3,
+            ms_base / ms_fused,
+            2.0 * m as f64 * n as f64 * k as f64 / ms_fused / 1e9,
+            raw.len() as f64 / ms_fused / 1e6
+        );
+        if m <= 64 && ms_fused >= ms_base {
+            fused_wins = false;
+        }
+    }
+    assert!(fused_wins, "iq2xxs_gemm_hmma75 is slower than dequant_f16_iq8 + cuBLAS at a token count <= 64");
 }

@@ -1,5 +1,6 @@
 //! Persistent pinned worker pool: one job per call, all workers run it, spin-then-park between calls.
-//! The caller does not take part; it spins until every worker is done.
+//! The caller spins until every worker is done. With DSX_POOL_JOIN=1 it also runs the job itself (as worker `n`) when
+//! it is pinned alone to a CPU outside the pool: that CPU is otherwise idle for the whole parallel section.
 
 use std::cell::UnsafeCell;
 use std::sync::Arc;
@@ -14,7 +15,10 @@ struct Line<T>(T);
 type Job = *const (dyn Fn(&Ctx) + Sync);
 
 struct Shared {
+    /// pool threads (the workers; `done` counts them)
     n: usize,
+    /// everyone who runs the job and meets at its barriers: the workers, plus the caller when it joins
+    total: usize,
     epoch: Line<AtomicU64>,
     done: Line<AtomicUsize>,
     bar_count: Line<AtomicUsize>,
@@ -38,7 +42,7 @@ impl Ctx<'_> {
     pub fn barrier(&self) {
         let sh = self.sh;
         let g = sh.bar_gen.0.load(Acquire);
-        if sh.bar_count.0.fetch_add(1, AcqRel) == sh.n - 1 {
+        if sh.bar_count.0.fetch_add(1, AcqRel) == sh.total - 1 {
             sh.bar_count.0.store(0, Relaxed);
             sh.bar_gen.0.store(g + 1, Release);
         } else {
@@ -53,6 +57,8 @@ pub struct Pool {
     sh: Arc<Shared>,
     threads: Vec<Thread>,
     handles: Vec<JoinHandle<()>>,
+    /// the caller of `run` runs the job too, as worker `sh.n`
+    join: bool,
 }
 
 unsafe extern "C" {
@@ -166,6 +172,15 @@ impl Topology {
     /// larger multi-core servers (e.g. 20C/40T Xeon E5-2698 v4) place every spinning thread and expert worker
     /// on distinct physical cores instead of inheriting the 12700K 14-thread cap.
     pub fn for_cpus_with_cores(allowed: &[usize], core_groups: Option<&[Vec<usize>]>) -> Topology {
+        Self::for_cpus_with_cores_smt(allowed, core_groups, false)
+    }
+
+    /// As `for_cpus_with_cores`. With `smt` (`DSX_POOL_SMT=1`) the pool of a >= 16-core SMT server also runs a worker on
+    /// the SMT sibling of each of its cores: the primaries first, then their siblings, so `DSX_CPU_THREADS=n` still
+    /// takes whole cores first. The two spinner cores keep both their threads' roles (main/worker on the primaries,
+    /// helpers on the siblings), so the pool, main, worker and helper CPUs never overlap. Measured with `cpubench` on
+    /// the Xeon E5-2698 v4: 36 pool threads run the IQ2_XXS kernel 12% faster than 18. No effect without SMT siblings.
+    pub fn for_cpus_with_cores_smt(allowed: &[usize], core_groups: Option<&[Vec<usize>]>, smt: bool) -> Topology {
         if allowed.len() == ALL_CPUS.len() && allowed == ALL_CPUS {
             return Topology {
                 main: MAIN_CPU,
@@ -185,11 +200,24 @@ impl Topology {
             if nc >= 16 {
                 // Large multi-core server (e.g. 20C/40T Xeon E5-2698 v4): give the expert pool nc - 2 physical cores
                 // (18 cores on a 20C Xeon), dedicating the last 2 physical cores to main GPU issue and coordinator.
-                // Aux helpers (Engram prefetch / idle tiering) share the upper 2 pool cores only between MoE bursts.
+                // The helpers (Engram prefetch / idle tiering) go to those two cores' SMT siblings (38 and 39 on the
+                // Xeon): both cores' threads mostly spin (`pause`), so a helper there costs them almost nothing and
+                // shares no core with a pool worker. Without SMT siblings in the allowed set they fall back to the
+                // pool's last two cores, which only works between MoE bursts.
                 let main = primaries[nc - 2];
                 let worker = primaries[nc - 1];
-                let aux = primaries[nc - 4..nc - 2].to_vec();
-                let pool = primaries[..nc - 2].to_vec();
+                let sibling = |c: usize| groups.iter().find(|g| g.contains(&c)).and_then(|g| g.iter().copied().find(|&x| x != c));
+                let aux = match (sibling(main), sibling(worker)) {
+                    (Some(a), Some(b)) => vec![a, b],
+                    _ => primaries[nc - 4..nc - 2].to_vec(),
+                };
+                let mut pool = primaries[..nc - 2].to_vec();
+                if smt {
+                    // the groups partition the CPUs and main/worker/aux sit in the last two groups, so these siblings
+                    // overlap none of them
+                    let sibs: Vec<usize> = pool.iter().filter_map(|&c| sibling(c)).collect();
+                    pool.extend(sibs);
+                }
                 return Topology { main, worker, pool, aux, all: allowed.to_vec(), reference: false };
             }
             if nc >= 6 {
@@ -260,6 +288,13 @@ impl Topology {
         }
     }
 
+    /// Every CPU but the GPU-issue thread's, for helpers that run while the expert pool sleeps (prefill's Engram gather):
+    /// a helper time-slicing with the issue thread delays its kernel launches. All CPUs when main is the only one.
+    pub fn all_but_main(&self) -> Vec<usize> {
+        let v: Vec<usize> = self.all.iter().copied().filter(|&c| c != self.main).collect();
+        if v.is_empty() { self.all.clone() } else { v }
+    }
+
     /// CPUs of the synchronous (non-handoff) expert pool: all 16 P-core threads on the reference layout
     pub fn sync_pool(&self) -> Vec<usize> {
         if self.reference { P_CORES.to_vec() } else { self.pool.clone() }
@@ -282,7 +317,8 @@ pub fn topology() -> &'static Topology {
     T.get_or_init(|| {
         let allowed = allowed_cpus();
         let groups = Topology::read_core_groups(&allowed);
-        let mut t = Topology::for_cpus_with_cores(&allowed, Some(&groups));
+        let smt = std::env::var("DSX_POOL_SMT").is_ok_and(|v| v == "1");
+        let mut t = Topology::for_cpus_with_cores_smt(&allowed, Some(&groups), smt);
         if let Some(n) = std::env::var("DSX_CPU_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) {
             t.give_helpers_unused_pool_cpus(n);
         }
@@ -300,13 +336,29 @@ pub fn topology() -> &'static Topology {
     })
 }
 
+/// True when the calling thread is pinned to exactly one CPU, and that CPU is not one of `cpus`.
+fn caller_alone_outside(cpus: &[usize]) -> bool {
+    let a = allowed_cpus();
+    a.len() == 1 && !cpus.contains(&a[0])
+}
+
 impl Pool {
-    /// One worker per entry of `cpus`, pinned there; workers spin `spin` after a job before parking.
+    /// One worker per entry of `cpus`, pinned there; workers spin `spin` after a job before parking. With
+    /// DSX_POOL_JOIN=1 the caller joins the job when it is pinned alone outside `cpus` (see `with_join`).
     pub fn new(cpus: &[usize], spin: Duration) -> Pool {
+        let join = std::env::var("DSX_POOL_JOIN").is_ok_and(|v| v == "1") && caller_alone_outside(cpus);
+        Pool::with_join(cpus, spin, join)
+    }
+
+    /// As `new`, with the caller's participation chosen: with `join` the thread that calls `run` also runs the job, as
+    /// worker `cpus.len()`, on whatever CPU it is on (the caller pins itself, off the workers' CPUs). `threads()`,
+    /// `Ctx::n` and the barriers then count it.
+    pub fn with_join(cpus: &[usize], spin: Duration, join: bool) -> Pool {
         let n = cpus.len();
         assert!(n > 0);
         let sh = Arc::new(Shared {
             n,
+            total: n + join as usize,
             epoch: Line(AtomicU64::new(0)),
             done: Default::default(),
             bar_count: Default::default(),
@@ -328,14 +380,15 @@ impl Pool {
             })
             .collect();
         let threads = handles.iter().map(|h| h.thread().clone()).collect();
-        Pool { sh, threads, handles }
+        Pool { sh, threads, handles, join }
     }
 
+    /// Threads that run a job: the workers, and the caller when it joins (`Ctx::n`).
     pub fn threads(&self) -> usize {
-        self.sh.n
+        self.sh.total
     }
 
-    /// Run `f` on every worker (ctx.id = 0..n) and wait for all of them.
+    /// Run `f` on every worker (ctx.id = 0..n), and on the caller (id n) when it joins, and wait for all of them.
     pub fn run<F: Fn(&Ctx) + Sync>(&self, f: &F) {
         let sh = &*self.sh;
         let job: *const (dyn Fn(&Ctx) + Sync + '_) = f;
@@ -346,6 +399,14 @@ impl Pool {
         for (i, t) in self.threads.iter().enumerate() {
             if sh.sleeping[i].0.load(SeqCst) {
                 t.unpark();
+            }
+        }
+        if self.join {
+            // a panic here must not unwind past `f` while workers still use it
+            let ctx = Ctx { id: sh.n, n: sh.total, sh };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&ctx))).is_err() {
+                eprintln!("cpu pool: the joining caller panicked");
+                std::process::abort();
             }
         }
         while sh.done.0.load(Acquire) != sh.n {
@@ -382,7 +443,7 @@ fn worker(sh: &Shared, id: usize, cpu: usize) {
             return;
         }
         let job = unsafe { (*sh.job.get()).unwrap() };
-        let ctx = Ctx { id, n: sh.n, sh };
+        let ctx = Ctx { id, n: sh.total, sh };
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*job)(&ctx) })).is_err() {
             eprintln!("cpu pool worker {id} panicked");
             std::process::abort();
@@ -430,7 +491,8 @@ mod tests {
         let t = Topology::for_cpus_with_cores(&allowed, Some(&groups));
         assert!(!t.reference);
         assert_eq!((t.main, t.worker), (18, 19));
-        assert_eq!(t.aux, vec![16, 17]);
+        // the helpers sit on the SMT siblings of the GPU-issue and coordinator cores, not on pool workers 16 and 17
+        assert_eq!(t.aux, vec![38, 39]);
         assert_eq!(t.pool, (0..18).collect::<Vec<_>>());
         assert_eq!(t.default_threads(), 18);
         assert_eq!(t.max_threads(), 18);
@@ -438,9 +500,57 @@ mod tests {
         let interleaved: Vec<Vec<usize>> = (0..20).map(|i| vec![2 * i, 2 * i + 1]).collect();
         let t2 = Topology::for_cpus_with_cores(&allowed, Some(&interleaved));
         assert_eq!((t2.main, t2.worker), (36, 38));
-        assert_eq!(t2.aux, vec![32, 34]);
+        assert_eq!(t2.aux, vec![37, 39]);
         assert_eq!(t2.pool.len(), 18);
         assert!(t2.pool.iter().all(|c| c % 2 == 0));
+        // no helper shares a CPU with a pool worker, in either numbering
+        for t in [&t, &t2] {
+            assert!(t.aux.iter().all(|c| !t.pool.contains(c)), "{:?} overlaps {:?}", t.aux, t.pool);
+        }
+    }
+
+    #[test]
+    fn smt_pool_takes_every_pool_core_sibling_and_overlaps_nothing() {
+        let allowed: Vec<usize> = (0..40).collect();
+        // both numberings of a 20C/40T Xeon: siblings (i, i+20) and (2i, 2i+1)
+        let split: Vec<Vec<usize>> = (0..20).map(|i| vec![i, i + 20]).collect();
+        let paired: Vec<Vec<usize>> = (0..20).map(|i| vec![2 * i, 2 * i + 1]).collect();
+        for groups in [&split, &paired] {
+            let plain = Topology::for_cpus_with_cores(&allowed, Some(groups));
+            let t = Topology::for_cpus_with_cores_smt(&allowed, Some(groups), true);
+            // 18 cores x 2 threads; main, worker and helpers unchanged
+            assert_eq!(t.pool.len(), 36);
+            assert_eq!((t.main, t.worker, &t.aux), (plain.main, plain.worker, &plain.aux));
+            // whole cores first: DSX_CPU_THREADS=18 is the old pool
+            assert_eq!(&t.pool[..18], &plain.pool[..]);
+            assert_eq!(t.default_threads(), 36);
+            // zero overlap, and together they are every CPU
+            let mut seen: Vec<usize> = t.pool.iter().copied().chain([t.main, t.worker]).chain(t.aux.iter().copied()).collect();
+            seen.sort_unstable();
+            assert_eq!(seen, allowed, "pool, main, worker and helpers must tile the 40 CPUs");
+        }
+        assert_eq!(Topology::for_cpus_with_cores_smt(&allowed, Some(&split), true).pool[18..], (20..38).collect::<Vec<_>>()[..]);
+        // prefill's helpers get every CPU but the issue thread's; a one-CPU process keeps its only CPU
+        let t = Topology::for_cpus_with_cores(&allowed, Some(&split));
+        assert_eq!(t.all_but_main(), allowed.iter().copied().filter(|&c| c != 18).collect::<Vec<_>>());
+        assert_eq!(Topology::for_cpus(&[5]).all_but_main(), vec![5]);
+        // off by default, and a no-op without SMT siblings
+        assert_eq!(Topology::for_cpus_with_cores_smt(&allowed, Some(&split), false), Topology::for_cpus_with_cores(&allowed, Some(&split)));
+        let single: Vec<usize> = (0..24).collect();
+        let solo: Vec<Vec<usize>> = single.iter().map(|&c| vec![c]).collect();
+        assert_eq!(Topology::for_cpus_with_cores_smt(&single, Some(&solo), true), Topology::for_cpus_with_cores(&single, Some(&solo)));
+    }
+
+    #[test]
+    fn topology_without_smt_siblings_keeps_helpers_on_the_pool_tail() {
+        // 24 single-thread CPUs (no sibling to put a helper on): pool 0-21, spinners 22 and 23, helpers on the last two
+        // pool CPUs, as before
+        let allowed: Vec<usize> = (0..24).collect();
+        let groups: Vec<Vec<usize>> = allowed.iter().map(|&c| vec![c]).collect();
+        let t = Topology::for_cpus_with_cores(&allowed, Some(&groups));
+        assert_eq!((t.main, t.worker), (22, 23));
+        assert_eq!(t.aux, vec![20, 21]);
+        assert_eq!(t.pool, (0..22).collect::<Vec<_>>());
     }
 
     #[test]
@@ -482,6 +592,34 @@ mod tests {
         assert!(!cpus.is_empty());
         assert!(cpus.windows(2).all(|w| w[0] < w[1]), "sorted, no duplicates");
         assert!(cpus.len() >= std::thread::available_parallelism().unwrap().get());
+    }
+
+    #[test]
+    fn joined_caller_runs_one_share_and_meets_the_barriers() {
+        // 3 workers + the calling thread: 4 participants, ids 0..4 once each per run, barriers count all four
+        let pool = Pool::with_join(&[0, 1, 2], Duration::from_micros(200), true);
+        assert_eq!(pool.threads(), 4);
+        let seen: Vec<AtomicUsize> = (0..4).map(|_| AtomicUsize::new(0)).collect();
+        let hits = AtomicUsize::new(0);
+        for round in 0..300 {
+            let before = hits.load(Relaxed);
+            pool.run(&|c: &Ctx| {
+                assert_eq!(c.n, 4);
+                seen[c.id].fetch_add(1, Relaxed);
+                hits.fetch_add(1, Relaxed);
+                c.barrier();
+                assert!(hits.load(Relaxed) >= before + 4, "a participant passed the barrier early");
+                c.barrier();
+            });
+            assert_eq!(hits.load(Relaxed), 4 * (round + 1));
+            if round % 100 == 0 {
+                thread::sleep(Duration::from_millis(2)); // let workers park, then wake them
+            }
+        }
+        assert!(seen.iter().all(|s| s.load(Relaxed) == 300), "every id runs once per call: {:?}", seen);
+        // not joined: the caller is not counted
+        let plain = Pool::with_join(&[0, 1, 2], Duration::from_micros(200), false);
+        assert_eq!(plain.threads(), 3);
     }
 
     #[test]

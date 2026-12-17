@@ -58,11 +58,19 @@ pub const XACK: usize = DIAG - 64;
 
 /// DSX_DEFER=R: in decode, the CPU's experts the router ranked R or lower (0 = best of the 6) are added in layer L+1
 /// instead of layer L, so the main GPU does not wait for them inside the layer; the last layer waits for everything.
+/// Applies to one decode token and to the rows of a batched decode step (every row defers its own picks); a verify pass
+/// stays exact (`DEFER_ON` below).
 /// Changes outputs (expert deferral as in KTransformers, SOSP '25, which keeps the top-ranked experts immediate).
 pub fn defer() -> Option<usize> {
     static D: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *D.get_or_init(|| std::env::var("DSX_DEFER").ok().and_then(|v| v.parse().ok()))
 }
+
+/// DSX_DEFER: the main GPU's host side stores 1 here before it enqueues a pass that defers (0 = this pass is exact), so
+/// the CPU worker, which cannot tell a decode token from a verify pass by the token count alone, defers exactly the
+/// handoffs the GPU adds late. One pass is one step (no step is enqueued before the previous one's logits are back), and
+/// the worker reads the flag only after the pass's route flag.
+pub const DEFER_ON: usize = NTOK + 4;
 
 pub struct Xch {
     pub buf: HostBuf,
@@ -84,6 +92,14 @@ impl Xch {
     /// tokens in the current handoff
     pub fn ntok(&self) -> usize {
         unsafe { std::ptr::read_volatile(self.at::<i32>(NTOK)) as usize }
+    }
+    /// whether the main GPU adds this pass's low-ranked CPU experts one layer late (`DEFER_ON`)
+    pub fn defer_on(&self) -> bool {
+        unsafe { std::ptr::read_volatile(self.at::<i32>(DEFER_ON)) != 0 }
+    }
+    /// host side, before the pass is enqueued
+    pub fn set_defer(&self, on: bool) {
+        unsafe { std::ptr::write_volatile(self.at::<i32>(DEFER_ON), on as i32) }
     }
     /// [t][k] picks / weights of `n` tokens
     pub fn sel(&self, n: usize) -> &[i32] {
@@ -146,12 +162,83 @@ impl PrefillChan {
     }
 }
 
+/// The CPU worker's decode counters since it started; the difference of two snapshots (`CpuStats::since`) is what one
+/// step cost, e.g. a batched decode step's picks, expert weight reads and CPU busy / wait time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuStats {
+    /// routed picks (every token's top-k)
+    pub picks: u64,
+    /// picks the CPU computed
+    pub cpu_picks: u64,
+    /// CPU expert weight reads: the distinct experts of each handoff's tokens, summed over handoffs (an expert that is
+    /// both an immediate and a deferred pick of the same handoff is read twice and counts twice)
+    pub unique: u64,
+    /// ns the worker spent on handoffs, from seeing the route to finishing its experts (deferred ones included)
+    pub busy_ns: u64,
+    /// ns the worker waited for the GPU between the layers of a step
+    pub idle_ns: u64,
+}
+
+impl CpuStats {
+    /// this snapshot minus an earlier one
+    pub fn since(&self, before: &CpuStats) -> CpuStats {
+        CpuStats {
+            picks: self.picks.saturating_sub(before.picks),
+            cpu_picks: self.cpu_picks.saturating_sub(before.cpu_picks),
+            unique: self.unique.saturating_sub(before.unique),
+            busy_ns: self.busy_ns.saturating_sub(before.busy_ns),
+            idle_ns: self.idle_ns.saturating_sub(before.idle_ns),
+        }
+    }
+}
+
+/// The distinct experts one handoff runs on the CPU, with their [expert][token] routing weights (0 = not routed there).
+#[derive(Debug, Default, PartialEq)]
+pub struct ExpertSet {
+    pub ids: Vec<usize>,
+    pub w: Vec<f32>,
+}
+
+/// Sort a handoff's picks (`sel` / `wts`: [nt][top_k], router rank order within a token) into the CPU experts to run now
+/// and, under DSX_DEFER=R (`defer_rank`), the ones ranked R or lower, which the main GPU adds one layer late. Every
+/// token keeps its own weights, so a batched step defers per row. `cpu_pick(e)` is called once per live pick (dropped
+/// slots, `idx < 0` or past `n_experts`, are skipped) and says whether the CPU computes expert `e`; it carries the
+/// caller's side effects (usage scores, counters).
+pub fn split_picks(sel: &[i32], wts: &[f32], nt: usize, top_k: usize, n_experts: usize, defer_rank: Option<usize>, mut cpu_pick: impl FnMut(usize) -> bool) -> (ExpertSet, ExpertSet) {
+    let (mut now, mut late) = (ExpertSet::default(), ExpertSet::default());
+    for t in 0..nt {
+        for j in 0..top_k {
+            let e = sel[t * top_k + j];
+            if e < 0 || (e as usize) >= n_experts {
+                continue;
+            }
+            let e = e as usize;
+            if !cpu_pick(e) {
+                continue;
+            }
+            let set = if defer_rank.is_some_and(|r| j >= r) { &mut late } else { &mut now };
+            let i = match set.ids.iter().position(|&x| x == e) {
+                Some(i) => i,
+                None => {
+                    set.ids.push(e);
+                    set.w.extend(std::iter::repeat_n(0.0, nt));
+                    set.ids.len() - 1
+                }
+            };
+            set.w[i * nt + t] = wts[t * top_k + j];
+        }
+    }
+    (now, late)
+}
+
 pub struct CpuWorker {
     pub pre: Arc<PrefillChan>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     pub busy_ns: Arc<std::sync::atomic::AtomicU64>,
-    /// [idle between layers, prep (copy + union), forward] in ns, summed
+    /// CPU expert weight reads (`CpuStats::unique`)
+    pub unique: Arc<std::sync::atomic::AtomicU64>,
+    /// [idle between the layers of a step, prep (copy + union), forward] in ns, summed
     pub split_ns: Arc<[std::sync::atomic::AtomicU64; 3]>,
     /// per layer: [sum of (CPU wall clock when the picks were seen - GPU globaltimer at publish) ns, count]
     pub leg1_ns: Arc<Vec<[std::sync::atomic::AtomicU64; 2]>>,
@@ -190,9 +277,10 @@ impl CpuWorker {
         let pk = picks.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let busy_ns = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let unique = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let split_ns: Arc<[std::sync::atomic::AtomicU64; 3]> = Arc::new(Default::default());
         let leg1_ns: Arc<Vec<[std::sync::atomic::AtomicU64; 2]>> = Arc::new((0..m.cfg.n_layers).map(|_| Default::default()).collect());
-        let (st, busy, split, leg1) = (stop.clone(), busy_ns.clone(), split_ns.clone(), leg1_ns.clone());
+        let (st, busy, split, leg1, uq) = (stop.clone(), busy_ns.clone(), split_ns.clone(), leg1_ns.clone(), unique.clone());
         let pre: Arc<PrefillChan> = Arc::new(PrefillChan::default());
         let pc = pre.clone();
         let handle = std::thread::Builder::new()
@@ -214,6 +302,8 @@ impl CpuWorker {
                 let mut seq = 0u32;
                 let mut x = vec![0f32; d];
                 let mut y = vec![0f32; d];
+                // when the previous handoff finished: the idle counter measures the GPU's time between a step's layers, so it
+                // skips the gap before a step's first layer (model load, a prefill, sampling, an idle server)
                 let mut t_done = std::time::Instant::now();
                 // profiling only (DSX_CPU_NOOP=1): skip the CPU experts to time the bare handoff (wrong output)
                 let noop = std::env::var_os("DSX_CPU_NOOP").is_some();
@@ -287,17 +377,22 @@ impl CpuWorker {
                     let gp = unsafe { std::ptr::read_volatile(xch.at::<u64>(ROUTE + 8)) };
                     leg1[l][0].fetch_add(wall_ns().wrapping_sub(gp), Ordering::Relaxed);
                     leg1[l][1].fetch_add(1, Ordering::Relaxed);
-                    split[0].fetch_add((t0 - t_done).as_nanos() as u64, Ordering::Relaxed);
+                    if vi != 0 {
+                        split[0].fetch_add((t0 - t_done).as_nanos() as u64, Ordering::Relaxed);
+                    }
                     let nt = xch.ntok().clamp(1, MAXT);
                     x.resize(nt * d, 0.0);
                     y.resize(nt * d, 0.0);
                     x.copy_from_slice(xch.x(nt));
                     let (sel, wts) = (xch.sel(nt * top_k).to_vec(), xch.wts(nt * top_k).to_vec());
+                    // DSX_DEFER: the main GPU says per pass whether it adds the low-ranked CPU experts one layer late (a
+                    // decode token or a batched decode step, any nt; never a verify pass)
+                    let defer_rank = if xch.defer_on() { defer() } else { None };
                     if let Some(t) = tier {
                         // dropped slots (idx -1, DSX_VERIFY_TAIL) are no picks, and note_picks casts the id to usize:
                         // hand it an id past every table so it skips them
                         let live: Vec<i32> = sel.iter().map(|&e| if (0..ne as i32).contains(&e) { e } else { i32::MAX }).collect();
-                        t.note_picks(l, &live, top_k, if nt == 1 { defer() } else { None });
+                        t.note_picks(l, &live, top_k, defer_rank);
                         if vi + 1 == nv {
                             for _ in 0..nt {
                                 t.note_decode();
@@ -306,7 +401,6 @@ impl CpuWorker {
                     }
                     // inputs copied: under DSX_DEFER the main GPU may now publish the next layer over them
                     xch.flag(XACK).store(seq, Ordering::Release);
-                    let defer_rank = if nt == 1 { defer() } else { None };
                     if let Some(f) = route_log.as_mut() {
                         use std::io::Write;
                         let _ = writeln!(f, "{l} {}", sel.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(" "));
@@ -314,45 +408,23 @@ impl CpuWorker {
                             let _ = f.flush();
                         }
                     }
-                    // distinct CPU-side experts over the tokens, with per-token weights (0 = not routed there)
-                    let mut experts: Vec<usize> = vec![];
-                    let mut w: Vec<f32> = vec![];
-                    let (mut dexperts, mut dw): (Vec<usize>, Vec<f32>) = (vec![], vec![]);
-                    for t in 0..nt {
-                        for j in 0..top_k {
-                            let e = sel[t * top_k + j];
-                            // dropped slot (DSX_VERIFY_TAIL: idx -1, wts 0) or bad route: no pick, so no score, on_cpu or expert access
-                            if e < 0 || (e as usize) >= ne {
-                                continue;
+                    // distinct CPU-side experts over the tokens, with per-token weights (0 = not routed there); `late` holds
+                    // the picks DSX_DEFER adds one layer late, per row. A dropped slot (DSX_VERIFY_TAIL: idx -1, wts 0) or
+                    // bad route is no pick, so no score, on_cpu or expert access (split_picks skips it before the closure)
+                    let (ExpertSet { ids: experts, w }, ExpertSet { ids: dexperts, w: dw }) = split_picks(&sel, &wts, nt, top_k, ne, defer_rank, |e| {
+                        let a = &sc[l * ne + e];
+                        a.store((f32::from_bits(a.load(Ordering::Relaxed)) + 1.0).to_bits(), Ordering::Relaxed);
+                        pk[0].fetch_add(1, Ordering::Relaxed);
+                        if !oc[l * ne + e].load(Ordering::Relaxed) {
+                            if let Some(tr) = tier {
+                                tr.note_gpu(l, e);
                             }
-                            let e = e as usize;
-                            let a = &sc[l * ne + e];
-                            a.store((f32::from_bits(a.load(Ordering::Relaxed)) + 1.0).to_bits(), Ordering::Relaxed);
-                            pk[0].fetch_add(1, Ordering::Relaxed);
-                            if !oc[l * ne + e].load(Ordering::Relaxed) {
-                                if let Some(tr) = tier {
-                                    tr.note_gpu(l, e);
-                                }
-                                continue;
-                            }
-                            pk[1].fetch_add(1, Ordering::Relaxed);
-                            if defer_rank.is_some_and(|r| j >= r) {
-                                // nt == 1 here: each expert appears once
-                                dexperts.push(e);
-                                dw.push(wts[j]);
-                                continue;
-                            }
-                            let i = match experts.iter().position(|&x| x == e) {
-                                Some(i) => i,
-                                None => {
-                                    experts.push(e);
-                                    w.extend(std::iter::repeat_n(0.0, nt));
-                                    experts.len() - 1
-                                }
-                            };
-                            w[i * nt + t] = wts[t * top_k + j];
+                            return false;
                         }
-                    }
+                        pk[1].fetch_add(1, Ordering::Relaxed);
+                        true
+                    });
+                    uq.fetch_add((experts.len() + dexperts.len()) as u64, Ordering::Relaxed);
                     y.iter_mut().for_each(|v| *v = 0.0);
                     let tf = std::time::Instant::now();
                     split[1].fetch_add((tf - t0).as_nanos() as u64, Ordering::Relaxed);
@@ -400,6 +472,9 @@ impl CpuWorker {
                         xch.y_cpu_deferred(vi, nt).copy_from_slice(&y);
                         xch.flag(CPUD).store(seq, Ordering::Release);
                     }
+                    // counted before the step's bookkeeping below, so a stats snapshot taken once the step's logits are back
+                    // (CpuWorker::stats) holds its last handoff
+                    busy.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     if vi + 1 == nv {
                         // end of a step: decay the usage scores per token (not per step) for multi-token batch/verify
                         let dk = decay().powi(nt as i32);
@@ -411,11 +486,16 @@ impl CpuWorker {
                         }
                     }
                     t_done = std::time::Instant::now();
-                    busy.fetch_add((t_done - t0).as_nanos() as u64, Ordering::Relaxed);
                 }
             })
             .expect("spawn cpu-experts");
-        CpuWorker { pre, stop, handle: Some(handle), busy_ns, split_ns, leg1_ns, on_cpu, score, picks }
+        CpuWorker { pre, stop, handle: Some(handle), busy_ns, unique, split_ns, leg1_ns, on_cpu, score, picks }
+    }
+
+    /// the counters now; `stats().since(&earlier)` is what the steps in between cost
+    pub fn stats(&self) -> CpuStats {
+        let ld = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        CpuStats { picks: ld(&self.picks[0]), cpu_picks: ld(&self.picks[1]), unique: ld(&self.unique), busy_ns: ld(&self.busy_ns), idle_ns: ld(&self.split_ns[0]) }
     }
 }
 
@@ -425,5 +505,96 @@ impl Drop for CpuWorker {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NE: usize = 16;
+
+    /// 3 tokens, top_k 3: token 1 shares experts with token 0 and has a dropped slot
+    fn picks() -> (Vec<i32>, Vec<f32>) {
+        (vec![1, 2, 3, /* t1 */ 1, -1, 4, /* t2 */ 5, 2, 99], vec![0.5, 0.3, 0.2, 0.6, 0.0, 0.4, 0.7, 0.2, 0.1])
+    }
+
+    /// weight each token puts on each expert over both sets, as an [expert][t] table
+    fn total(now: &ExpertSet, late: &ExpertSet, nt: usize) -> std::collections::BTreeMap<(usize, usize), f32> {
+        let mut m = std::collections::BTreeMap::new();
+        for set in [now, late] {
+            for (i, &e) in set.ids.iter().enumerate() {
+                for t in 0..nt {
+                    if set.w[i * nt + t] != 0.0 {
+                        assert!(m.insert((e, t), set.w[i * nt + t]).is_none(), "token {t}'s expert {e} is in both sets");
+                    }
+                }
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn exact_pass_keeps_everything_immediate() {
+        let (sel, wts) = picks();
+        let (now, late) = split_picks(&sel, &wts, 3, 3, NE, None, |_| true);
+        assert!(late.ids.is_empty() && late.w.is_empty());
+        // distinct live experts in first-seen order; the dropped slot (-1) and the bad route (99) are no picks
+        assert_eq!(now.ids, vec![1, 2, 3, 4, 5]);
+        assert_eq!(now.w.len(), 5 * 3);
+        assert_eq!((now.w[0], now.w[1]), (0.5, 0.6)); // expert 1: tokens 0 and 1
+    }
+
+    #[test]
+    fn deferral_is_per_row_and_loses_no_weight() {
+        let (sel, wts) = picks();
+        let exact = split_picks(&sel, &wts, 3, 3, NE, None, |_| true);
+        let want = total(&exact.0, &exact.1, 3);
+        for r in 0..=3 {
+            let (now, late) = split_picks(&sel, &wts, 3, 3, NE, Some(r), |_| true);
+            // the same weights, only moved between the two sets
+            assert_eq!(total(&now, &late, 3), want, "defer rank {r}");
+            // a row's picks ranked r or lower are late, the better ones immediate
+            for (i, &e) in late.ids.iter().enumerate() {
+                for t in 0..3 {
+                    if late.w[i * 3 + t] != 0.0 {
+                        let j = sel[t * 3..t * 3 + 3].iter().position(|&x| x as usize == e).unwrap();
+                        assert!(j >= r, "token {t}'s expert {e} (rank {j}) deferred at rank {r}");
+                    }
+                }
+            }
+        }
+        // rank 0 defers every CPU expert (not "off")
+        let (now, late) = split_picks(&sel, &wts, 3, 3, NE, Some(0), |_| true);
+        assert!(now.ids.is_empty() && late.ids.len() == 5);
+    }
+
+    #[test]
+    fn one_token_matches_the_old_single_token_lists() {
+        // nt == 1: each expert appears once, the deferred list is the picks past the rank in pick order
+        let (now, late) = split_picks(&[7, 8, 9, 10], &[0.4, 0.3, 0.2, 0.1], 1, 4, NE, Some(2), |_| true);
+        assert_eq!((now.ids, now.w), (vec![7, 8], vec![0.4, 0.3]));
+        assert_eq!((late.ids, late.w), (vec![9, 10], vec![0.2, 0.1]));
+    }
+
+    #[test]
+    fn only_cpu_picks_count() {
+        let (sel, wts) = picks();
+        let mut seen = vec![];
+        let (now, late) = split_picks(&sel, &wts, 3, 3, NE, Some(1), |e| {
+            seen.push(e);
+            e % 2 == 0
+        });
+        // called once per live pick (7 of 9: the dropped slot and the bad route are skipped before the closure)
+        assert_eq!(seen.len(), 7);
+        assert!(now.ids.iter().chain(&late.ids).all(|e| e % 2 == 0));
+    }
+
+    #[test]
+    fn stats_since_subtracts_and_saturates() {
+        let a = CpuStats { picks: 10, cpu_picks: 4, unique: 3, busy_ns: 100, idle_ns: 50 };
+        let b = CpuStats { picks: 25, cpu_picks: 9, unique: 7, busy_ns: 400, idle_ns: 70 };
+        assert_eq!(b.since(&a), CpuStats { picks: 15, cpu_picks: 5, unique: 4, busy_ns: 300, idle_ns: 20 });
+        assert_eq!(a.since(&b), CpuStats::default());
     }
 }
