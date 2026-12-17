@@ -58,9 +58,10 @@ fn index_tc() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("DSX_INDEX_TC").is_ok_and(|v| v == "0"))
 }
-/// Fused IQ2_XXS prefill expert GEMM on f16 tensor cores (iq2xxs_gemm_hmma75_*, turing_custom.cuh): reads the raw expert
-/// bytes once instead of expanding them to f16 (dequant_f16_iq8) for cuBLAS. On by default on sm_75; DSX_PREFILL_HMMA=0
-/// keeps dequant_f16_iq8 + cuBLAS (kill switch, and the A/B baseline: the fused sums differ from cuBLAS's in the last bits)
+/// Fused IQ2_XXS / IQ1_S prefill expert GEMM on f16 tensor cores (iq2xxs_gemm_hmma75_* / iq1s_gemm_hmma75_*, turing_custom.cuh):
+/// reads the raw expert bytes once instead of expanding them to f16 (dequant_f16_iq8) for cuBLAS. On by default on sm_75;
+/// DSX_PREFILL_HMMA=0 keeps dequant_f16_iq8 + cuBLAS (kill switch, and the A/B baseline: the fused sums differ from cuBLAS's in
+/// the last bits)
 fn prefill_hmma() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("DSX_PREFILL_HMMA").is_ok_and(|v| v == "0"))
@@ -74,15 +75,21 @@ fn prefill_hmma_max_m() -> usize {
 /// the fused kernels by tile: (name, weight rows per block, tokens per block), chosen by `hmma_tile` (grid = (rows /
 /// weight rows, tokens / tokens per block), block 128; the kernel header in turing_custom.cuh)
 const HMMA_TILES: [(&str, usize, usize); 3] = [("iq2xxs_gemm_hmma75_t16", 32, 16), ("iq2xxs_gemm_hmma75_t32", 64, 32), ("iq2xxs_gemm_hmma75_t64", 64, 64)];
-/// index into HMMA_TILES for `m` tokens: up to 16 the first, up to 64 the second, else the third
+/// the IQ1_S twins of HMMA_TILES: the same tiles and launch contract
+const HMMA_TILES_IQ1S: [(&str, usize, usize); 3] = [("iq1s_gemm_hmma75_t16", 32, 16), ("iq1s_gemm_hmma75_t32", 64, 32), ("iq1s_gemm_hmma75_t64", 64, 64)];
+/// the fused kernels for type id `ty` (IQ1_S: 19 as GGUF blocks, 2019 repacked; else IQ2_XXS)
+fn hmma_tiles(ty: i32) -> &'static [(&'static str, usize, usize); 3] {
+    if matches!(ty, 19 | 2019) { &HMMA_TILES_IQ1S } else { &HMMA_TILES }
+}
+/// index into the tile table for `m` tokens: up to 16 the first, up to 64 the second, else the third
 fn hmma_tile(m: usize) -> usize {
     if m <= 16 { 0 } else if m <= 64 { 1 } else { 2 }
 }
-/// whether the fused kernel can read this matrix: IQ2_XXS as GGUF blocks (16, 2-byte aligned) or repacked (2016, 4-byte
-/// aligned), k a whole number of 256-weight blocks (so the f16 rows' stride is a multiple of 8), x 16-byte aligned
+/// whether the fused kernel can read this matrix: IQ2_XXS or IQ1_S as GGUF blocks (16 / 19, 2-byte aligned) or repacked (2016 /
+/// 2019, 4-byte aligned), k a whole number of 256-weight blocks (so the f16 rows' stride is a multiple of 8), x 16-byte aligned
 fn hmma_reads(ty: i32, w: u64, x: u64, kin: usize) -> bool {
-    let w_align = if ty == 2016 { 4 } else { 2 };
-    matches!(ty, 16 | 2016) && kin % 256 == 0 && w % w_align == 0 && x % 16 == 0
+    let w_align = if ty >= 2000 { 4 } else { 2 };
+    matches!(ty, 16 | 19 | 2016 | 2019) && kin % 256 == 0 && w % w_align == 0 && x % 16 == 0
 }
 /// Preserve diagnostic builds using an archived kernel image when new experiments are disabled.
 pub(crate) fn load_optional_kernels(g: &Gpu, k: &mut std::collections::HashMap<&'static str, crate::gpu::Kernel>) -> Result<()> {
@@ -96,6 +103,15 @@ pub(crate) fn load_optional_kernels(g: &Gpu, k: &mut std::collections::HashMap<&
         // static smem <= 25 KB per block; the kernels were measured and tuned under the driver's default carveout
         for (name, _, _) in HMMA_TILES {
             k.insert(name, g.kernel(name)?);
+        }
+        // IQ1_S keeps its 8 KB codebook in smem: 14 / 21 / 31 KB per block, 4 / 3 / 2 blocks per SM need the 64 KB carveout
+        // optional: a kernel image from before the IQ1_S GEMM lacks them, and IQ1_S experts then take dequant + cuBLAS
+        for (name, _, _) in HMMA_TILES_IQ1S {
+            if let Ok(kern) = g.kernel(name) {
+                g.bind();
+                let _ = g.set_smem_carveout(kern, 100);
+                k.insert(name, kern);
+            }
         }
     }
     if t16_warp_had() {
@@ -186,7 +202,7 @@ struct Ring {
     prefetched: std::cell::Cell<usize>,
     hits: std::cell::Cell<usize>,
     misses: std::cell::Cell<usize>,
-    /// DSX_PROF: this GPU's expert GEMMs by path: the fused HMMA kernel per tile (HMMA_TILES), dequant + cuBLAS for an
+    /// DSX_PROF: this GPU's expert GEMMs by path: the fused HMMA kernel per tile (HMMA_TILES, HMMA_TILES_IQ1S), dequant + cuBLAS for an
     /// expert the fused kernel could read but with more than DSX_PREFILL_HMMA_MAX_M tokens, and dequant + cuBLAS for the rest
     gemm_hmma: [std::cell::Cell<usize>; 3],
     gemm_big_m: std::cell::Cell<usize>,
@@ -405,7 +421,7 @@ impl ExpQueue<'_> {
     #[allow(clippy::too_many_arguments)]
     fn gemm(&self, ty: i32, w: u64, x: u64, y: u64, nt: usize, kin: usize, nout: usize) -> Result<()> {
         let t = hmma_tile(nt);
-        let (name, rows_per_block, tokens_per_block) = HMMA_TILES[t];
+        let (name, rows_per_block, tokens_per_block) = hmma_tiles(ty)[t];
         let bump = |c: &std::cell::Cell<usize>| c.set(c.get() + 1);
         match self.k.get(name).filter(|_| hmma_reads(ty, w, x, kin)) {
             Some(&kern) if nt <= prefill_hmma_max_m() => {

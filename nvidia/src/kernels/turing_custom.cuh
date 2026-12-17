@@ -421,6 +421,21 @@ extern "C" __global__ void __launch_bounds__(128) gemv_q8_imma75(const int8_t *_
 // grid (ceil(N / BN), ceil(M / BM)), block 128, static shared memory <= 25 KB. Tokens past M read as zero, rows past N are dropped.
 // Measured on a 2080 Ti (gate / up 2304 x 5120, down 5120 x 2304) against dequant_f16_iq8 + cublasGemmEx (f16 in, f32 out):
 // 3.0-3.4x at M = 16-32 (gate / up), 4.5-4.9x (down), 2.1x / 2.7-3.0x at M = 64, 1.3x / 1.7x at 128, 1.1x / 1.4x at 256.
+//
+// IQ1_S (iq1s_gemm_hmma75_*: template argument FMT = 1 of the same iqh_gemm, so the tiles, staging, K split, epilogue and launch
+// contract are the IQ2_XXS kernels' above; NOT yet measured on a GPU). W is read as GGUF blocks (ty 19: 50 B per 256 weights = f16
+// d, qs[32] low grid index bytes, qh u16[8]) or repack_expert's layout (ty 2019: all blocks' 48 body bytes qs[32] + qh u16[8], then all
+// d). A 32-weight group is one (qs dword, qh word), staged in the (word, word) slots the IQ2_XXS kernel uses. Entry l (8 weights) of
+// a group is iq1s_grid[qs byte l | (qh >> 3l & 7) << 8] (signed bytes g in {-1, 0, 1}) and a weight is d (2 s + 1) (g + delta), s =
+// qh >> 12 & 7, delta = -1/8 if qh bit 15 is set else +1/8 (iq1s_value, formats.rs). The operand is one HFMA2, fma(g, D, S) with
+// D = f16(d (2 s + 1)) and S = +-D / 8 (both from the group's scalars, S exact while D / 8 is a normal f16): a single rounding of the exact D (g + delta), so
+// it is within one f16 ulp of the f16 that dequant_f16_iq8 stores (that rounds the exact d (2 s + 1) (g + delta) once), the same
+// class as IQ2_XXS above. g is built from the 8 KB nibble grid (iq1s_grid4, g + 1 per nibble) in shared memory: per 8-weight entry
+// one LDS, 3 integer ops to split the nibbles, and per pair one PRMT (the half2 1024 + g + 1) + one HSUB2 (by 1025: exact g). The
+// byte-per-weight grid (16 KB) would leave 1-2 blocks per SM, and reading the nibble grid through L1 (as the decode kernel
+// tile_iq1s does for its few lookups) puts one scattered 128-byte-line gather per lane entry on the shared L1 pipe, more time than
+// the tensor cores spend on the group; the 8 KB copy is 16 words per thread once per block. Static smem 14.4 / 20.6 / 30.8 kB for
+// _t16 / _t32 / _t64 (the codebook 8192 B + staged words + activations), 4 / 3 / 2 blocks per SM against the 64 KB of smem.
 // =============================================================================================================
 #define IQH_SG 4  // 32-weight groups staged per pass (a 256-weight block is 8 / IQH_SG passes)
 
@@ -446,8 +461,45 @@ __device__ __forceinline__ uint4 iqh_entry(uint2 w2, unsigned short dbits, int c
   return make_uint4(o[0], o[1], o[2], o[3]);
 }
 
+// IQ1_S counterpart of iqh_entry: w2 = (qs dword, qh word) of the group = the four low grid index bytes and the group's u16 qh (bits
+// 3l .. 3l + 2 the index's high bits of entry l, bits 12 .. 14 the scale s, bit 15 the sign of the shift), dbits = the block's f16 d.
+// Weight = d (2 s + 1) (g + delta), g in {-1, 0, 1} from the grid, delta = -1/8 if qh bit 15 is set else +1/8 (dequant_f16_iq8).
+// D = f16(d (2 s + 1)) is the one rounded value; S = +-D / 8 is exact while it is a normal f16, so fma(g, D, S) is the single rounding f16(D (g + delta)) of an
+// exact product: within one f16 ulp of the f16 dequant_f16_iq8 stores (it rounds the exact d (2 s + 1) (g + delta) once).
+// G4 = iq1s_grid4: byte j of an entry = (g_j + 1) | (g_{j+4} + 1) << 4, so one PRMT per pair builds the half2 (1024 + g + 1) and one
+// HSUB2 by 1025 turns it into the exact half2 g (the same 0x6400 trick as iqh_entry; no sign fix-up is needed, g carries it).
+__device__ __forceinline__ uint4 iq1h_entry(uint2 w2, unsigned short dbits, int c, const uint32_t *G4) {
+  const uint32_t qs = w2.x, qh = w2.y;
+  const uint32_t gn = G4[__byte_perm(qs, 0, 0x4440 | c) | (((qh >> (3 * c)) & 7u) << 8)];  // entry c's eight (g + 1) nibbles
+  const uint32_t nsc = (((qh >> 11) & 0xeu) | 1u) | 0x6400u;                               // the half 1024 + 2 s + 1
+  const __half dd = __hmul(__ushort_as_half(dbits), __hsub(*(const __half *)&nsc, __float2half(1024.f)));  // D
+  const __half sh = __ushort_as_half((unsigned short)(__half_as_ushort(__hmul(dd, __float2half(0.125f))) ^ (qh & 0x8000u)));  // S
+  const __half2 d2 = __half2half2(dd), s2 = __half2half2(sh), c1025 = __float2half2_rn(1025.f);
+  const uint32_t lo = gn & 0x0f0f0f0fu, hi = (gn >> 4) & 0x0f0f0f0fu;  // nibbles of weights 0 .. 3 and 4 .. 7, one per byte
+  uint32_t o[4];
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const uint32_t m = __byte_perm(j < 2 ? lo : hi, 0x64646464u, (j & 1) ? 0x5342 : 0x5140);  // halves 1024 + g + 1 of weights 2j, 2j + 1
+    const __half2 v = __hfma2(__hsub2(*(const __half2 *)&m, c1025), d2, s2);
+    o[j] = *(const uint32_t *)&v;
+  }
+  return make_uint4(o[0], o[1], o[2], o[3]);
+}
+
+// the entry decoder of format FMT (0 = IQ2_XXS, 1 = IQ1_S): w2 is the staged (word, word) of one (row, 32-weight group)
+template <int FMT>
+__device__ __forceinline__ uint4 iqh_dec(uint2 w2, unsigned short dbits, int c, const uint2 *Gs, const uint8_t *Ks, const uint32_t *G4) {
+  if constexpr (FMT == 1) {
+    (void)Gs; (void)Ks;
+    return iq1h_entry(w2, dbits, c, G4);
+  } else {
+    (void)G4;
+    return iqh_entry(w2, dbits, c, Gs, Ks);
+  }
+}
+
 #ifdef DSX_TURING
-template <int WR, int KSPLIT, int RT, int TT, int SG>
+template <int WR, int KSPLIT, int RT, int TT, int SG, int FMT = 0>
 __device__ __forceinline__ void iqh_gemm(const uint8_t *__restrict__ w, int ty, const __half *__restrict__ x, int ldx, float *__restrict__ y, int M,
                                          int N, int k, int ldy) {
   constexpr int NW = WR * KSPLIT, NT = NW * 32, BN = WR * RT * 16, BM = TT * 8;
@@ -455,8 +507,10 @@ __device__ __forceinline__ void iqh_gemm(const uint8_t *__restrict__ w, int ty, 
   constexpr int NPAIR = BN * SG, NPP = (NPAIR + NT - 1) / NT, PRE = BM * SG * 4 / NT;
   constexpr int XSZ = BM * RSA > (KSPLIT - 1) * WR * RT * TT * 512 ? BM * RSA : (KSPLIT - 1) * WR * RT * TT * 512;
   static_assert((BM * SG * 4) % NT == 0 && 8 % SG == 0 && SG % KSPLIT == 0 && NT % SG == 0, "staging maps whole 16-byte segments to threads");
-  __shared__ __align__(16) uint2 Gs[256];
-  __shared__ __align__(16) uint8_t Ks[128];
+  // codebooks: IQ2_XXS 256 grid rows + 128 sign bytes, IQ1_S 2048 nibble rows (the other format's arrays stay one element)
+  __shared__ __align__(16) uint2 Gs[FMT == 0 ? 256 : 1];
+  __shared__ __align__(16) uint8_t Ks[FMT == 0 ? 128 : 1];
+  __shared__ __align__(16) uint32_t G4[FMT == 1 ? 2048 : 1];
   __shared__ __align__(16) uint2 Wr[BN * SG];
   __shared__ __align__(16) unsigned short Wd[BN];
   __shared__ __align__(16) uint8_t Xs[XSZ];
@@ -464,8 +518,12 @@ __device__ __forceinline__ void iqh_gemm(const uint8_t *__restrict__ w, int ty, 
   const int n0 = blockIdx.x * BN, tok0 = blockIdx.y * BM, nkb = k >> 8;
   const bool rp = ty >= 2000;
   const size_t nbt = (size_t)N * nkb;
-  for (int i = tid; i < 256; i += NT) Gs[i] = ((const uint2 *)iq2xxs_grid)[i];
-  for (int i = tid; i < 128; i += NT) Ks[i] = ksigns_iq2xs[i];
+  if constexpr (FMT == 1) {
+    for (int i = tid; i < 2048; i += NT) G4[i] = iq1s_grid4[i];
+  } else {
+    for (int i = tid; i < 256; i += NT) Gs[i] = ((const uint2 *)iq2xxs_grid)[i];
+    for (int i = tid; i < 128; i += NT) Ks[i] = ksigns_iq2xs[i];
+  }
 
   float acc[RT][TT][4];
 #pragma unroll
@@ -486,23 +544,34 @@ __device__ __forceinline__ void iqh_gemm(const uint8_t *__restrict__ w, int ty, 
       if (NPAIR % NT == 0 || pp < NPAIR) {
         const size_t b = (size_t)min(n0 + r, N - 1) * nkb + ch;  // rows past N read the last row, their outputs are dropped
         const int gq = h * SG + q;
-        const uint32_t *wp;
-        int sh;
-        if (rp) {
-          wp = (const uint32_t *)(w + b * 64);
-          sh = 0;
-          if (h == 0 && q == 0) dd[i] = ((const unsigned short *)(w + nbt * 64))[b];
+        if constexpr (FMT == 1) {
+          // IQ1_S: the group's (qs dword, qh word). The body (qs[32], then qh u16[8]) starts 2 bytes into a 50-byte GGUF block (the
+          // blocks are only 2-byte aligned, so 16-bit loads) and is 4-byte aligned in the repacked layout (d array after all bodies)
+          const unsigned short *bp = (const unsigned short *)(rp ? w + b * 48 : w + b * 50 + 2);
+          if (h == 0 && q == 0) dd[i] = rp ? ((const unsigned short *)(w + nbt * 48))[b] : *(const unsigned short *)(w + b * 50);
+          ww[i][0] = rp ? ((const uint32_t *)bp)[gq] : (uint32_t)bp[2 * gq] | ((uint32_t)bp[2 * gq + 1] << 16);
+          ww[i][1] = bp[16 + gq];  // qh[gq]
+          ww[i][2] = 0u;
+          shv[i] = 0;
         } else {
-          const uintptr_t a = (uintptr_t)w + b * 66;  // the code bytes start at a + 2: word aligned when a & 2
-          const bool al = (a & 2) != 0;
-          wp = (const uint32_t *)(a + (al ? 2 : 0));
-          sh = al ? 0 : 16;  // funnel shift that undoes a 2-byte misalignment
-          if (h == 0 && q == 0) dd[i] = *(const unsigned short *)a;
+          const uint32_t *wp;
+          int sh;
+          if (rp) {
+            wp = (const uint32_t *)(w + b * 64);
+            sh = 0;
+            if (h == 0 && q == 0) dd[i] = ((const unsigned short *)(w + nbt * 64))[b];
+          } else {
+            const uintptr_t a = (uintptr_t)w + b * 66;  // the code bytes start at a + 2: word aligned when a & 2
+            const bool al = (a & 2) != 0;
+            wp = (const uint32_t *)(a + (al ? 2 : 0));
+            sh = al ? 0 : 16;  // funnel shift that undoes a 2-byte misalignment
+            if (h == 0 && q == 0) dd[i] = *(const unsigned short *)a;
+          }
+          ww[i][0] = wp[2 * gq];
+          ww[i][1] = wp[2 * gq + 1];
+          ww[i][2] = gq < 7 ? wp[2 * gq + 2] : (sh ? (uint32_t)((const unsigned short *)wp)[32] : 0u);  // the block's last 16 bits
+          shv[i] = sh;
         }
-        ww[i][0] = wp[2 * gq];
-        ww[i][1] = wp[2 * gq + 1];
-        ww[i][2] = gq < 7 ? wp[2 * gq + 2] : (sh ? (uint32_t)((const unsigned short *)wp)[32] : 0u);  // the block's last 16 bits
-        shv[i] = sh;
       } else {
         ww[i][0] = ww[i][1] = ww[i][2] = 0u, shv[i] = 0;
       }
@@ -523,7 +592,8 @@ __device__ __forceinline__ void iqh_gemm(const uint8_t *__restrict__ w, int ty, 
       for (int i = 0; i < NPP; i++) {
         const int pp = tid + i * NT, q = pp % SG, r = pp / SG;
         if (NPAIR % NT == 0 || pp < NPAIR) {
-          Wr[pp] = make_uint2(__funnelshift_r(ww[i][0], ww[i][1], shv[i]), __funnelshift_r(ww[i][1], ww[i][2], shv[i]));
+          if constexpr (FMT == 1) Wr[pp] = make_uint2(ww[i][0], ww[i][1]);
+          else Wr[pp] = make_uint2(__funnelshift_r(ww[i][0], ww[i][1], shv[i]), __funnelshift_r(ww[i][1], ww[i][2], shv[i]));
           if (h == 0 && q == 0) Wd[r] = dd[i];
         }
       }
@@ -548,8 +618,8 @@ __device__ __forceinline__ void iqh_gemm(const uint8_t *__restrict__ w, int ty, 
 #pragma unroll
         for (int rt = 0; rt < RT; rt++) {
           const int ra = (wr * RT + rt) * 16 + g;
-          a[rt][0] = iqh_entry(Wr[ra * SG + gi], dr[rt][0], c, Gs, Ks);
-          a[rt][1] = iqh_entry(Wr[(ra + 8) * SG + gi], dr[rt][1], c, Gs, Ks);
+          a[rt][0] = iqh_dec<FMT>(Wr[ra * SG + gi], dr[rt][0], c, Gs, Ks, G4);
+          a[rt][1] = iqh_dec<FMT>(Wr[(ra + 8) * SG + gi], dr[rt][1], c, Gs, Ks, G4);
         }
 #pragma unroll
         for (int tt = 0; tt < TT; tt++) {
@@ -608,10 +678,10 @@ __device__ __forceinline__ void iqh_gemm(const uint8_t *__restrict__ w, int ty, 
 #endif
 
 // one body for every arch: sm_75 runs iqh_gemm, the rest trap (the module always exports the kernels, the host picks them on arch 75)
-template <int WR, int KSPLIT, int RT, int TT, int SG>
+template <int WR, int KSPLIT, int RT, int TT, int SG, int FMT = 0>
 __device__ __forceinline__ void iqh_run(const uint8_t *w, int ty, const __half *x, int ldx, float *y, int M, int N, int k, int ldy) {
 #ifdef DSX_TURING
-  iqh_gemm<WR, KSPLIT, RT, TT, SG>(w, ty, x, ldx, y, M, N, k, ldy);
+  iqh_gemm<WR, KSPLIT, RT, TT, SG, FMT>(w, ty, x, ldx, y, M, N, k, ldy);
 #else
   (void)w; (void)ty; (void)x; (void)ldx; (void)y; (void)M; (void)N; (void)k; (void)ldy;
   __trap();
@@ -631,4 +701,23 @@ extern "C" __global__ void __launch_bounds__(128, 3) iq2xxs_gemm_hmma75_t32(cons
 extern "C" __global__ void __launch_bounds__(128, 2) iq2xxs_gemm_hmma75_t64(const uint8_t *__restrict__ w, int ty, const __half *__restrict__ x, int ldx,
                                                                            float *__restrict__ y, int M, int N, int k, int ldy) {
   iqh_run<2, 2, 2, 8, IQH_SG>(w, ty, x, ldx, y, M, N, k, ldy);
+}
+
+// the fused IQ1_S GEMM: the same tiles and launch contract, ty 19 (GGUF blocks) or 2019 (repack_expert layout). Static smem 14.4 kB
+// (_t16, 4 blocks per SM), 20.6 kB (_t32, 3) and 30.8 kB (_t64, 2): each fits its blocks-per-SM bound in the 64 KB carve-out with the
+// 1 KB reserved per block (the figure of newer architectures, so conservative on sm_75; the host asks for the carve-out, prefill.rs load_optional_kernels)
+// 32 rows x 16 tokens
+extern "C" __global__ void __launch_bounds__(128, 4) iq1s_gemm_hmma75_t16(const uint8_t *__restrict__ w, int ty, const __half *__restrict__ x, int ldx,
+                                                                         float *__restrict__ y, int M, int N, int k, int ldy) {
+  iqh_run<2, 2, 1, 2, IQH_SG, 1>(w, ty, x, ldx, y, M, N, k, ldy);
+}
+// 64 rows x 32 tokens
+extern "C" __global__ void __launch_bounds__(128, 3) iq1s_gemm_hmma75_t32(const uint8_t *__restrict__ w, int ty, const __half *__restrict__ x, int ldx,
+                                                                         float *__restrict__ y, int M, int N, int k, int ldy) {
+  iqh_run<2, 2, 2, 4, IQH_SG, 1>(w, ty, x, ldx, y, M, N, k, ldy);
+}
+// 64 rows x 64 tokens
+extern "C" __global__ void __launch_bounds__(128, 2) iq1s_gemm_hmma75_t64(const uint8_t *__restrict__ w, int ty, const __half *__restrict__ x, int ldx,
+                                                                         float *__restrict__ y, int M, int N, int k, int ldy) {
+  iqh_run<2, 2, 2, 8, IQH_SG, 1>(w, ty, x, ldx, y, M, N, k, ldy);
 }

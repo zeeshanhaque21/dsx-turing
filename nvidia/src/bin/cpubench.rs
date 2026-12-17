@@ -349,41 +349,51 @@ fn small_bench(nexp: usize, rng: &mut Rng) {
 }
 
 /// `cpubench ab`: IQ2_XXS, the original kernel forced for every T (old) against the default dispatch (new: `rows_iq2_xxs_v2`
-/// for the token counts where it is faster, the original elsewhere), alternating in this process so that both see the
+/// for the token counts where it is faster, the original elsewhere); `cpubench ab iq1s`: IQ1_S, the reference kernel
+/// `rows_iq1_s` (old) against the default dispatch (new: `rows_iq1_s_asm` for 1 to 4 tokens on Haswell/Broadwell,
+/// `rows_iq1_s_v2` otherwise). Alternating in this process so that both see the
 /// same machine (a shared box's load comes and goes; only the best of many interleaved slices is reported, as load can
 /// only slow a slice down). First one thread on CPUB_CPU with the rows in L2 for T = 1..8, then the pool of each
 /// CPUB_THREADS_LIST entry streaming 64 experts from RAM (6-expert calls, T = 1..8). CPUB_ROUNDS (default 12) slices.
 fn ab_bench(rng: &mut Rng) {
-    use dsx::cpu::qdot::set_iq2xxs_kernel;
-    use GType::Iq2Xxs;
+    use dsx::cpu::qdot::{Iq1sKernel, set_iq1s_mode, set_iq2xxs_kernel};
+    let iq1s = std::env::args().any(|a| a == "iq1s");
+    let (ty, name) = if iq1s { (GType::Iq1S, "IQ1_S") } else { (GType::Iq2Xxs, "IQ2_XXS") };
+    let force = |old: bool| {
+        if iq1s {
+            set_iq1s_mode(if old { Iq1sKernel::Reference } else { Iq1sKernel::Auto });
+        } else {
+            set_iq2xxs_kernel(if old { Some(false) } else { None });
+        }
+    };
     let rounds: usize = std::env::var("CPUB_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
     let cpu: usize = std::env::var("CPUB_CPU").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     dsx::cpu::pool::pin_to(cpu);
-    println!("IQ2_XXS in-cache, 1 thread on CPU {cpu}, 64 rows x {DIM}, best of {} interleaved slices each", 4 * rounds);
-    let rows = rand_rows(Iq2Xxs, 64, DIM, rng);
+    println!("{name} in-cache, 1 thread on CPU {cpu}, 64 rows x {DIM}, best of {} interleaved slices each", 4 * rounds);
+    let rows = rand_rows(ty, 64, DIM, rng);
     println!("{:>3} {:>10} {:>10} {:>7}", "T", "old GB/s", "new GB/s", "new/old");
     let skip_in_cache = std::env::var("CPUB_SKIP_INCACHE").is_ok_and(|v| v == "1");
     for t in (1..=8usize).filter(|_| !skip_in_cache) {
         let x: Vec<f32> = (0..t * DIM).map(|_| rng.normal()).collect();
-        let act = QAct::new(&x, t, DIM, &[Iq2Xxs]);
+        let act = QAct::new(&x, t, DIM, &[ty]);
         let mut out = vec![0f32; t * 64];
         let mut best = [0f64; 2];
         for s in 0..4 * rounds {
             let old = s % 2 == 0;
-            set_iq2xxs_kernel(if old { Some(false) } else { None });
+            force(old);
             let reps = 150;
             let t0 = Instant::now();
             for _ in 0..reps {
-                dot_rows(Iq2Xxs, &rows, DIM, &act, &mut out);
+                dot_rows(ty, &rows, DIM, &act, &mut out);
             }
             let g = (rows.len() * reps) as f64 / t0.elapsed().as_secs_f64() / 1e9;
             best[old as usize] = best[old as usize].max(g);
         }
         println!("{t:>3} {:>10.2} {:>10.2} {:>6.2}x", best[1], best[0], best[0] / best[1]);
     }
-    println!("\nIQ2_XXS streamed from RAM, 64 experts, 6-expert calls, best of {rounds} interleaved passes each");
+    println!("\n{name} streamed from RAM, 64 experts, 6-expert calls, best of {rounds} interleaved passes each");
     println!("{:>7} {:>3} {:>10} {:>10} {:>7}", "threads", "T", "old GB/s", "new GB/s", "new/old");
-    let exs = make(&[(Iq2Xxs, Iq2Xxs)], 64, rng);
+    let exs = make(&[(ty, ty)], 64, rng);
     let ew = views(&exs);
     let passes: usize = std::env::var("CPUB_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     for th in thread_list() {
@@ -394,7 +404,7 @@ fn ab_bench(rng: &mut Rng) {
             let mut best = [0f64; 2];
             for _ in 0..rounds {
                 for old in [true, false] {
-                    set_iq2xxs_kernel(if old { Some(false) } else { None });
+                    force(old);
                     let (g, _) = layer_rate(&mut moe, &ew, t, passes, rng);
                     best[old as usize] = best[old as usize].max(g);
                 }
