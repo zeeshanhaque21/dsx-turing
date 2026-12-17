@@ -1,5 +1,7 @@
 <h1 align="center">dsx</h1>
 
+<p align="center"><i>This fork targets 2x RTX 2080 Ti (sm_75) + Broadwell Xeons: see <a href="TURING.md">TURING.md</a>. Upstream: <a href="https://github.com/lxe/dsx">lxe/dsx</a>.</i></p>
+
 <p align="center"><b>DeepSeek-V4.1-Flash-1017 (552 B + 196 B Engram) on your old gaming PC</b><br>
 two RTX 3090s and 128 GB of RAM · 40+ tokens/s decode · 1,000+ tokens/s prefill measured · full routing, no expert pruning · OpenAI- and
 Anthropic-compatible API · chat in the browser, pictures, thinking levels</p>

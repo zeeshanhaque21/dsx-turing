@@ -3,3 +3,8 @@ nvidia/target/
 libqkern.so
 __pycache__/
 amd/target/
+
+# machine-specific bench/ssh drivers, raw run logs and tool caches stay local
+logs/
+scripts/
+.ruff_cache/
