@@ -5,7 +5,7 @@
 use anyhow::{Result, bail};
 use cudarc::cublas::sys as cb;
 use cudarc::driver::sys as cu;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString, c_void};
 
 pub fn check(r: cu::CUresult, what: &str) -> Result<()> {
@@ -158,6 +158,8 @@ pub struct Gpu {
     pub name: String,
     pub sms: usize,
     pub arch: u32,
+    /// max opt-in dynamic shared memory per block reported by the device (64 KiB on Turing, 99 KiB on Ampere)
+    pub smem_optin: usize,
     ctx: cu::CUcontext,
     pub stream: cu::CUstream,
     /// second stream for copies that overlap the main stream (prefill expert streaming)
@@ -166,6 +168,9 @@ pub struct Gpu {
     pub par: cu::CUstream,
     module: cu::CUmodule,
     blas: Cell<cb::cublasHandle_t>,
+    /// grow-only fp16 staging buffers for gemm_bf16 / gemm_bf16_sb on pre-SM80 GPUs (Turing has no bf16 tensor cores)
+    bf16_x: RefCell<Option<Buf>>,
+    bf16_w: RefCell<Option<Buf>>,
 }
 
 #[derive(Clone, Copy)]
@@ -203,6 +208,13 @@ impl Gpu {
             let major = attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
             let minor = attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
             let sms = attr(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
+            let smem_optin = attr(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
+                .unwrap_or(48 * 1024) as usize;
+            if std::env::var_os("DSX_DEBUG_GPU").is_some()
+                && attr(CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1).unwrap_or(1) == 0
+            {
+                eprintln!("GPU{ordinal} ({name}): CAN_USE_STREAM_MEM_OPS_V1=0 (CUDA 13+ v2 stream mem ops still active)");
+            }
             let mut stream = std::ptr::null_mut();
             check(cu::cuStreamCreate(&mut stream, cu::CUstream_flags::CU_STREAM_NON_BLOCKING as u32), "cuStreamCreate")?;
             let mut side = std::ptr::null_mut();
@@ -216,7 +228,21 @@ impl Gpu {
             };
             let mut module = std::ptr::null_mut();
             check(cu::cuModuleLoadData(&mut module, image.as_ptr() as *const c_void), "cuModuleLoadData")?;
-            Ok(Gpu { ordinal, name, sms, arch: (major * 10 + minor) as u32, ctx, stream, side, par, module, blas: Cell::new(std::ptr::null_mut()) })
+            Ok(Gpu {
+                ordinal,
+                name,
+                sms,
+                arch: (major * 10 + minor) as u32,
+                smem_optin,
+                ctx,
+                stream,
+                side,
+                par,
+                module,
+                blas: Cell::new(std::ptr::null_mut()),
+                bf16_x: RefCell::new(None),
+                bf16_w: RefCell::new(None),
+            })
         }
     }
 
@@ -230,12 +256,31 @@ impl Gpu {
         Ok(n)
     }
 
-    /// the device is pre-SM80 (SM 7.x: Volta has no cp.async; SM75 is intentionally covered by the same pre-SM80
-    /// guards — a multi-arch fatbin JIT'd onto SM75 must also pick the plain gemv): guarded-off kernels take their
-    /// plain fallback, chosen at run time. arch is major*10+minor (70, 86, 120 — not the __CUDA_ARCH__ scale of
-    /// 700/800); pre-SM80 = arch < 80.
+    /// Pre-SM80: no cp.async, no bf16 mma, no m16n8k16/k32 int8 mma.
     pub fn is_pre_sm80(&self) -> bool {
         self.arch < 80
+    }
+
+    /// Turing (sm_75) and newer: ldmatrix, fp16 mma m16n8k8, int8 mma m8n8k16.
+    pub fn has_turing_mma(&self) -> bool {
+        self.arch >= 75
+    }
+
+    /// Ampere (sm_80) and newer: native bf16 tensor cores. Pre-SM80 routes bf16 GEMMs through fp16.
+    pub fn has_bf16_tc(&self) -> bool {
+        self.arch >= 80
+    }
+
+    fn bf16_scratch_ptrs(&self, nx: usize, nw: usize) -> Result<(u64, u64)> {
+        let ensure_buf = |slot: &RefCell<Option<Buf>>, elems: usize| -> Result<u64> {
+            let need = elems.max(1) * 2;
+            let mut b = slot.borrow_mut();
+            if b.as_ref().is_none_or(|buf| buf.bytes < need) {
+                *b = Some(self.alloc(need)?);
+            }
+            Ok(b.as_ref().unwrap().ptr)
+        };
+        Ok((ensure_buf(&self.bf16_x, nx)?, ensure_buf(&self.bf16_w, nw)?))
     }
 
     /// host -> device bandwidth from pinned memory in GB/s (best of 3 copies of `stage`), which tells the link
@@ -309,6 +354,15 @@ impl Gpu {
 
     /// y[rows][ldy] (f32) = x[rows][inp] (bf16) . w[out][inp]^T (bf16), f32 accumulation
     pub fn gemm_bf16(&self, x: u64, w: u64, y: u64, rows: usize, inp: usize, out: usize, ldy: usize) -> Result<()> {
+        if !self.has_bf16_tc() {
+            // Turing has no bf16 tensor cores (cuBLAS falls back to SIMT). Convert bf16 -> f16 and run fp16 TC.
+            let (nx, nw) = (rows * inp, out * inp);
+            let (x16, w16) = self.bf16_scratch_ptrs(nx, nw)?;
+            let k = self.kernel("bf16_to_f16")?;
+            self.launch(k, ((nx as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(x), Arg::P(x16), Arg::I(nx as i32)])?;
+            self.launch(k, ((nw as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(w), Arg::P(w16), Arg::I(nw as i32)])?;
+            return self.gemm_f16(x16, w16, y, rows, inp, out, ldy);
+        }
         let h = self.blas()?;
         self.bind();
         let (alpha, beta) = (1f32, 0f32);
@@ -347,6 +401,53 @@ impl Gpu {
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_bf16_sb(&self, w_t: bool, x: u64, w: u64, y: u64, rows: usize, inp: usize, out: usize, ldx: usize, ldw: usize, ldy: usize,
                         sx: usize, sw: usize, sy: usize, batch: usize) -> Result<()> {
+        if !self.has_bf16_tc() {
+            let span_x = if batch == 0 { 0 } else { sx * (batch - 1) + rows.saturating_sub(1) * ldx + inp };
+            let (w_rows, w_cols) = if w_t { (out, inp) } else { (inp, out) };
+            let span_w = if batch == 0 { 0 } else { sw * (batch - 1) + w_rows.saturating_sub(1) * ldw + w_cols };
+            let (x16, w16) = self.bf16_scratch_ptrs(span_x, span_w)?;
+            let k = self.kernel("bf16_to_f16")?;
+            if span_x > 0 {
+                self.launch(k, ((span_x as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(x), Arg::P(x16), Arg::I(span_x as i32)])?;
+            }
+            if span_w > 0 {
+                self.launch(k, ((span_w as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(w), Arg::P(w16), Arg::I(span_w as i32)])?;
+            }
+            let h = self.blas()?;
+            self.bind();
+            let (alpha, beta) = (1f32, 0f32);
+            let st = unsafe {
+                cb::cublasGemmStridedBatchedEx(
+                    h,
+                    if w_t { cb::cublasOperation_t::CUBLAS_OP_T } else { cb::cublasOperation_t::CUBLAS_OP_N },
+                    cb::cublasOperation_t::CUBLAS_OP_N,
+                    out as i32,
+                    rows as i32,
+                    inp as i32,
+                    (&alpha as *const f32).cast(),
+                    w16 as *const c_void,
+                    cb::cudaDataType_t::CUDA_R_16F,
+                    ldw as i32,
+                    sw as i64,
+                    x16 as *const c_void,
+                    cb::cudaDataType_t::CUDA_R_16F,
+                    ldx as i32,
+                    sx as i64,
+                    (&beta as *const f32).cast(),
+                    y as *mut c_void,
+                    cb::cudaDataType_t::CUDA_R_32F,
+                    ldy as i32,
+                    sy as i64,
+                    batch as i32,
+                    cb::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    cb::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                )
+            };
+            if st != cb::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                bail!("cublasGemmStridedBatchedEx (f16): {st:?}");
+            }
+            return Ok(());
+        }
         let h = self.blas()?;
         self.bind();
         let (alpha, beta) = (1f32, 0f32);
@@ -444,6 +545,16 @@ impl Gpu {
     }
 
     pub fn set_smem(&self, k: Kernel, bytes: usize) -> Result<()> {
+        if bytes > self.smem_optin {
+            bail!(
+                "GPU{} ({}, sm_{}): requested {} B dynamic smem exceeds opt-in limit {} B",
+                self.ordinal,
+                self.name,
+                self.arch,
+                bytes,
+                self.smem_optin
+            );
+        }
         unsafe {
             check(
                 cu::cuFuncSetAttribute(
@@ -452,6 +563,20 @@ impl Gpu {
                     bytes as i32,
                 ),
                 "cuFuncSetAttribute",
+            )
+        }
+    }
+
+    /// Request a preferred shared-memory vs L1 carveout percentage (e.g. 100 for 64 KiB smem on Turing).
+    pub fn set_smem_carveout(&self, k: Kernel, pct: i32) -> Result<()> {
+        unsafe {
+            check(
+                cu::cuFuncSetAttribute(
+                    k.0,
+                    cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    pct,
+                ),
+                "cuFuncSetAttribute(carveout)",
             )
         }
     }

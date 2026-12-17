@@ -1,0 +1,403 @@
+//! Continuous-batching scheduler primitives for CPU-offloaded MoE (2x RTX 2080 Ti + Broadwell DDR4).
+//!
+//! Two hard constraints govern multi-stream serving on a DDR4 host:
+//! 1. **DRAM-byte decode budget (`DramBudgetAdmission`)**: dense weights are read once per step regardless of batch
+//!    size, so a token budget (e.g. 4096) makes sense for prefill, NOT for CPU-offloaded decode. Every active stream
+//!    adds CPU-resident routed expert reads; beyond ~60% of host DDR4 bandwidth, per-step latency climbs past the
+//!    interactive SLO and 4-8 streams collapse. `DramBudgetAdmission` tracks an EMA of per-token CPU picks and expert
+//!    reuse across active slots, admitting a new slot only when the predicted step DRAM bytes fit inside
+//!    `slo_ms * bw_frac * dram_gbs`.
+//! 2. **Strict D/P non-overlap (`DpTimeSlicer`)**: a prefill chunk (`P-step`) streams 18-24 GB/s of experts over PCIe
+//!    and a decode step (`D-step`) pulls 25-36 GB/s of CPU experts from DRAM. Overlapping them collapses both; instead
+//!    `DpTimeSlicer` alternates non-overlapping D and P quanta with a configurable duty cycle (default 50%: after a
+//!    P-step of `t_p` ms, run D-steps for at least `t_p` ms before the next P-step) and orders active slots by
+//!    `prefix_family_id` to maximize cross-stream expert reuse `rho`.
+
+/// Default interactive decode SLO per step (ms).
+pub const DEFAULT_SLO_MS: f64 = 120.0;
+/// Measured Broadwell 4-channel DDR4 streaming ceiling (GB/s, `Q8_0` 16T measured 47.8 GB/s; peak ~55 GB/s).
+pub const DEFAULT_DRAM_GBS: f64 = 50.0;
+/// Fraction of host DRAM bandwidth reserved for CPU expert reads during a D-step (rest = adaptive swaps + OS + Engram).
+pub const DEFAULT_DRAM_FRAC: f64 = 0.60;
+
+/// Broadwell AVX2 multi-token CPU kernel cost multiplier `cost(nt)` relative to `nt = 1`,
+/// measured via `cpubench t16` on Xeon E5-2698 v4 (16 physical cores):
+/// nt=1: 1.00, nt=2: 1.14, nt=4: 1.54, nt=8: 2.24, nt=16: 4.44.
+pub fn broadwell_nt_cost(nt: f64) -> f64 {
+    const XS: [f64; 5] = [1.0, 2.0, 4.0, 8.0, 16.0];
+    const YS: [f64; 5] = [1.0, 1.14, 1.54, 2.24, 4.44];
+    if nt <= 1.0 {
+        return 1.0;
+    }
+    for i in 0..XS.len() - 1 {
+        if nt <= XS[i + 1] {
+            let t = (nt - XS[i]) / (XS[i + 1] - XS[i]);
+            return YS[i] + t * (YS[i + 1] - YS[i]);
+        }
+    }
+    YS[4] * (nt / XS[4])
+}
+
+/// Configuration for the DRAM-budget admission controller.
+#[derive(Clone, Debug)]
+pub struct DramBudgetConfig {
+    /// Maximum active decode slots (`<= 8` to match `handoff::MAXT`).
+    pub max_slots: usize,
+    /// Target per-D-step latency budget in milliseconds.
+    pub slo_ms: f64,
+    /// Effective host DRAM streaming bandwidth in GB/s.
+    pub dram_gbs: f64,
+    /// Fraction of DRAM bandwidth budget usable for CPU experts in a single D-step.
+    pub bw_frac: f64,
+    /// Mean serialized bytes of one routed expert (gate+up+down), e.g. ~8.8 MB for T16, ~7.6 MB for Maya-XS, ~11.4 MB for IQ2_XS.
+    pub expert_bytes: f64,
+    /// Number of MoE layers (40 on DeepSeek-V4.1-Flash).
+    pub n_layers: usize,
+    /// EMA smoothing factor for observed CPU picks per token and cross-stream reuse.
+    pub ema_alpha: f64,
+}
+
+impl Default for DramBudgetConfig {
+    fn default() -> Self {
+        Self {
+            max_slots: 8,
+            slo_ms: DEFAULT_SLO_MS,
+            dram_gbs: DEFAULT_DRAM_GBS,
+            bw_frac: DEFAULT_DRAM_FRAC,
+            expert_bytes: 9_200_000.0,
+            n_layers: 40,
+            ema_alpha: 0.15,
+        }
+    }
+}
+
+/// Online DRAM-byte admission controller for `BatchEngine::has_room()`.
+#[derive(Clone, Debug)]
+pub struct DramBudgetAdmission {
+    cfg: DramBudgetConfig,
+    /// EMA of CPU-executed expert picks per token per layer (range 0..=6; initial prior ~1.5).
+    ema_cpu_picks_per_tok_layer: f64,
+    /// EMA of cross-stream expert overlap `rho` in `[0.0, 0.95]` (initial prior 0.10).
+    ema_rho: f64,
+    /// EMA of cache dilution exponent `gamma` (`p_cpu(B)` scales as `B^gamma`, prior 0.25).
+    ema_gamma: f64,
+    /// Total D-step observations recorded.
+    observations: u64,
+}
+
+impl DramBudgetAdmission {
+    pub fn new(cfg: DramBudgetConfig) -> Self {
+        Self {
+            cfg,
+            ema_cpu_picks_per_tok_layer: 1.5,
+            ema_rho: 0.10,
+            ema_gamma: 0.25,
+            observations: 0,
+        }
+    }
+
+    /// Maximum effective CPU bytes allowed in one D-step under the configured SLO and DRAM ceiling.
+    /// `slo_ms * 1e-3 * (dram_gbs * 1e9) * bw_frac = slo_ms * dram_gbs * bw_frac * 1e6`.
+    pub fn step_byte_budget(&self) -> f64 {
+        (self.cfg.slo_ms * self.cfg.dram_gbs * self.cfg.bw_frac * 1e6).max(1.0)
+    }
+
+    /// Predict effective CPU DRAM bytes for a D-step of `b` concurrent decode streams.
+    ///
+    /// Uses the Audit-2 multi-token model:
+    /// - `nbar = 1 + (b - 1) * rho` = average tokens sharing each unique CPU expert;
+    /// - `u_per_layer = (b * picks_per_tok_layer * dilution) / nbar`;
+    /// - effective bytes scale by `broadwell_nt_cost(nbar)` per unique expert read.
+    pub fn predict_step_bytes(&self, b: usize) -> f64 {
+        if b == 0 {
+            return 0.0;
+        }
+        let bf = b as f64;
+        let nbar = (1.0 + (bf - 1.0) * self.ema_rho.clamp(0.0, 0.95)).max(1.0);
+        // Mild hit-rate dilution as more unrelated streams share the adaptive GPU cache.
+        let dilution = bf.powf(self.ema_gamma.clamp(0.0, 0.5)).min(2.0);
+        let picks = (self.ema_cpu_picks_per_tok_layer * dilution).min(6.0);
+        let unique_per_layer = (bf * picks) / nbar;
+        let cost_mult = broadwell_nt_cost(nbar);
+        unique_per_layer * (self.cfg.n_layers as f64) * self.cfg.expert_bytes * cost_mult
+    }
+
+    /// Whether a new stream can be admitted given `active_slots` currently running streams.
+    /// Always admits `b == 1` (so the engine can never deadlock with 0 active streams) when `max_slots >= 1`.
+    pub fn can_admit(&self, active_slots: usize) -> bool {
+        if active_slots >= self.cfg.max_slots {
+            return false;
+        }
+        if active_slots == 0 {
+            return true;
+        }
+        self.predict_step_bytes(active_slots + 1) <= self.step_byte_budget()
+    }
+
+    /// Highest batch size `B <= max_slots` that fits inside the current DRAM byte budget (always >= 1 if `max_slots >= 1`).
+    pub fn max_admissible_batch(&self) -> usize {
+        if self.cfg.max_slots == 0 {
+            return 0;
+        }
+        let mut best = 1;
+        for b in 2..=self.cfg.max_slots {
+            if self.predict_step_bytes(b) <= self.step_byte_budget() {
+                best = b;
+            } else {
+                break;
+            }
+        }
+        best
+    }
+
+    /// Update the predictor after observing a real D-step of `b` tokens across all layers:
+    /// - `total_cpu_picks`: total `(token, expert)` pairs sent to CPU across all layers in the step.
+    /// - `unique_cpu_experts`: sum across layers of distinct CPU experts executed in the step.
+    pub fn observe_step(&mut self, b: usize, total_cpu_picks: usize, unique_cpu_experts: usize) {
+        if b == 0 || self.cfg.n_layers == 0 {
+            return;
+        }
+        let a = if self.observations == 0 { 1.0 } else { self.cfg.ema_alpha };
+        let picks_per_tok_layer = (total_cpu_picks as f64) / ((b * self.cfg.n_layers) as f64);
+        self.ema_cpu_picks_per_tok_layer = (1.0 - a) * self.ema_cpu_picks_per_tok_layer + a * picks_per_tok_layer.clamp(0.0, 6.0);
+        if b > 1 && unique_cpu_experts > 0 && total_cpu_picks >= unique_cpu_experts {
+            let nbar_obs = (total_cpu_picks as f64) / (unique_cpu_experts as f64);
+            let rho_obs = ((nbar_obs - 1.0) / ((b - 1) as f64)).clamp(0.0, 0.95);
+            self.ema_rho = (1.0 - a) * self.ema_rho + a * rho_obs;
+        }
+        self.observations += 1;
+    }
+
+    pub fn ema_cpu_picks_per_tok_layer(&self) -> f64 {
+        self.ema_cpu_picks_per_tok_layer
+    }
+
+    pub fn ema_rho(&self) -> f64 {
+        self.ema_rho
+    }
+}
+
+/// Decision returned by [`DpTimeSlicer::next_action`]: never overlaps D and P.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepKind {
+    Idle,
+    Decode,
+    Prefill,
+}
+
+/// Strictly non-overlapping D-step / P-step time-slicer with duty-cycle accounting.
+///
+/// After a P-step takes `t_p` ms, `decode_debt_ms` grows by `t_p * (1 - p_duty) / p_duty`.
+/// While `decode_debt_ms > 0` and at least one decode slot is ready, the slicer forces D-steps so long
+/// prompt prefills cannot starve active interactive streams.
+#[derive(Clone, Debug)]
+pub struct DpTimeSlicer {
+    /// Target fraction of wall time allowed for P-steps when decode work is also queued (default 0.50).
+    p_duty: f64,
+    /// Remaining decode time debt (ms) owed before the next P-step may run when decode slots are ready.
+    decode_debt_ms: f64,
+    /// Maximum debt cap (ms) so one huge prefill doesn't starve new arrivals forever.
+    max_debt_ms: f64,
+    /// Whether a step is currently in flight (debug invariant for strict non-overlap).
+    in_flight: Option<StepKind>,
+    pub d_steps: u64,
+    pub p_steps: u64,
+    pub d_total_ms: f64,
+    pub p_total_ms: f64,
+}
+
+impl DpTimeSlicer {
+    /// `p_duty` in `(0.05, 0.95]` (default `0.50`: equal wall-time budget for D and P under contention).
+    pub fn new(p_duty: f64, max_debt_ms: f64) -> Self {
+        Self {
+            p_duty: p_duty.clamp(0.05, 0.95),
+            decode_debt_ms: 0.0,
+            max_debt_ms: max_debt_ms.max(1.0),
+            in_flight: None,
+            d_steps: 0,
+            p_steps: 0,
+            d_total_ms: 0.0,
+            p_total_ms: 0.0,
+        }
+    }
+
+    /// Choose the next strictly non-overlapping step.
+    /// Returns `StepKind::Idle` if another step is still marked in-flight (safety guard) or neither queue has work.
+    pub fn next_action(&mut self, has_decode: bool, has_prefill: bool) -> StepKind {
+        if self.in_flight.is_some() {
+            return StepKind::Idle;
+        }
+        let kind = match (has_decode, has_prefill) {
+            (false, false) => StepKind::Idle,
+            (true, false) => StepKind::Decode,
+            (false, true) => StepKind::Prefill,
+            (true, true) => {
+                if self.decode_debt_ms > 0.0 {
+                    StepKind::Decode
+                } else {
+                    StepKind::Prefill
+                }
+            }
+        };
+        if kind != StepKind::Idle {
+            self.in_flight = Some(kind);
+        }
+        kind
+    }
+
+    /// Mark the active D-step finished with wall duration `ms`.
+    pub fn finish_decode(&mut self, ms: f64) {
+        debug_assert_eq!(self.in_flight, Some(StepKind::Decode));
+        self.in_flight = None;
+        let ms = ms.max(0.0);
+        self.d_steps += 1;
+        self.d_total_ms += ms;
+        self.decode_debt_ms = (self.decode_debt_ms - ms).max(0.0);
+    }
+
+    /// Mark the active P-step finished with wall duration `ms`.
+    pub fn finish_prefill(&mut self, ms: f64) {
+        debug_assert_eq!(self.in_flight, Some(StepKind::Prefill));
+        self.in_flight = None;
+        let ms = ms.max(0.0);
+        self.p_steps += 1;
+        self.p_total_ms += ms;
+        let debt_add = ms * ((1.0 - self.p_duty) / self.p_duty);
+        self.decode_debt_ms = (self.decode_debt_ms + debt_add).min(self.max_debt_ms);
+    }
+
+    pub fn decode_debt_ms(&self) -> f64 {
+        self.decode_debt_ms
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.in_flight.is_some()
+    }
+}
+
+/// Candidate slot descriptor for prefix-family cohort ordering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CohortCandidate {
+    pub slot: usize,
+    pub prefix_family_id: u64,
+    /// Age (steps waited since last decode) to prevent starvation.
+    pub wait_age: u32,
+}
+
+/// Select up to `cap` slots to step together in one D-step, grouping slots with the same `prefix_family_id`
+/// together so their CPU-resident expert picks overlap (`rho` rises), while honoring starvation protection
+/// (`max_wait_age`: any slot waiting >= `max_wait_age` steps is always selected first).
+pub fn select_cohort(candidates: &[CohortCandidate], cap: usize, max_wait_age: u32) -> Vec<usize> {
+    if candidates.is_empty() || cap == 0 {
+        return Vec::new();
+    }
+    if candidates.len() <= cap {
+        let mut out: Vec<CohortCandidate> = candidates.to_vec();
+        out.sort_by_key(|c| (c.prefix_family_id, c.slot));
+        return out.into_iter().map(|c| c.slot).collect();
+    }
+    // Count family sizes so larger shared-prefix cohorts are preferred.
+    let mut fam_counts: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for c in candidates {
+        *fam_counts.entry(c.prefix_family_id).or_insert(0) += 1;
+    }
+    let mut ranked: Vec<CohortCandidate> = candidates.to_vec();
+    ranked.sort_by(|a, b| {
+        let a_starved = a.wait_age >= max_wait_age;
+        let b_starved = b.wait_age >= max_wait_age;
+        b_starved
+            .cmp(&a_starved)
+            .then_with(|| fam_counts[&b.prefix_family_id].cmp(&fam_counts[&a.prefix_family_id]))
+            .then_with(|| a.prefix_family_id.cmp(&b.prefix_family_id))
+            .then_with(|| b.wait_age.cmp(&a.wait_age))
+            .then_with(|| a.slot.cmp(&b.slot))
+    });
+    ranked.into_iter().take(cap).map(|c| c.slot).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broadwell_cost_curve_is_monotone_and_sublinear_per_token() {
+        let c1 = broadwell_nt_cost(1.0);
+        let c2 = broadwell_nt_cost(2.0);
+        let c4 = broadwell_nt_cost(4.0);
+        let c8 = broadwell_nt_cost(8.0);
+        assert!((c1 - 1.0).abs() < 1e-9);
+        assert!(c1 < c2 && c2 < c4 && c4 < c8);
+        assert!(c8 / 8.0 < c4 / 4.0 && c4 / 4.0 < c2 / 2.0 && c2 / 2.0 < c1);
+    }
+
+    #[test]
+    fn dram_budget_admits_within_slo_and_rejects_saturation() {
+        let cfg = DramBudgetConfig {
+            max_slots: 8,
+            slo_ms: 120.0,
+            dram_gbs: 55.0,
+            bw_frac: 0.60,
+            expert_bytes: 9_200_000.0,
+            n_layers: 40,
+            ema_alpha: 0.25,
+        };
+        let mut adm = DramBudgetAdmission::new(cfg);
+        // Budget = 120 * 55 * 0.60 * 1e6 = 3.96 GB/step.
+        assert!((adm.step_byte_budget() - 3.96e9).abs() < 1e3);
+        // At 1.5 CPU picks/tok/layer, B=1..4 must be admissible.
+        for active in 0..4 {
+            assert!(adm.can_admit(active), "should admit active={active}");
+        }
+        // Now push CPU picks up to heavy cold-miss regime (4.5 picks/tok/layer, rho=0.02):
+        // B=1 is still admitted (no deadlock), but large batches must be rejected before DDR4 saturates.
+        for _ in 0..20 {
+            adm.observe_step(4, 4 * 40 * 5, 4 * 40 * 5); // zero overlap, 5 CPU picks/tok/layer
+        }
+        assert!(adm.can_admit(0), "B=1 must always be admitted");
+        assert!(!adm.can_admit(3), "B=4 under 5 cold CPU picks/layer must be rejected");
+        assert!(adm.max_admissible_batch() < 4);
+    }
+
+    #[test]
+    fn dp_time_slicer_enforces_non_overlap_and_duty_cycle() {
+        let mut s = DpTimeSlicer::new(0.50, 30_000.0);
+        // With both decode and prefill ready and zero debt, P-step starts.
+        assert_eq!(s.next_action(true, true), StepKind::Prefill);
+        assert!(s.is_busy());
+        // Calling next_action while in flight must return Idle (strict non-overlap).
+        assert_eq!(s.next_action(true, true), StepKind::Idle);
+        // P-step takes 8000 ms -> owes 8000 ms of D-steps at 50% duty.
+        s.finish_prefill(8000.0);
+        assert!((s.decode_debt_ms() - 8000.0).abs() < 1e-6);
+
+        // Must run D-steps until 8000 ms of decode has elapsed.
+        for _ in 0..80 {
+            assert_eq!(s.next_action(true, true), StepKind::Decode);
+            s.finish_decode(100.0);
+        }
+        assert!(s.decode_debt_ms() <= 1e-6);
+        // Debt repaid -> next P-step is permitted again.
+        assert_eq!(s.next_action(true, true), StepKind::Prefill);
+        s.finish_prefill(1000.0);
+        // If no decode streams are active, P-step may continue immediately even with debt.
+        assert_eq!(s.next_action(false, true), StepKind::Prefill);
+        s.finish_prefill(1000.0);
+    }
+
+    #[test]
+    fn cohort_selection_groups_shared_prefix_and_prevents_starvation() {
+        let cands = vec![
+            CohortCandidate { slot: 0, prefix_family_id: 1, wait_age: 0 },
+            CohortCandidate { slot: 1, prefix_family_id: 2, wait_age: 0 },
+            CohortCandidate { slot: 2, prefix_family_id: 1, wait_age: 0 },
+            CohortCandidate { slot: 3, prefix_family_id: 1, wait_age: 0 },
+            CohortCandidate { slot: 4, prefix_family_id: 3, wait_age: 10 }, // starved!
+        ];
+        let picked = select_cohort(&cands, 4, 8);
+        assert_eq!(picked.len(), 4);
+        // Starved slot 4 MUST be picked, plus all three members of family 1 (slots 0, 2, 3).
+        assert!(picked.contains(&4));
+        assert!(picked.contains(&0) && picked.contains(&2) && picked.contains(&3));
+        assert!(!picked.contains(&1));
+    }
+}

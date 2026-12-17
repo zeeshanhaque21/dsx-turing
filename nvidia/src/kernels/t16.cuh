@@ -274,7 +274,9 @@ extern "C" __global__ void t16d_prep(const float *__restrict__ x, int xpp, const
   const int lane = threadIdx.x & 31, wg = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, groups = k / 256;
   if (wg >= T * K * groups) return;
   const int j = wg / groups, gr = wg % groups;
-  const ExpSlot s = tab[layer * E + sel[j]];
+  const int e = sel[j];
+  if (e < 0 || e >= E) return;  // dropped slot (verify_route_mask: idx -1) or bad route: no expert, as if not resident
+  const ExpSlot s = tab[layer * E + e];
   if (s.gate == ~0ull) return;
   const __half *suh = (const __half *)(t16_mat(s, base, role) + t16_trellis_bytes(k2, k, n));
   const float *xr = x + (size_t)(xpp ? j : j / K) * k;
@@ -354,7 +356,9 @@ __device__ __forceinline__ void t16d_gemv_k(const uint4 *__restrict__ xp, const 
   const int nbs = n / 16, groups = k / 256, pairs = nbs / 2, picks = T * K;
   if (warp >= picks * pairs * S) return;
   const int s = warp / (picks * pairs), r = warp % (picks * pairs), j = r / pairs, nb = 2 * (r % pairs) + lane / 16, c = lane % 16;
-  const ExpSlot sl = tab[layer * E + sel[j]];
+  const int e = sel[j];
+  if (e < 0 || e >= E) return;  // dropped slot (verify_route_mask: idx -1) or bad route: no expert, as if not resident
+  const ExpSlot sl = tab[layer * E + e];
   if (sl.gate == ~0ull) return;
   const int g0 = groups * s / S, g1 = groups * (s + 1) / S;
   constexpr int WT = 4 * K2, NB = 32 * WT;
@@ -419,7 +423,80 @@ __device__ __forceinline__ void t16d_gemv_k(const uint4 *__restrict__ xp, const 
   }
   part[((size_t)s * picks + j) * n + 16 * nb + c] = f;
 }
-#endif  // __CUDA_ARCH__ >= 800
+#elif defined(DSX_TURING)
+// Turing (sm_75): register-staged double-buffered T16 decode GEMV (no cp.async, same arithmetic order, bit-identical).
+template <int K2>
+__device__ __forceinline__ void t16d_gemv_k75(const uint4 *__restrict__ xp, const float *__restrict__ xd, const int *__restrict__ xs,
+                                              const int *__restrict__ sel, const ExpSlot *__restrict__ tab, const unsigned char *__restrict__ base,
+                                              int layer, int E, int K, int T, int role, int k, int n, int S, float *__restrict__ part) {
+  const int lane = threadIdx.x & 31, warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int nbs = n / 16, groups = k / 256, pairs = nbs / 2, picks = T * K;
+  if (warp >= picks * pairs * S) return;
+  const int s = warp / (picks * pairs), r = warp % (picks * pairs), j = r / pairs, nb = 2 * (r % pairs) + lane / 16, c = lane % 16;
+  const int e = sel[j];
+  if (e < 0 || e >= E) return;  // dropped slot (verify_route_mask: idx -1) or bad route: no expert, as if not resident
+  const ExpSlot sl = tab[layer * E + e];
+  if (sl.gate == ~0ull) return;
+  const int g0 = groups * s / S, g1 = groups * (s + 1) / S;
+  constexpr int WT = 4 * K2, NB = 32 * WT;
+  const int e15 = t16_hend(K2, 16 * c + 15) + NB, hw = (e15 - 1) / 32;
+  const int i2 = hw % WT, i1 = (hw - 1) % WT, i0 = (hw - 2) % WT, sh = (hw + 1) * 32 - e15;
+  const uint32_t step = (uint32_t)nbs * WT;
+  const uint4 *xe = xp + (size_t)j * (k / 8) + 2 * 16 * g0;
+  constexpr int TW = 2 * WT, CH = TW / 4;
+  __shared__ __align__(16) uint32_t sm[4][2][16 * TW];
+  __shared__ __align__(16) uint4 smx[4][2][32];
+  uint32_t(*const buf)[16 * TW] = sm[(threadIdx.x >> 5) & 3];
+  uint4(*const xbuf)[32] = smx[(threadIdx.x >> 5) & 3];
+  const uint32_t *tw = (const uint32_t *)t16_mat(sl, base, role) + ((size_t)16 * g0 * nbs + (nb & ~1)) * WT;
+  constexpr int NQ = 16 * CH / 32;
+  static_assert(16 * CH % 32 == 0, "chunks per group must split evenly over the warp");
+  uint32_t goff[NQ], soff[NQ];
+#pragma unroll
+  for (int q = 0; q < NQ; q++) {
+    const int c16 = lane + 32 * q, row = c16 / CH, ch = c16 % CH;
+    goff[q] = row * step + 4 * ch, soff[q] = 4 * (row * TW + 4 * ch);
+  }
+  uint4 rg[NQ], rx;
+  auto fetch = [&](int gr) {
+    const uint32_t *src = tw + (size_t)(gr - g0) * 16 * step;
+#pragma unroll
+    for (int q = 0; q < NQ; q++) rg[q] = __ldcg((const uint4 *)(src + goff[q]));
+    rx = __ldg(xe + 2 * 16 * (gr - g0) + lane);
+  };
+  auto spill = [&](int bi) {
+#pragma unroll
+    for (int q = 0; q < NQ; q++) *(uint4 *)(&buf[bi][soff[q] >> 2]) = rg[q];
+    xbuf[bi][lane] = rx;
+  };
+  if (g0 < g1) {
+    fetch(g0);
+    spill(0);
+    __syncwarp();
+  }
+  const int lo = (lane / 16) * WT;
+  float f = 0.f;
+  for (int gr = g0, bi = 0; gr < g1; gr++, bi ^= 1) {
+    if (gr + 1 < g1) fetch(gr + 1);
+    int ac[4] = {0, 0, 0, 0};
+#pragma unroll 4
+    for (int i = 0; i < 16; i++) {
+      uint32_t p[16];
+      const uint32_t *w = &buf[bi][i * TW + lo];
+      t16_prod16w<K2>(w[i0], w[i1], w[i2], sh, p);
+      const uint4 xa = xbuf[bi][2 * i], xb = xbuf[bi][2 * i + 1];
+      const uint32_t xw[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+      for (int q = 0; q < 8; q++) ac[q & 3] = t16_dp4a(__byte_perm(p[2 * q], p[2 * q + 1], 0x5410), (int)xw[q], ac[q & 3]);
+    }
+    const int acc = (ac[0] + ac[1]) + (ac[2] + ac[3]);
+    f += __ldg(xd + (size_t)j * groups + gr) * (0.009567260742f * (float)acc - 2.4375f * (float)__ldg(xs + (size_t)j * groups + gr));
+    if (gr + 1 < g1) spill(bi ^ 1);
+    __syncwarp();
+  }
+  part[((size_t)s * picks + j) * n + 16 * nb + c] = f;
+}
+#endif  // __CUDA_ARCH__ >= 800 / DSX_TURING
 // DSX_T16_GEMV=0: the kernel before the cp.async staging (for A/Bs; same launch, same output bits).
 // part [S][T K][n]: split s of k's 256-groups. One warp per (pick, pair of tile columns, split); block 128.
 template <int K2>
@@ -430,7 +507,9 @@ __device__ __forceinline__ void t16d_gemv0_k(const uint4 *__restrict__ xp, const
   const int nbs = n / 16, groups = k / 256, pairs = nbs / 2, picks = T * K;
   if (warp >= picks * pairs * S) return;
   const int s = warp / (picks * pairs), r = warp % (picks * pairs), j = r / pairs, nb = 2 * (r % pairs) + lane / 16, c = lane % 16;
-  const ExpSlot sl = tab[layer * E + sel[j]];
+  const int e = sel[j];
+  if (e < 0 || e >= E) return;  // dropped slot (verify_route_mask: idx -1) or bad route: no expert, as if not resident
+  const ExpSlot sl = tab[layer * E + e];
   if (sl.gate == ~0ull) return;
   const int g0 = groups * s / S, g1 = groups * (s + 1) / S;
   constexpr int WT = 4 * K2, NB = 32 * WT;
@@ -474,6 +553,13 @@ T16D_GEMV0(5)
                                                                    int K, int T, int role, int k, int n, int S, float *part) {          \
     t16d_gemv_k<K2>(xp, xd, xs, sel, tab, base, layer, E, K, T, role, k, n, S, part);                                                  \
   }
+#elif defined(DSX_TURING)
+#define T16D_GEMV(K2)                                                                                                                   \
+  extern "C" __global__ void __launch_bounds__(128) t16d_gemv_##K2(const uint4 *xp, const float *xd, const int *xs, const int *sel,   \
+                                                                   const ExpSlot *tab, const unsigned char *base, int layer, int E,     \
+                                                                   int K, int T, int role, int k, int n, int S, float *part) {          \
+    t16d_gemv_k75<K2>(xp, xd, xs, sel, tab, base, layer, E, K, T, role, k, n, S, part);                                                \
+  }
 #else
 #define T16D_GEMV(K2)                                                                                                                   \
   extern "C" __global__ void __launch_bounds__(128) t16d_gemv_##K2(const uint4 *xp, const float *xd, const int *xs, const int *sel,   \
@@ -494,7 +580,9 @@ extern "C" __global__ void t16d_post_gu(const float *__restrict__ pg, const floa
   const int lane = threadIdx.x & 31, wb = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, nblk = n / 128, picks = T * K;
   if (wb >= picks * nblk) return;
   const int j = wb / nblk, b = wb % nblk, i = 128 * b + 4 * lane;
-  const ExpSlot s = tab[layer * E + sel[j]];
+  const int e = sel[j];
+  if (e < 0 || e >= E) return;  // dropped slot (verify_route_mask: idx -1) or bad route: no expert, as if not resident
+  const ExpSlot s = tab[layer * E + e];
   if (s.gate == ~0ull) return;
   const size_t svo = t16_trellis_bytes(k2, k, n) + 2 * (size_t)k;
   const __half *svg = (const __half *)(base + s.gate + svo), *svu = (const __half *)(base + s.up + svo);
@@ -524,7 +612,9 @@ extern "C" __global__ void t16d_post_down(const float *__restrict__ pd, int S, c
   float o[4] = {0, 0, 0, 0};
   for (int kk = 0; kk < K; kk++) {
     const int j = t * K + kk;
-    const ExpSlot s = tab[layer * E + sel[j]];
+    const int e = sel[j];
+    if (e < 0 || e >= E) continue;  // dropped slot (verify_route_mask: idx -1) or bad route: contributes nothing
+    const ExpSlot s = tab[layer * E + e];
     if (s.gate == ~0ull) continue;
     float v[4] = {0, 0, 0, 0};
     for (int q = 0; q < S; q++)

@@ -8,10 +8,13 @@ use crate::model::{Mat, Model, dot, matvec};
 use crate::numerics::{round_bf16, silu};
 use anyhow::{Context, Result, bail};
 
+mod batch;
 mod dspark;
 mod looped;
 mod prefill;
+mod tp2;
 mod vision;
+pub use batch::{BatchScratch, KvSlot};
 pub use dspark::DsparkGpu;
 pub use vision::{VisionWeights, encode_image};
 pub use prefill::PrefillBufs;
@@ -218,11 +221,18 @@ pub struct GpuModel<'m> {
     qb_rope: bool,
     /// one token: the sublayers' closing hc_post inside o_b's GEMV and combine_post (DSX_FUSE4=1; off by default)
     fuse4: bool,
+    /// Turing sm_75: 16-row 3-blocks/SM split-K attention (DSX_ATTN_TILE75=0 disables)
+    attn_tile75: bool,
+    /// Turing sm_75: m8n8k16 INT8 tensor-core Q8_0 GEMM for 2 <= T <= 8 (DSX_IMMA_Q8=0 disables; DSX_IMMA_Q8_T1=1 also enables T=1)
+    imma_q8: bool,
+    imma_q8_t1: bool,
     post_attn_done: bool,
     post_ffn_done: bool,
     warned_nan: bool,
     /// DSX_ENGRAM_PERSIST=1: persistent threads gather the rows into eng_host (declared first: dropped before it)
     eng_gather: Option<crate::engram_gather::EngramGather>,
+    /// DSX_DENSE_TP2=1: Hybrid Dense-TP2 (attention + shared expert split across GPU0 and GPU1)
+    tp2: Option<tp2::Tp2State>,
     /// pinned staging for this token's Engram rows ([engram layer][rows][dim] f32)
     eng_host: crate::gpu::HostBuf,
     /// DSX_ROUTE_BIAS=x: per-layer selection bonus x for GPU-resident experts ([layers][E] f32), off by default
@@ -230,6 +240,16 @@ pub struct GpuModel<'m> {
     pub pb: Option<PrefillBufs>,
     /// > 0 while a verify pass runs: prefill's experts go through the decode handoff
     verify_t: usize,
+    /// DSX_VERIFY_TAIL=1: verify passes (t > 1) drop singleton CPU tail picks well below their row's best
+    /// (verify_route_mask); row 0, the guaranteed token, is never pruned. Off by default.
+    verify_tail: bool,
+    /// DSX_VERIFY_TAIL_THR: a slot goes when its weight is below thr * its row's rank-0 weight (default 0.15)
+    verify_tail_thr: f32,
+    /// DSX_VERIFY_TAIL_MIN_RK: lowest rank that may be dropped (default 2; the kernel clamps it to >= 1)
+    verify_tail_min_rk: i32,
+    /// [layer][expert] u8, 1 = resident on the main GPU or an aux GPU (never pruned), 0 = the CPU computes it;
+    /// Some exactly when verify_tail
+    res_mask: Option<Buf>,
     /// speculative verify passes: the state before the pass (rewound for rejected tokens) and each ratio-2 compressor
     /// layer's per-token kv / score rows from the pass ([layer][2][MAXT][hd] f32), for the carried half pair
     vsnap: Option<Snapshot>,
@@ -344,6 +364,9 @@ pub const KERNELS: &[&str] = &[
     "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_fp8b32_o", "gemv_fp4", "dsp_argmax_add", "gemv_fp4_sel", "dsp_moe_sum", "dsp_gather_bf16", "dsp_count", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "dequant_f16", "dequant_f16_iq8", "dequant_t16_f16", "t16_pre", "t16_post", "to_f16", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "hc_dots", "hc_dots_t", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "dequant_q6p_f16", "gemv_q5p", "dequant_q5p_f16", "gemv_q6g4", "gemv_q6g8", "gemv_q6s8", "gemv_q5p4",
     "fwht_rows_f16", "hc_reduce_finish", "kv_norm_rope_store", "add_noise_rows", "hc_add_post", "hc_pre_norm", "router_publish", "gemv_q8r1", "gemv_bf16_sk1", "gemv_f16_sk1", "gemv_q8r_sk1", "combine_post", "gemv_q8g_bf", "gemv_q8r_gu", "sparse_attn_merge_rf", "gemv_q8r1_rope", "gemv_q8r1_post", "vit_rmsnorm", "vit_bias_add", "vit_rope_split", "vit_softmax", "vit_heads_merge", "vit_swiglu", "vit_unfold3", "vit_gelu_bias", "vit_to_bf16",
     "lora_down", "lora_up", "loop_entry_z", "loop_entry_out", "loop_cd",
+    "sparse_attn_tile75", "gemv_q8_imma75", "quant_act_q8_75", "verify_route_mask", "dsp_cut_len",
+    "gemv_q5g4", "gemv_q5g4_1", "gemv_q5s8", "gemv_q5s8_1",
+    "gemv_q8r1_col", "gemv_q6g4_1_col", "gemv_q5g4_1_col", "tp2_publish", "tp2_fetch", "add_inplace_vol",
 ];
 
 fn f32buf(g: &Gpu, v: &[f32]) -> Result<Buf> {
@@ -377,6 +400,10 @@ impl<'m> GpuModel<'m> {
         let mut k = HashMap::new();
         for &n in KERNELS {
             k.insert(n, g.kernel(n)?);
+        }
+        if g.arch == 75 {
+            g.bind();
+            let _ = g.set_smem_carveout(k["sparse_attn_tile75"], 100);
         }
         prefill::load_optional_kernels(&g, &mut k)?;
         let c = &m.cfg;
@@ -562,14 +589,22 @@ impl<'m> GpuModel<'m> {
             qb_rope: std::env::var("DSX_QB_ROPE").is_ok_and(|v| v == "1"),
             // window 34: 36.05 -> 36.03 tok/s teacher-forced (no gain): opt-in
             fuse4: std::env::var("DSX_FUSE4").is_ok_and(|v| v == "1"),
+            attn_tile75: g.arch == 75 && std::env::var("DSX_ATTN_TILE75").map_or(true, |v| v != "0"),
+            imma_q8: g.arch == 75 && std::env::var("DSX_IMMA_Q8").map_or(true, |v| v != "0"),
+            imma_q8_t1: g.arch == 75 && std::env::var("DSX_IMMA_Q8_T1").is_ok_and(|v| v == "1"),
             post_attn_done: false,
             post_ffn_done: false,
             warned_nan: false,
             eng_gather: None,
+            tp2: None,
             eng_host: crate::gpu::HostBuf::new(4 << 20)?,
             bonus: None,
             pb: None,
             verify_t: 0,
+            verify_tail: std::env::var("DSX_VERIFY_TAIL").is_ok_and(|v| v == "1"),
+            verify_tail_thr: std::env::var("DSX_VERIFY_TAIL_THR").ok().and_then(|v| v.parse().ok()).unwrap_or(0.15),
+            verify_tail_min_rk: std::env::var("DSX_VERIFY_TAIL_MIN_RK").ok().and_then(|v| v.parse().ok()).unwrap_or(2),
+            res_mask: None,
             vsnap: None,
             vrows: None,
             vpass: None,
@@ -759,6 +794,16 @@ impl<'m> GpuModel<'m> {
         } else {
             rank
         };
+        // DSX_DENSE_TP2=1: reserve VRAM on GPU1 for mirrored upper-half dense weights + KV rings before experts fill it.
+        let want_tp2 = std::env::var("DSX_DENSE_TP2").is_ok_and(|v| v == "1") && aux_g.len() == 1 && tp2::supported(m);
+        if want_tp2 {
+            let need = tp2::estimate_vram_bytes(m, max_ctx);
+            if aux_g[0].1 > need + (1 << 30) {
+                aux_g[0].1 -= need;
+            } else {
+                eprintln!("hybrid dense-TP2: GPU1 has insufficient free VRAM ({:.2} GB < {:.2} GB needed), disabled", aux_g[0].1 as f64 / 1e9, need as f64 / 1e9);
+            }
+        }
         // static stores take the hottest experts first; the adaptive ones (the main GPU, fast-linked aux GPUs) the next
         let caps: Vec<usize> = std::iter::once(gpu0_bytes).chain(aux_g.iter().map(|a| a.1)).collect();
         let group: Vec<u8> = std::iter::once(1).chain(aux_g.iter().map(|a| a.2 as u8)).collect();
@@ -832,6 +877,12 @@ impl<'m> GpuModel<'m> {
             }
             gm.bonus = Some(gm.g.upload(&b)?);
             eprintln!("route bias {x} toward GPU-resident experts (changes the model's routing)");
+        }
+        if gm.verify_tail {
+            // verify_route_mask: one block, t <= 8, k <= 8, E <= 512 (it traps otherwise, so refuse here instead)
+            anyhow::ensure!(c.n_experts <= 512 && c.top_k <= 8, "DSX_VERIFY_TAIL=1 needs <= 512 experts and top-k <= 8 (this model: {} experts, top-{})", c.n_experts, c.top_k);
+            gm.res_mask = Some(gm.g.upload(&gm.res_table())?);
+            eprintln!("verify tail pruning on: singleton CPU picks below {} x their row's best, rank >= {} (row 0 exact; changes the verify pass's routing)", gm.verify_tail_thr, gm.verify_tail_min_rk.max(1));
         }
         if gm.cpu_moe.is_some() && std::env::var_os("DSX_SYNC_MOE").is_none() {
             // the CPU worker owns the pool from here on
@@ -980,6 +1031,12 @@ impl<'m> GpuModel<'m> {
             gm.g.bind();
             gm.xch = Some(xch);
         }
+        if want_tp2 && gm.aux.len() == 1 && gm.worker.is_some() {
+            match tp2::Tp2State::new(&gm.g, &gm.aux[0].g, m, max_ctx) {
+                Ok(st) => gm.tp2 = Some(st),
+                Err(e) => eprintln!("hybrid dense-TP2 init failed ({e:#}); continuing without TP2"),
+            }
+        }
         if std::env::var_os("DSX_EVPROF").is_some() {
             for _ in 0..c.n_layers * EV_N {
                 gm.ev0.push(gm.g.timed_event()?);
@@ -1002,16 +1059,124 @@ impl<'m> GpuModel<'m> {
         self.exp0.as_ref().is_some_and(|s| s.has(l, e)) || self.aux.iter().any(|a| a.exp.has(l, e))
     }
 
+    /// [layer][expert] residency for verify_route_mask: 1 = a GPU store (main or aux) holds it, 0 = the CPU computes it
+    fn res_table(&self) -> Vec<u8> {
+        let ne = self.m.cfg.n_experts;
+        (0..self.m.cfg.n_layers * ne).map(|i| self.resident(i / ne, i % ne) as u8).collect()
+    }
+
+    /// Re-upload the residency table after experts changed stores (commit_swaps); a no-op unless DSX_VERIFY_TAIL=1.
+    /// An evicted victim stays 1 until its replacement commits (the CPU computes it meanwhile): the stale entry only
+    /// spares a pick from pruning, never prunes a GPU-resident one.
+    fn sync_res_mask(&self) -> Result<()> {
+        if let Some(b) = &self.res_mask {
+            self.g.htod_sync(b.ptr, &self.res_table())?;
+        }
+        Ok(())
+    }
+
+    fn tp2_active(&self) -> bool {
+        self.tp2.is_some()
+            && self.aux.len() == 1
+            && self.worker.is_some()
+            && !self.skip_experts
+            && self.fuse3
+            && self.m.cfg.head_dim == 512
+            && self.lp.is_none()
+            && self.cur_lora.is_none()
+    }
+
+    pub(crate) fn mark_tp2_kv_dirty(&mut self) {
+        if let Some(tp2) = self.tp2.as_mut() {
+            tp2.kv_dirty = true;
+        }
+    }
+
+    /// T=1 column-range GEMV on GPU0 for Hybrid Dense-TP2: sums columns [0, col_end) with full row stride w.cols.
+    fn gemv_col_end(&self, w: &DMat, x: u64, y: u64, col_end: usize) -> Result<()> {
+        let (n, k) = (w.rows, w.cols);
+        if w.q6.is_some() {
+            let ([lo, hi, sc, d], base, _) = w.planes(0);
+            let kn = if base == "gemv_q5p" { "gemv_q5g4_1_col" } else { "gemv_q6g4_1_col" };
+            return self.g.launch(
+                self.k[kn],
+                ((n as u32).div_ceil(16), 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(lo), Arg::P(x), Arg::P(y),
+                    Arg::I(n as i32), Arg::I(k as i32), Arg::I(1), Arg::I(k as i32), Arg::I(n as i32),
+                    Arg::P(hi), Arg::P(sc), Arg::P(d), Arg::I(col_end as i32),
+                ],
+            );
+        }
+        if w.ty == GType::Q8_0 && w.q8r {
+            let (wp, sp, _) = w.ptrs(0);
+            return self.g.launch(
+                self.k["gemv_q8r1_col"],
+                ((n as u32).div_ceil(4), 1, 1),
+                128,
+                0,
+                &[Arg::P(wp), Arg::P(x), Arg::P(y), Arg::I(n as i32), Arg::I(k as i32), Arg::I(col_end as i32), Arg::P(sp)],
+            );
+        }
+        bail!("gemv_col_end unsupported type {:?}", w.ty)
+    }
+
     /// The aux GPUs' part of one pass over all layers (T tokens): per layer each waits for the main GPU's picks, runs
-    /// its resident ones and hands its sum back in its own slot.
+    /// its resident ones and hands its sum back in its own slot. When Hybrid Dense-TP2 is active at T=1, GPU1 also
+    /// runs the upper half of attention (q_b, sparse_attn, o_a, o_b) and the upper half of the shared expert.
     fn enqueue_aux(&self, t: usize) -> Result<()> {
         let Some(xch) = self.xch else { return Ok(()) };
         let c = &self.m.cfg;
+        let use_tp2 = t == 1 && self.tp2_active();
+        // Precompute per-layer KV/indexer schedule deterministically from self.pos for GPU1's TP2 attention.
+        let tp2_plan: Vec<(usize, usize, bool, usize, bool)> = if use_tp2 {
+            let pos = self.pos;
+            let mut comp_src = self.comp_src;
+            let mut topk_k = self.topk_k;
+            (0..c.n_layers)
+                .map(|li| {
+                    let ratio = self.m.layers[li].ratio;
+                    let compressed = ratio > 0;
+                    let mut have_latent = false;
+                    let mut n_comp_rows = 0usize;
+                    let is_idx_src = compressed && c.index_sources.contains(&li);
+                    let n_comp_dst = self.layers[li].n_comp;
+                    if compressed {
+                        let compress_len = (pos + 1) / ratio;
+                        let is_src = c.kv_sources.contains(&li);
+                        if is_src {
+                            have_latent = ratio == 1 || (pos + 1) % ratio == 0;
+                            comp_src = li;
+                        }
+                        if is_idx_src {
+                            topk_k = if compress_len == 0 { 0 } else { compress_len.min(c.idx_topk) };
+                        }
+                        n_comp_rows = topk_k;
+                    }
+                    (comp_src, n_comp_rows, have_latent, n_comp_dst, is_idx_src)
+                })
+                .collect()
+        } else {
+            vec![]
+        };
         for (i, a) in self.aux.iter().enumerate() {
             let (g1, s1) = (&a.g, &a.exp);
+            if use_tp2 && i == 0 {
+                let tp2 = self.tp2.as_ref().unwrap();
+                let hp = self.tokp_host.as_slice::<i32>();
+                g1.htod(tp2.tokp.ptr, &hp[..c.window + 2])?;
+            }
             for vi in 0..self.n_visits() {
                 let (li, pass) = self.visit(vi);
                 let seq = self.seq_base + vi as u32 + 1;
+                if use_tp2 && i == 0 {
+                    let tp2 = self.tp2.as_ref().unwrap();
+                    let (csrc, ncr, hl, ncdst, is_idx) = tp2_plan[li];
+                    let aseq = tp2.attn_seq + li as u32 + 1;
+                    tp2.enqueue_attn_gpu1(g1, self.m, li, self.pos, csrc, ncr, hl, ncdst, is_idx, aseq)?;
+                }
                 g1.wait_value(a.xdev + crate::handoff::ROUTE as u64, seq)?;
                 let ev = |k: usize| if a.ev.is_empty() || pass > 0 { Ok(()) } else { g1.record(a.ev[li * 4 + k], false) };
                 ev(0)?;
@@ -1025,6 +1190,9 @@ impl<'m> GpuModel<'m> {
                 }
                 if t == 1 {
                     s1.run_device(g1, li, s1.sel.ptr, s1.wts.ptr, c.top_k, s1.x.ptr, s1.out.ptr)?;
+                    if use_tp2 && i == 0 {
+                        self.tp2.as_ref().unwrap().enqueue_shared_gpu1(g1, self.m, li, s1.x.ptr, s1.out.ptr)?;
+                    }
                 } else {
                     s1.run_device_fast(g1, li, s1.sel.ptr, s1.wts.ptr, c.top_k, t, s1.x.ptr, s1.out.ptr)?;
                 }
@@ -1060,6 +1228,35 @@ impl<'m> GpuModel<'m> {
         let fused = t == 1 && !self.skip_experts && self.pregate.is_none();
         if !fused {
             self.g.launch(self.k["router_topk"], (t as u32, 1, 1), 32, 0, &[Arg::P(self.tmp.ptr), Arg::P(l.gate_bias.ptr), Arg::P(idx_buf), Arg::P(idx_buf + 256), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li))])?;
+        }
+        // DSX_VERIFY_TAIL=1, verify passes only (t <= 8 by verify()'s contract): drop singleton CPU tail picks well below
+        // their row's best, in place on the picks, before publish_route and the GPU experts read them. first_row = 1: row 0,
+        // the guaranteed token, stays exact. Dropped slots become idx -1 / weight 0 and every consumer of idx_buf must skip
+        // idx < 0 while still counting t * k slots.
+        if t > 1 && self.verify_t > 0 && self.verify_tail {
+            if let Some(res) = &self.res_mask {
+                self.g.launch(
+                    self.k["verify_route_mask"],
+                    (1, 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(idx_buf),                                  // int *idx
+                        Arg::P(idx_buf + 256),                            // float *wts
+                        Arg::I(t as i32),                                 // int t
+                        Arg::I(c.top_k as i32),                           // int k
+                        Arg::I(c.n_experts as i32),                       // int E
+                        Arg::F(c.route_scale),                            // float route_scale
+                        Arg::P(0),                                        // const int *len_ptr: keep every row
+                        Arg::P(res.ptr + (li * c.n_experts) as u64),      // const unsigned char *res: this layer's residency
+                        Arg::F(self.verify_tail_thr),                     // float thr
+                        Arg::I(self.verify_tail_min_rk),                  // int min_rk
+                        Arg::I(1),                                        // int first_row: row 0 never pruned
+                        Arg::I(1),                                        // int do_prune
+                        Arg::P(0),                                        // int *union_out: not needed
+                    ],
+                )?;
+            }
         }
         if let (Some(pg), 1) = (self.pregate.as_ref(), t) {
             // actual picks of this layer next to the prediction made one layer earlier
@@ -1109,23 +1306,32 @@ impl<'m> GpuModel<'m> {
         let inter = c.inter;
         let (g_ptr, u_ptr, hm) = (self.tmp.ptr, self.tmp.ptr + (t * inter * 4) as u64, self.tmp.ptr + (2 * t * inter * 4) as u64);
         let l = &self.layers[li];
-        // one token, Q8_0 gate and up on the one-row-per-warp path: both dots and swiglu in one launch (gemv_q8r_gu)
-        let gu = |w: &DMat| w.ty == GType::Q8_0 && w.q8r && !w.act_fp8 && w.rows >= 2048;
-        if t == 1 && self.fuse2 && self.q8r1 && gu(&l.sh_gate) && gu(&l.sh_up) && lora.is_none() {
-            let ((gw, gs, _), (uw, us, _)) = (l.sh_gate.ptrs(0), l.sh_up.ptrs(0));
-            self.g.launch(self.k["gemv_q8r_gu"], ((inter as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(gw), Arg::P(gs), Arg::P(uw), Arg::P(us), Arg::P(x), Arg::P(hm), Arg::I(inter as i32), Arg::I(l.sh_gate.cols as i32), Arg::F(c.swiglu_limit)])?;
+        // Hybrid Dense-TP2 (T=1): GPU0 runs shared expert rows 0..inter0; GPU1 runs inter0..inter into y_aux (zero extra sync!)
+        if t == 1 && self.tp2_active() {
+            let inter0 = self.tp2.as_ref().unwrap().inter0;
+            self.gemv_rows(&l.sh_gate, 0, inter0, x, g_ptr)?;
+            self.gemv_rows(&l.sh_up, 0, inter0, x, u_ptr)?;
+            self.g.launch(self.k["swiglu"], ((inter0 as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter0 as i32), Arg::P(0), Arg::P(hm), Arg::I(inter0 as i32), Arg::F(c.swiglu_limit)])?;
+            self.gemv_col_end(&self.layers[li].sh_down, hm, a, inter0)?;
         } else {
-            self.gemv_t(&l.sh_gate, x, g_ptr, t)?;
-            self.gemv_t(&l.sh_up, x, u_ptr, t)?;
-            if let Some(lo) = &lora {
-                self.lora_add(&lo.w1, x, d, false, g_ptr, inter, t, looped::Z_W1, lo.scale)?;
-                self.lora_add(&lo.w3, x, d, false, u_ptr, inter, t, looped::Z_W3, lo.scale)?;
+            // one token, Q8_0 gate and up on the one-row-per-warp path: both dots and swiglu in one launch (gemv_q8r_gu)
+            let gu = |w: &DMat| w.ty == GType::Q8_0 && w.q8r && !w.act_fp8 && w.rows >= 2048;
+            if t == 1 && self.fuse2 && self.q8r1 && gu(&l.sh_gate) && gu(&l.sh_up) && lora.is_none() {
+                let ((gw, gs, _), (uw, us, _)) = (l.sh_gate.ptrs(0), l.sh_up.ptrs(0));
+                self.g.launch(self.k["gemv_q8r_gu"], ((inter as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(gw), Arg::P(gs), Arg::P(uw), Arg::P(us), Arg::P(x), Arg::P(hm), Arg::I(inter as i32), Arg::I(l.sh_gate.cols as i32), Arg::F(c.swiglu_limit)])?;
+            } else {
+                self.gemv_t(&l.sh_gate, x, g_ptr, t)?;
+                self.gemv_t(&l.sh_up, x, u_ptr, t)?;
+                if let Some(lo) = &lora {
+                    self.lora_add(&lo.w1, x, d, false, g_ptr, inter, t, looped::Z_W1, lo.scale)?;
+                    self.lora_add(&lo.w3, x, d, false, u_ptr, inter, t, looped::Z_W3, lo.scale)?;
+                }
+                self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
             }
-            self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
-        }
-        self.gemv_t(&self.layers[li].sh_down, hm, a, t)?;
-        if let Some(lo) = &lora {
-            self.lora_add(&lo.w2, hm, inter, false, a, d, t, looped::Z_W2, lo.scale)?;
+            self.gemv_t(&self.layers[li].sh_down, hm, a, t)?;
+            if let Some(lo) = &lora {
+                self.lora_add(&lo.w2, hm, inter, false, a, d, t, looped::Z_W2, lo.scale)?;
+            }
         }
         self.ev(li, 4)?;
         // tiering: in the sampled layer, time the main GPU's waits for the CPU's experts and then the aux GPUs'
@@ -1216,7 +1422,8 @@ impl<'m> GpuModel<'m> {
         }
         let s = (w + k).div_ceil(32);
         anyhow::ensure!(s <= ATTN_SPLITS, "attention over {} rows: more than {ATTN_SPLITS} tiles", w + k);
-        self.g.launch(self.k["sparse_attn_tile"], (t as u32, (nh / 16) as u32, s as u32), 256, 0, &[Arg::P(q), Arg::P(win), Arg::P(win_idx), Arg::I(w as i32), Arg::P(comp), Arg::P(comp_idx), Arg::I(k as i32), Arg::P(self.attn_part.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale)])?;
+        let tile_k = if self.attn_tile75 && hd == 512 { "sparse_attn_tile75" } else { "sparse_attn_tile" };
+        self.g.launch(self.k[tile_k], (t as u32, (nh / 16) as u32, s as u32), 256, 0, &[Arg::P(q), Arg::P(win), Arg::P(win_idx), Arg::I(w as i32), Arg::P(comp), Arg::P(comp_idx), Arg::I(k as i32), Arg::P(self.attn_part.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale)])?;
         self.g.launch(self.k["sparse_attn_merge"], (t as u32, nh as u32, 1), 256, 0, &[Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(sinks), Arg::P(o), Arg::I(nh as i32), Arg::I(hd as i32)])
     }
 
@@ -1333,6 +1540,7 @@ impl<'m> GpuModel<'m> {
                 done.push((i + 1, l, e));
             }
         }
+        let swapped = !done.is_empty();
         for (st, l, e) in done {
             w.on_cpu[l * ne + e].store(false, std::sync::atomic::Ordering::Relaxed);
             if let Some(t) = tier {
@@ -1347,6 +1555,9 @@ impl<'m> GpuModel<'m> {
                     }
                 }
             }
+        }
+        if swapped {
+            self.sync_res_mask()?;
         }
         self.g.bind();
         Ok(())
@@ -1727,15 +1938,15 @@ impl<'m> GpuModel<'m> {
         self.gemv_rows_ld(w, r0, n, x, w.cols, y, n, t)
     }
 
-    /// Q6: 8 lanes per row (gemv_q6s8, 64 rows per block) for many rows of short k: more chunks per lane, and
-    /// k / 32 need not split over 32 lanes (3090: q_b 32768 x 1280 85 -> 71 us, o_a 8 x 1024 x 4096 58 -> 48 us; o_b,
-    /// the head and small matrices stay on 32 lanes)
+    /// Q6/Q5: 8 lanes per row (64 rows/block) only when n >= 16384 (>=256 blocks on 68-SM Turing) and k <= 2048
+    /// (e.g. q_b 32768x1280 or TP2 half q_b 16384x1280); smaller n like o_a (4096x4096) or o_b (5120x4096) get 4x
+    /// higher occupancy with the 16-row/block 32-lane kernel (gemv_q5g4_1 / gemv_q6g4).
     fn q6_s8(n: usize, k: usize) -> bool {
-        n >= 4096 && k <= 4096 && (k / 32) % 8 == 0
+        n >= 16384 && k <= 2048 && (k / 32) % 8 == 0
     }
 
-    /// rows from which Q5_K planes use the 4-row kernel (gemv_q5p4); Q6: from 512 rows (gemv_q6g4)
-    const PLANES_R4_MIN: usize = 2048;
+    /// rows from which Q5_K / Q6_K planes use the 4-row-per-warp kernel (16 rows/block: >=32 blocks at n=512)
+    const PLANES_R4_MIN: usize = 512;
 
     fn gemv_rows_q6(&self, w: &DMat, r0: usize, n: usize, x: u64, y: u64, t: usize) -> Result<()> {
         let ([lo, hi, sc, d], kn, _) = w.planes(r0);
@@ -1744,8 +1955,10 @@ impl<'m> GpuModel<'m> {
         let r4 = if kn == "gemv_q6p" { n >= 512 } else { n >= Self::PLANES_R4_MIN };
         let (kn, rpb) = if kn == "gemv_q6p" && Self::q6_s8(n, k) {
             ("gemv_q6s8", 64)
+        } else if kn == "gemv_q5p" && Self::q6_s8(n, k) {
+            (if t == 1 { "gemv_q5s8_1" } else { "gemv_q5s8" }, 64)
         } else if r4 {
-            (if kn == "gemv_q6p" { "gemv_q6g4" } else { "gemv_q5p4" }, 16)
+            (if kn == "gemv_q6p" { "gemv_q6g4" } else if t == 1 { "gemv_q5g4_1" } else { "gemv_q5g4" }, 16)
         } else {
             (kn, 4)
         };
@@ -1787,6 +2000,27 @@ impl<'m> GpuModel<'m> {
             x
         };
         let cols = w.cols as i32;
+        // Turing sm_75: INT8 m8n8k16 tensor-core dense Q8_0 GEMM for multi-token steps (2 <= t <= 8) — up to 9.5x faster
+        // than gemv_q8r on 2080 Ti (60 us flat vs 595 us at T=8). Uses actq scratch (first 512 KB for int8 xq, next for f32 xd).
+        let imma_t_ok = (2..=8).contains(&t) || (t == 1 && self.imma_q8_t1);
+        if self.imma_q8 && w.ty == GType::Q8_0 && w.q8r && imma_t_ok && n >= 1024 && w.cols % 256 == 0 && (sp & 15) == 0 && t * w.cols <= 512 * 1024 {
+            let xq_ptr = self.actq.ptr;
+            let xd_ptr = self.actq.ptr + (512 * 1024) as u64;
+            self.g.launch(
+                self.k["quant_act_q8_75"],
+                ((w.cols / 256) as u32, t as u32, 1),
+                256,
+                0,
+                &[Arg::P(x), Arg::I(cols), Arg::I(ldx as i32), Arg::P(xq_ptr), Arg::P(xd_ptr)],
+            )?;
+            return self.g.launch(
+                self.k["gemv_q8_imma75"],
+                ((n as u32).div_ceil(16), 1, 1),
+                128,
+                0,
+                &[Arg::P(wp), Arg::P(xq_ptr), Arg::P(xd_ptr), Arg::P(y), Arg::I(n as i32), Arg::I(cols), Arg::I(t as i32), Arg::I(ldy as i32), Arg::P(sp)],
+            );
+        }
         // few rows: one block per row with the warps splitting k (measured faster below ~2K rows)
         let sk = n < 2048 && matches!(kname, "gemv_q8r" | "gemv_f16" | "gemv_bf16" | "gemv_f32");
         let kname = if sk { match kname { "gemv_q8r" => "gemv_q8r_sk", "gemv_f16" => "gemv_f16_sk", "gemv_bf16" => "gemv_bf16_sk", _ => "gemv_f32_sk" } } else { kname };
@@ -1952,6 +2186,174 @@ impl<'m> GpuModel<'m> {
             self.lora_add(&lo.wq_a, self.x.ptr, d, false, self.qr.ptr, c.q_lora, 1, looped::Z_WQA, lo.scale)?;
         }
         self.rmsnorm(self.qr.ptr, &l.q_a_norm, self.qr.ptr, c.q_lora, true)?;
+        // Hybrid Dense-TP2 (T=1): compute kv + compress + indexer first, publish inputs to GPU1,
+        // then split q_b, sparse_attn, o_a, and o_b 50/50 across GPU0 and GPU1 with 1 all-reduce.
+        if self.tp2_active() {
+            let l = &self.layers[li];
+            let w = c.window;
+            self.gemv(&l.kv, self.x.ptr, self.kvv.ptr)?;
+            let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
+            let win_row_ptr = l.window.ptr + ((t % w) * hd * 2) as u64;
+            self.g.launch(
+                self.k["kv_norm_rope_store"],
+                (1, 1, 1),
+                1024,
+                0,
+                &[Arg::P(self.kvv.ptr), Arg::P(l.kv_norm.ptr), Arg::I(hd as i32), Arg::F(c.eps), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32), Arg::P(win_row_ptr)],
+            )?;
+            self.ev(li, 11)?;
+            let mut n_comp_rows = 0usize;
+            let mut have_latent = false;
+            let mut comp_row_src = 0u64;
+            let is_idx_src = compressed && c.index_sources.contains(&li);
+            if compressed {
+                let compress_len = (t + 1) / ratio;
+                let is_src = c.kv_sources.contains(&li);
+                if is_src {
+                    let l = &self.layers[li];
+                    if ratio == 1 {
+                        self.gemv(l.comp_kv.as_ref().unwrap(), self.x.ptr, self.lat.ptr)?;
+                        self.rmsnorm(self.lat.ptr, l.comp_norm.as_ref().unwrap(), self.lat.ptr, hd, false)?;
+                        have_latent = true;
+                    } else {
+                        let (ks, ss) = l.comp_state.as_ref().unwrap();
+                        let slot = t % ratio;
+                        self.gemv(l.comp_kv.as_ref().unwrap(), self.x.ptr, ks.ptr + (slot * hd * 4) as u64)?;
+                        self.gemv(l.comp_gate.as_ref().unwrap(), self.x.ptr, ss.ptr + (slot * hd * 4) as u64)?;
+                        if (t + 1) % ratio == 0 {
+                            self.g.launch(self.k["compress_pool"], (1, 1, 1), 512, 0, &[Arg::P(ks.ptr), Arg::P(ss.ptr), Arg::P(self.lat.ptr), Arg::I(ratio as i32), Arg::I(hd as i32)])?;
+                            self.rmsnorm(self.lat.ptr, l.comp_norm.as_ref().unwrap(), self.lat.ptr, hd, false)?;
+                            have_latent = true;
+                        }
+                    }
+                    self.comp_src = li;
+                }
+                if is_idx_src {
+                    if compress_len == 0 {
+                        self.topk_k = 0;
+                    } else {
+                        self.indexer(li, have_latent)?;
+                    }
+                }
+                if have_latent {
+                    let l = &self.layers[li];
+                    self.rope(self.lat.ptr, 1, hd, true, t + 1 - ratio, false)?;
+                    self.fake_fp4(self.lat.ptr, hd, 16, true)?;
+                    let n = l.n_comp;
+                    comp_row_src = l.comp_cache.as_ref().unwrap().ptr + (n * hd * 2) as u64;
+                    self.store_bf16(self.lat.ptr, comp_row_src, hd)?;
+                    self.layers[li].n_comp += 1;
+                }
+                n_comp_rows = self.topk_k;
+            }
+            // Publish qr + win_row (+ optional comp_row / comp_idx) + TP2_GO in ONE fused kernel launch.
+            let (nh0, ng0, ob_c0, xdev0, aseq) = {
+                let tp2 = self.tp2.as_ref().unwrap();
+                (tp2.nh0, tp2.ng0, tp2.ob_c0, tp2.xdev0, tp2.attn_seq + li as u32 + 1)
+            };
+            let (ci_src, ci_n) = if is_idx_src && n_comp_rows > 0 {
+                (self.comp_idx.ptr, n_comp_rows as i32)
+            } else {
+                (0, 0)
+            };
+            self.g.launch(
+                self.k["tp2_publish"],
+                (1, 1, 1),
+                512,
+                0,
+                &[
+                    Arg::P(xdev0),
+                    Arg::P(self.qr.ptr),
+                    Arg::I(c.q_lora as i32),
+                    Arg::P(win_row_ptr),
+                    Arg::I(hd as i32),
+                    Arg::P(if have_latent { comp_row_src } else { 0 }),
+                    Arg::P(ci_src),
+                    Arg::I(ci_n),
+                    Arg::I(aseq as i32),
+                ],
+            )?;
+            self.ev(li, 12)?;
+
+            // GPU0 lower-half q_b (heads 0..nh0) + RoPE.
+            let l = &self.layers[li];
+            self.gemv_rows(&l.q_b, 0, nh0 * hd, self.qr.ptr, self.q.ptr)?;
+            self.rope(self.q.ptr, nh0, hd, compressed, t, false)?;
+            self.ev(li, 13)?;
+
+            // GPU0 lower-half sparse attention (nh0 = 32 heads) + merged inverse RoPE + fake FP8.
+            let l = &self.layers[li];
+            let comp_ptr = if n_comp_rows > 0 { self.layers[self.comp_src].comp_cache.as_ref().unwrap().ptr } else { 0 };
+            let s = (w + n_comp_rows).div_ceil(32);
+            anyhow::ensure!(s <= ATTN_SPLITS, "attention over {} rows: more than {ATTN_SPLITS} tiles", w + n_comp_rows);
+            let scale = 1.0 / (hd as f32).sqrt();
+            let tile_k = if self.attn_tile75 && hd == 512 { "sparse_attn_tile75" } else { "sparse_attn_tile" };
+            self.g.launch(
+                self.k[tile_k],
+                (1, (nh0 / 16) as u32, s as u32),
+                256,
+                0,
+                &[Arg::P(self.q.ptr), Arg::P(l.window.ptr), Arg::P(self.tokp.ptr), Arg::I(w as i32), Arg::P(comp_ptr), Arg::P(self.comp_idx.ptr), Arg::I(n_comp_rows as i32), Arg::P(self.attn_part.ptr), Arg::I(nh0 as i32), Arg::I(hd as i32), Arg::F(scale)],
+            )?;
+            self.ev(li, 14)?;
+            let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
+            self.g.launch(
+                self.k["sparse_attn_merge_rf"],
+                (1, nh0 as u32, 1),
+                (hd / 2) as u32,
+                0,
+                &[Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(l.sinks.ptr), Arg::P(self.o.ptr), Arg::I(nh0 as i32), Arg::I(hd as i32), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32)],
+            )?;
+
+            // GPU0 lower-half o_a (groups 0..ng0) + bf16 rounding.
+            let gsz = (nh0 * hd) / ng0;
+            let oa_rows = ng0 * c.o_lora;
+            let rounded = l.o_a.q8r && self.fuse2;
+            if l.o_a.q8r {
+                let (wp, sp, _) = l.o_a.ptrs(0);
+                self.g.launch(
+                    self.k[if rounded { "gemv_q8g_bf" } else { "gemv_q8g" }],
+                    ((oa_rows as u32).div_ceil(4), 1, 1),
+                    128,
+                    0,
+                    &[Arg::P(wp), Arg::P(self.o.ptr), Arg::P(self.r.ptr), Arg::I(oa_rows as i32), Arg::I(gsz as i32), Arg::I(c.o_lora as i32), Arg::I(gsz as i32), Arg::P(sp)],
+                )?;
+            } else if l.o_a.q6.is_some() && c.o_lora % 16 == 0 {
+                let ([lo, hi, sc, d_p], _, _) = l.o_a.planes(0);
+                let (kn, rpb) = if l.o_a.ty == GType::Q5K {
+                    if Self::q6_s8(oa_rows, gsz) { ("gemv_q5s8_1", 64) } else { ("gemv_q5g4_1", 16) }
+                } else if Self::q6_s8(oa_rows, gsz) {
+                    ("gemv_q6s8", 64)
+                } else {
+                    ("gemv_q6g4", 16)
+                };
+                self.g.launch(
+                    self.k[kn],
+                    ((oa_rows as u32).div_ceil(rpb), 1, 1),
+                    128,
+                    0,
+                    &[Arg::P(lo), Arg::P(self.o.ptr), Arg::P(self.r.ptr), Arg::I(oa_rows as i32), Arg::I(gsz as i32), Arg::I(1), Arg::I(gsz as i32), Arg::I(oa_rows as i32), Arg::P(hi), Arg::P(sc), Arg::P(d_p), Arg::I(c.o_lora as i32), Arg::I(gsz as i32)],
+                )?;
+            } else {
+                for gi in 0..ng0 {
+                    self.gemv_rows(&l.o_a, gi * c.o_lora, c.o_lora, self.o.ptr + (gi * gsz * 4) as u64, self.r.ptr + (gi * c.o_lora * 4) as u64)?;
+                }
+            }
+            if !rounded {
+                self.g.launch(self.k["round_bf16"], ((oa_rows as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(self.r.ptr), Arg::I(oa_rows as i32)])?;
+            }
+
+            // GPU0 lower-half o_b (cols 0..ob_c0), wait for GPU1 upper-half a1, add into self.a.
+            self.gemv_col_end(&l.o_b, self.r.ptr, self.a.ptr, ob_c0)?;
+            self.flag_wait(xdev0 + tp2::TP2_DONE, aseq)?;
+            return self.g.launch(
+                self.k["add_inplace_vol"],
+                ((d as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[Arg::P(self.a.ptr), Arg::P(xdev0 + tp2::TP2_A1), Arg::I(d as i32)],
+            );
+        }
         // DSX_PAR_ATTN: the kv / compressor / indexer branch (inputs x and qr, needed first by sparse attention) runs on the
         // par stream while the main stream runs q_b; joined before sparse attention
         let par_attn = self.par_attn;
@@ -2043,7 +2445,8 @@ impl<'m> GpuModel<'m> {
             let s = (w + n_comp_rows).div_ceil(32);
             anyhow::ensure!(s <= ATTN_SPLITS, "attention over {} rows: more than {ATTN_SPLITS} tiles", w + n_comp_rows);
             let scale = 1.0 / (hd as f32).sqrt();
-            self.g.launch(self.k["sparse_attn_tile"], (1, (nh / 16) as u32, s as u32), 256, 0, &[Arg::P(self.q.ptr), Arg::P(l.window.ptr), Arg::P(self.tokp.ptr), Arg::I(w as i32), Arg::P(comp_ptr), Arg::P(self.comp_idx.ptr), Arg::I(n_comp_rows as i32), Arg::P(self.attn_part.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale)])?;
+            let tile_k = if self.attn_tile75 && hd == 512 { "sparse_attn_tile75" } else { "sparse_attn_tile" };
+            self.g.launch(self.k[tile_k], (1, (nh / 16) as u32, s as u32), 256, 0, &[Arg::P(self.q.ptr), Arg::P(l.window.ptr), Arg::P(self.tokp.ptr), Arg::I(w as i32), Arg::P(comp_ptr), Arg::P(self.comp_idx.ptr), Arg::I(n_comp_rows as i32), Arg::P(self.attn_part.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale)])?;
             self.ev(li, 14)?;
             let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
             self.g.launch(self.k["sparse_attn_merge_rf"], (1, nh as u32, 1), (hd / 2) as u32, 0, &[Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(l.sinks.ptr), Arg::P(self.o.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32)])?;
@@ -2063,11 +2466,17 @@ impl<'m> GpuModel<'m> {
         if l.o_a.q8r {
             let (wp, sp, _) = l.o_a.ptrs(0);
             self.g.launch(self.k[if rounded { "gemv_q8g_bf" } else { "gemv_q8g" }], (((c.o_groups * c.o_lora) as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(wp), Arg::P(self.o.ptr), Arg::P(self.r.ptr), Arg::I((c.o_groups * c.o_lora) as i32), Arg::I(gsz as i32), Arg::I(c.o_lora as i32), Arg::I(gsz as i32), Arg::P(sp)])?;
-        } else if l.o_a.q6.is_some() && l.o_a.ty != GType::Q5K && c.o_lora % 16 == 0 {
-            // 6-bit planes: every group in one launch (group gi's rows read o's slice gi)
+        } else if l.o_a.q6.is_some() && c.o_lora % 16 == 0 {
+            // 6-bit / 5-bit planes: every group in one launch (group gi's rows read o's slice gi)
             let ([lo, hi, sc, d], _, _) = l.o_a.planes(0);
             let rows = c.o_groups * c.o_lora;
-            let (kn, rpb) = if Self::q6_s8(rows, gsz) { ("gemv_q6s8", 64) } else { ("gemv_q6g4", 16) };
+            let (kn, rpb) = if l.o_a.ty == GType::Q5K {
+                if Self::q6_s8(rows, gsz) { ("gemv_q5s8_1", 64) } else { ("gemv_q5g4_1", 16) }
+            } else if Self::q6_s8(rows, gsz) {
+                ("gemv_q6s8", 64)
+            } else {
+                ("gemv_q6g4", 16)
+            };
             self.g.launch(
                 self.k[kn],
                 ((rows as u32).div_ceil(rpb), 1, 1),
@@ -2445,8 +2854,14 @@ impl<'m> GpuModel<'m> {
         // GPU1's work for the token is enqueued after GPU0's layer-0 attention (below): it cannot start before layer 0's
         // router publishes, and enqueueing it first (~0.15 ms of host calls) kept GPU0 idle at the token's start
         let mut aux_pending = self.worker.is_some() && !self.skip_experts;
-        // DSX_AUX_LATE=0: enqueue GPU1's token first, as before (window 31: late is +0.35% teacher-forced)
-        if aux_pending && std::env::var("DSX_AUX_LATE").is_ok_and(|v| v == "0") {
+        // Hybrid Dense-TP2 needs GPU1's attention work queued before layer 0 (and KV synced after prefill/restore).
+        if aux_pending && (self.tp2_active() || std::env::var("DSX_AUX_LATE").is_ok_and(|v| v == "0")) {
+            if self.tp2_active() {
+                let mut tp2 = self.tp2.take().unwrap();
+                let r = tp2.sync_kv_from_gpu0(&self.g, &self.aux[0].g, &self.layers, self.m);
+                self.tp2 = Some(tp2);
+                r?;
+            }
             aux_pending = false;
             self.enqueue_aux(1)?;
             self.g.bind();
@@ -2572,6 +2987,11 @@ impl<'m> GpuModel<'m> {
         self.gemv(&self.head, self.x.ptr, self.logits.ptr)?;
         self.pos += 1;
         self.seq_base += self.n_visits() as u32;
+        if self.tp2_active() {
+            if let Some(tp2) = self.tp2.as_mut() {
+                tp2.attn_seq += c.n_layers as u32;
+            }
+        }
         if let Some(p) = self.prof.as_mut() {
             *p.entry("host: enqueue (no-prof only)").or_default() += t_enq.elapsed().as_secs_f64();
         }
@@ -2788,6 +3208,12 @@ impl GpuModel<'_> {
         self.max_ctx
     }
 
+    /// whether `verify` / `verify_spec` can run: they need the CPU expert worker (the decode handoff) and prefill buffers
+    /// of at least MAXT rows (a verify pass is one prefill chunk of up to MAXT tokens)
+    pub fn can_verify(&self) -> bool {
+        self.worker.is_some() && self.pb.as_ref().is_some_and(|b| b.tmax >= crate::handoff::MAXT)
+    }
+
     pub fn snapshot(&self) -> Result<Snapshot> {
         let rb = self.ring_bytes();
         let offs = self.state_offsets();
@@ -2836,6 +3262,7 @@ impl GpuModel<'_> {
         self.engram_hist.truncate(s.engram_len);
         self.pos = s.pos;
         self.topk_k = 0;
+        self.mark_tp2_kv_dirty();
         self.g.sync()
     }
 
@@ -2949,6 +3376,7 @@ impl GpuModel<'_> {
         self.engram_hist.truncate(s.engram_len);
         self.pos = s.pos;
         self.topk_k = 0;
+        self.mark_tp2_kv_dirty();
         self.g.sync()
     }
 
@@ -3117,6 +3545,7 @@ impl GpuModel<'_> {
         self.engram_hist.extend_from_slice(&s.engram);
         self.pos = s.pos;
         self.topk_k = 0;
+        self.mark_tp2_kv_dirty();
         self.g.sync()
     }
 
@@ -3179,6 +3608,7 @@ impl GpuModel<'_> {
         }
         self.engram_hist.truncate(snap.engram_len + k);
         self.pos = p0 + k;
+        self.mark_tp2_kv_dirty();
         Ok(())
     }
 
@@ -3191,6 +3621,7 @@ impl GpuModel<'_> {
         self.engram_hist.clear();
         self.pos = 0;
         self.topk_k = 0;
+        self.mark_tp2_kv_dirty();
     }
 
     /// Logits after every token of `tokens` (one pass, decoder on every row): quality evaluation.

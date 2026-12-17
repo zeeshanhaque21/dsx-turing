@@ -121,3 +121,117 @@ extern "C" __global__ void moe_down(const ExpSlot *tab, int layer, int E, const 
   acc = warp_sum(acc);
   if (lane == 0) out[r] = acc;
 }
+
+// ---------------------------------------------------------------- verify-pass routing mask (t > 1 only)
+// Runs between router_topk and the route consumers on the [t][k] picks (idx = expert ids, wts = their weights, rank order).
+//  1. rows >= *len_ptr are cut (len_ptr = verify rows kept, >= 1; null = keep all): after pruning they copy row L - 1, so
+//     they add no expert visit and the pass keeps its shape;
+//  2. singleton tail pruning (do_prune): a slot of a kept row m >= first_row is dropped when its expert is picked by no other
+//     kept row, its rank r >= min_rk (>= 1: rank 0 is never dropped), its weight is below thr * the row's rank-0 weight, and
+//     the expert is not GPU-resident (res[e] == 0; res null = every expert is CPU). Experts picked by 2 or more rows stay;
+//  3. a row that lost slots is renormalized over its kept slots to route_scale exactly (w' = w * route_scale / sum(kept w));
+//     a row that lost none is not written, so it stays bit-identical to the unmasked path. Dropped slots become idx -1, wts 0:
+//     every consumer must skip idx < 0 and still count t * k slots;
+//  4. union_out[0..=t] (null = skip): union_out[i] = number of distinct CPU-resident experts picked by rows [0, i) after 1-3.
+// One block of 128 threads, t <= 8, k <= 8, E <= 512 (the bound router_publish uses).
+extern "C" __global__ void verify_route_mask(int *idx, float *wts, int t, int k, int E, float route_scale, const int *len_ptr,
+                                             const unsigned char *res, float thr, int min_rk, int first_row, int do_prune,
+                                             int *union_out) {
+  __shared__ int cnt[512];
+  __shared__ unsigned char drop[64];
+  __shared__ unsigned int seen[16];
+  if (t < 1 || t > 8 || k < 1 || k > 8 || E > 512) __trap();  // uniform: a wiring bug, not a runtime condition
+  const int tid = threadIdx.x;
+  for (int e = tid; e < E; e += blockDim.x) cnt[e] = 0;
+  if (tid < 16) seen[tid] = 0;
+  __syncthreads();
+  const int L = len_ptr ? min(max(*len_ptr, 1), t) : t;
+  const int mrk = max(min_rk, 1);
+
+  // 1. how many kept rows pick each expert
+  for (int s = tid; s < L * k; s += blockDim.x) {
+    const int e = idx[s];
+    if (e >= 0 && e < E) atomicAdd(&cnt[e], 1);
+  }
+  __syncthreads();
+
+  // 2. singleton CPU tail slots well below the row's best are dropped; shared experts (cnt >= 2) never
+  for (int s = tid; s < L * k; s += blockDim.x) {
+    const int m = s / k, r = s % k, e = idx[s];
+    drop[s] = do_prune && e >= 0 && e < E && m >= first_row && r >= mrk && cnt[e] == 1 && !(res && res[e]) && wts[s] < thr * wts[m * k];
+  }
+  __syncthreads();
+
+  // 3. renormalize only the rows that lost a slot
+  if (tid < L) {
+    float sum = 0.f;
+    bool any = false;
+    for (int r = 0; r < k; r++) {
+      const int s = tid * k + r;
+      if (drop[s]) any = true;
+      else sum += wts[s];
+    }
+    if (any) {
+      const float f = route_scale / fmaxf(sum, 1e-20f);
+      for (int r = 0; r < k; r++) {
+        const int s = tid * k + r;
+        if (drop[s]) {
+          idx[s] = -1;
+          wts[s] = 0.f;
+        } else {
+          wts[s] *= f;
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  // 4. cut rows copy the FINAL state of row L - 1
+  for (int s = tid; s < (t - L) * k; s += blockDim.x) {
+    idx[L * k + s] = idx[(L - 1) * k + s % k];
+    wts[L * k + s] = wts[(L - 1) * k + s % k];
+  }
+  __syncthreads();
+
+  // 5. per-prefix CPU-unique expert counts for the verify cost model (t * k <= 64 slots, one thread)
+  if (union_out && tid == 0) {
+    int u = 0;
+    union_out[0] = 0;
+    for (int m = 0; m < t; m++) {
+      for (int r = 0; r < k; r++) {
+        const int e = idx[m * k + r];
+        if (e >= 0 && e < E && !(res && res[e]) && !((seen[e >> 5] >> (e & 31)) & 1u)) {
+          seen[e >> 5] |= 1u << (e & 31);
+          u++;
+        }
+      }
+      union_out[m + 1] = u;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- device-resident verify length (governor's cut)
+// One thread: the draft length that maximizes expected accepted tokens per ms, with SpecControl::cut's rule.
+//   conf [B] confidence logits of the B drafted positions; p_tab [B][DSP_CONF_BINS] P(position i accepted | prefix accepted)
+//   per confidence bin (bin = floor(conf) + BINS / 2, clamped, as spec::accept_p); vcost [B + 2] verify ms by rows (vcost[r] =
+//   a pass of r rows; entries 0 and 1 unused here); step_ms = ms of a plain 1-row step, the baseline rate 1 / step_ms.
+// len_out = verify ROWS to keep = 1 + drafts kept (>= 1), the unit verify_route_mask's len_ptr takes. Launch grid 1, block 1.
+#ifndef DSP_CONF_BINS
+#define DSP_CONF_BINS 12  // equals spec::CONF_BINS
+#endif
+extern "C" __global__ void dsp_cut_len(const float *conf, const float *p_tab, const float *vcost, float step_ms, int B, int *len_out) {
+  if (blockIdx.x != 0 || threadIdx.x != 0) return;
+  float reach = 1.f, ex = 1.f, best_r = 1.f / fmaxf(step_ms, 1e-6f);
+  int best = 0;
+  for (int i = 0; i < B; i++) {
+    const int bin = min(max((int)floorf(conf[i]) + DSP_CONF_BINS / 2, 0), DSP_CONF_BINS - 1);
+    reach *= p_tab[i * DSP_CONF_BINS + bin];
+    ex += reach;
+    const float r = ex / fmaxf(vcost[i + 2], 1e-6f);
+    if (r > best_r) {
+      best_r = r;
+      best = i + 1;
+    }
+  }
+  *len_out = best + 1;
+}

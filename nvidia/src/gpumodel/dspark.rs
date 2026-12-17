@@ -140,20 +140,27 @@ struct Side {
 impl Side {
     fn new(gm: &GpuModel, ordinal: i32) -> Result<Side> {
         let (m, c) = (gm.m, &gm.m.cfg);
-        anyhow::ensure!(gm.head.q6.is_none(), "the main head's Q6 planes are not copied to another GPU");
         let g = Gpu::new(ordinal)?;
         let free0 = g.mem_info()?.0;
         let mut k = HashMap::new();
         for &n in KERNELS {
             k.insert(n, g.kernel(n)?);
         }
-        // the head: the main GPU's device bytes as they are (q8r repacked at upload), once, through the host
+        // the head: the main GPU's device bytes as they are (q8r or Q5_K/Q6_K planes), once, through the host
         let hb: Vec<u8> = gm.g.download(gm.head.buf.ptr, gm.head.buf.bytes)?;
         let hs = match gm.head.scale.as_ref() {
             Some(s) => Some(g.upload(&gm.g.download::<u8>(s.ptr, s.bytes)?)?),
             None => None,
         };
-        let head = DMat { buf: g.upload(&hb)?, scale: hs, ty: gm.head.ty, rows: gm.head.rows, cols: gm.head.cols, act_fp8: gm.head.act_fp8, q8r: gm.head.q8r, q6: None };
+        let hq6 = match gm.head.q6.as_ref() {
+            Some((a, b, cp)) => Some((
+                g.upload(&gm.g.download::<u8>(a.ptr, a.bytes)?)?,
+                g.upload(&gm.g.download::<u8>(b.ptr, b.bytes)?)?,
+                g.upload(&gm.g.download::<u8>(cp.ptr, cp.bytes)?)?,
+            )),
+            None => None,
+        };
+        let head = DMat { buf: g.upload(&hb)?, scale: hs, ty: gm.head.ty, rows: gm.head.rows, cols: gm.head.cols, act_fp8: gm.head.act_fp8, q8r: gm.head.q8r, q6: hq6 };
         let mut mhmix = vec![0f32; 24];
         mhmix[..4].fill(0.25);
         Ok(Side {
@@ -222,8 +229,25 @@ impl<'a> Dev<'a> {
     #[allow(clippy::too_many_arguments)]
     fn gemv_rows_ld(&self, w: &DMat, r0: usize, n: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize) -> Result<()> {
         if w.q6.is_some() {
-            let gm = self.main.context("DSpark: Q6 planes off the main GPU")?;
-            return gm.gemv_rows_q6(w, r0, n, x, y, t);
+            let ([lo, hi, sc, d], base, _) = w.planes(r0);
+            let k = w.cols;
+            let r4 = if base == "gemv_q6p" { n >= 512 } else { n >= GpuModel::PLANES_R4_MIN };
+            let s8 = GpuModel::q6_s8(n, k);
+            let (kn, rpb) = if base == "gemv_q6p" && s8 {
+                ("gemv_q6s8", 64)
+            } else if base == "gemv_q5p" && s8 {
+                (if t == 1 { "gemv_q5s8_1" } else { "gemv_q5s8" }, 64)
+            } else if r4 {
+                (if base == "gemv_q6p" { "gemv_q6g4" } else if t == 1 { "gemv_q5g4_1" } else { "gemv_q5g4" }, 16)
+            } else {
+                (base, 4)
+            };
+            return self.launch(
+                kn,
+                ((n as u32).div_ceil(rpb), 1, 1),
+                128,
+                &[Arg::P(lo), Arg::P(x), Arg::P(y), Arg::I(n as i32), Arg::I(k as i32), Arg::I(t as i32), Arg::I(k as i32), Arg::I(n as i32), Arg::P(hi), Arg::P(sc), Arg::P(d), Arg::I(n as i32), Arg::I(0)],
+            );
         }
         let kname = match w.ty {
             GType::Q8_0 if w.q8r => "gemv_q8r",

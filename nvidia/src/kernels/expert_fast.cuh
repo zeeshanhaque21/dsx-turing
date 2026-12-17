@@ -68,8 +68,8 @@ __device__ __forceinline__ void tab_copy(unsigned *dst, const void *src, int n) 
 __device__ __forceinline__ int comp4(const int4 &v, int i) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; }
 __device__ __forceinline__ float h2f(unsigned v, int hi) { return __half2float(__ushort_as_half((unsigned short)(hi ? v >> 16 : v))); }
 
-// IMMA m16n8k32 / m16n8k16 s8 need sm_75+: SM80+ uses the tensor cores, SM70 traps (a caller that reached the free
-// functions below would be a bug — the fast kernels go through mma32t/mma16t with DP = true instead).
+// IMMA m16n8k32 / m16n8k16 s8 need sm_80+ (PTX ISA). Turing (sm_75) only has m8n8k16 s8 (see imma8816 in sm75.cuh);
+// Volta (sm_70) has no integer MMA and falls back to shuffle + dp4a inside mma32t/mma16t with DP = true.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void mma32(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, int b0, int b1) {
   if (ABL & 8) {
@@ -99,25 +99,27 @@ __device__ __forceinline__ void mma16(int (&c)[4], unsigned a0, unsigned a1, int
 #else
 __device__ __forceinline__ void mma32(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, int b0, int b1) {
   c[0] = c[1] = c[2] = c[3] = 0;
-  __trap();  // SM70: no IMMA below sm_75. Fail loudly rather than compute garbage (call the DP port below instead).
+  __trap();  // sm_75 and below: no m16n8k32 s8 mma. Fail loudly (fast kernels go through mma32t<true>).
 }
 __device__ __forceinline__ void mma16(int (&c)[4], unsigned a0, unsigned a1, int b0) {
   c[0] = c[1] = c[2] = c[3] = 0;
-  __trap();  // SM70, as mma32
+  __trap();  // sm_75 and below: no m16n8k16 s8 mma. Fail loudly (fast kernels go through mma16t<true>).
 }
 #endif
 
-// The same two shapes on SM70, as dp4a (the fast kernels' DP = true path). The fragment layouts are the mma's: lane
-// 4g + q holds a0/a1 = A rows g, g+8 at k = 4q + i, a2/a3 = the same rows at k = 16 + 4q + i (mma16: just a0/a1), and
-// b0/b1 = x of token g at the same k; the C fragment is c[0..3] = C rows g, g, g+8, g+8 x tokens 2q, 2q+1, 2q, 2q+1.
-// The mma is a cross-lane reduction: c needs A row g over all four k-slices of its quad and x of tokens 2q, 2q+1 over
-// all slices (row groups 2q, 2q+1, lanes 8q..8q+7). One shuffle per operand-slice gathers both; the dp4a chains then
-// sum the same products in another order, which integer arithmetic makes irrelevant (identical accumulators);
-// mma32t accumulates into c exactly as mma32's +r asm does; mma16t overwrites c, matching mma16's zeroed accumulator.
+// The same two shapes on pre-SM80 (DP = true):
+// - Turing (sm_75, DSX_TURING): 4x / 2x native m8n8k16 s8 IMMA, exact same fragment layouts, bit-identical accumulators.
+// - Volta (sm_70): cross-lane shuffle + dp4a emulation, bit-identical accumulators.
 template <bool DP>
 __device__ __forceinline__ void mma32t(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
   if constexpr (!DP) mma32(c, a0, a1, a2, a3, b0, b1);
   else {
+#ifdef DSX_TURING
+    imma8816(c[0], c[1], a0, b0);  // rows g,   k  0..15
+    imma8816(c[2], c[3], a1, b0);  // rows g+8, k  0..15
+    imma8816(c[0], c[1], a2, b1);  // rows g,   k 16..31
+    imma8816(c[2], c[3], a3, b1);  // rows g+8, k 16..31
+#else
     const int lane = threadIdx.x & 31, q = lane & 3, base = lane & ~3, t = 8 * q;
 #pragma unroll
     for (int u = 0; u < 4; u++) {  // slice u: gathered and consumed immediately (few live words)
@@ -134,12 +136,18 @@ __device__ __forceinline__ void mma32t(int (&c)[4], unsigned a0, unsigned a1, un
       c[2] = __dp4a((int)X1, (int)Y0, __dp4a((int)X3, (int)Y1, c[2]));
       c[3] = __dp4a((int)X1, (int)Z0, __dp4a((int)X3, (int)Z1, c[3]));
     }
+#endif
   }
 }
 template <bool DP>
 __device__ __forceinline__ void mma16t(int (&c)[4], unsigned a0, unsigned a1, unsigned b0) {
   if constexpr (!DP) mma16(c, a0, a1, b0);
   else {
+#ifdef DSX_TURING
+    c[0] = c[1] = c[2] = c[3] = 0;  // mma16 resets its accumulator
+    imma8816(c[0], c[1], a0, b0);
+    imma8816(c[2], c[3], a1, b0);
+#else
     const int lane = threadIdx.x & 31, q = lane & 3, base = lane & ~3, t = 8 * q;
     int s[4] = {0, 0, 0, 0};
 #pragma unroll
@@ -157,6 +165,7 @@ __device__ __forceinline__ void mma16t(int (&c)[4], unsigned a0, unsigned a1, un
     c[1] = s[1];
     c[2] = s[2];
     c[3] = s[3];  // mma16 resets its accumulator (see above)
+#endif
   }
 }
 
@@ -729,8 +738,12 @@ extern "C" __global__ void quant_act(const float *x, int k, int8_t *q, float *d,
   int n = T * K, e = -1, f = 0;
   if (tid < n) {
     e = sel[tid];
-    f = tab[layer * E + e].gate != ~0ull;
-    for (int j = 0; j < tid; j++) f &= sel[j] != e;
+    // e < 0: slot dropped by verify_route_mask (idx = -1, wts = 0); e >= E: corrupt route. Neither is resident (f = 0) but
+    // both still count in the T * K slots, and tab must not be indexed with them.
+    if (e >= 0 && e < E) {
+      f = tab[layer * E + e].gate != ~0ull;
+      for (int j = 0; j < tid; j++) f &= sel[j] != e;
+    }
   }
   if (tid < 64) first[tid] = f;
   __syncthreads();
@@ -900,11 +913,26 @@ __device__ __forceinline__ void moe_down_fast_k(const ExpSlot *tab, int layer, i
     __syncthreads();
     if (last) {
       __threadfence();
+      // Each token's partials are added in its own pick order (j = 0 .. K - 1), the order a one-token call has, and not in
+      // the plan's first-occurrence order over all tokens: float adds are not associative, so a token's sum must not
+      // depend on which experts the other tokens of the batch picked (a row of a batch is bit-identical to the same token
+      // alone). ord[t][j] = the plan entry of token t's pick j (-1: not resident / not in this call).
+      __shared__ signed char ord[8 * 8];
+      for (int i = threadIdx.x; i < 8 * 8; i += 32 * KS) ord[i] = -1;
+      __syncthreads();
+      for (int i = threadIdx.x; i < n * T; i += 32 * KS) {
+        int e = i / T, t = i % T, j = plan[1 + e * PLAN_W + 2 + t];
+        if (j >= 0) ord[t * 8 + j] = (signed char)e;
+      }
+      __syncthreads();
       for (int i = threadIdx.x; i < 16 * T; i += 32 * KS) {
         int r = rt + (i & 15), t = i >> 4;
         if (r >= dim) continue;
         float v = 0.f;
-        for (int e = 0; e < n; e++) v += __ldcg(part + ((size_t)e * 8 + t) * dim + r);
+        for (int j = 0; j < K; j++) {
+          int e = ord[t * 8 + j];
+          if (e >= 0) v += __ldcg(part + ((size_t)e * 8 + t) * dim + r);
+        }
         out[(size_t)t * dim + r] = v;
       }
       if (threadIdx.x == 0) cnt[ti] = 0;

@@ -53,8 +53,19 @@ fn t16_fused_post_gu() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("DSX_T16_FUSED_POST_GU").is_ok_and(|v| v == "1"))
 }
+/// Turing tensor-core prefill indexer (indexer_score_tc75); DSX_INDEX_TC=0 keeps the CUDA-core indexer_score (kill switch)
+fn index_tc() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("DSX_INDEX_TC").is_ok_and(|v| v == "0"))
+}
 /// Preserve diagnostic builds using an archived kernel image when new experiments are disabled.
 pub(crate) fn load_optional_kernels(g: &Gpu, k: &mut std::collections::HashMap<&'static str, crate::gpu::Kernel>) -> Result<()> {
+    if g.arch == 75 && index_tc() {
+        let kern = g.kernel("indexer_score_tc75")?;
+        g.bind();
+        let _ = g.set_smem_carveout(kern, 100); // 3 blocks x 16 KB of static smem per SM need the 64 KB carveout
+        k.insert("indexer_score_tc75", kern);
+    }
     if t16_warp_had() {
         for name in ["t16_pre_warp", "t16_post_warp"] { k.insert(name, g.kernel(name)?); }
     }
@@ -311,9 +322,14 @@ fn pre_dev_nt() -> usize {
     *P.get_or_init(|| std::env::var("DSX_PRE_DEV_NT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
-fn stream_main_weight() -> f64 {
-    static W: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *W.get_or_init(|| std::env::var("DSX_STREAM_MAIN_W").ok().and_then(|v| v.parse().ok()).unwrap_or(2.0))
+fn stream_main_weight(symmetric_aux: bool) -> f64 {
+    static ENV_W: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    if let Some(v) = *ENV_W.get_or_init(|| std::env::var("DSX_STREAM_MAIN_W").ok().and_then(|v| v.parse().ok())) {
+        return v;
+    }
+    // Two symmetric x16 links share prefill expert streaming 1:1 (default 2.0 was tuned for x16+x4 where GPU1's link
+    // was slow and GPU1 already carried a larger fixed expert set).
+    if symmetric_aux { 1.0 } else { 2.0 }
 }
 
 pub(crate) const SUB: usize = 256; // indexer queries per pass (bounds the [queries][positions] score matrix)
@@ -604,6 +620,7 @@ impl GpuModel<'_> {
     }
 
     pub(super) fn prefill_pass(&mut self, pb: &PrefillBufs, tokens: &[u32], last: bool, all_logits: bool) -> Result<Option<Vec<Vec<f32>>>> {
+        self.mark_tp2_kv_dirty();
         // tiering: prefill is busy time (no page-cache warming or SSD copies beside it)
         if let Some(t) = self.tier {
             t.note_busy();
@@ -980,11 +997,28 @@ impl GpuModel<'_> {
             self.lora_down(&lo.wo_a, pb.attn_out(), nh * hd, false, n, super::looped::Z_WOA)?;
         }
         self.fake_fp8(pb.attn_out(), n * nh * hd)?;
-        // grouped output projection: group gi takes o[:, gi*gsz..] -> r[:, gi*olora..]; done as per-group GEMMs
+        // grouped output projection: group gi takes o[:, gi*gsz..] -> r[:, gi*olora..]
         let gsz = nh * hd / c.o_groups;
-        for gi in 0..c.o_groups {
-            // gather the group's columns: o is [n][nh*hd]; GEMM with ld = nh*hd needs a strided input -> copy via to_f16 per row block
-            self.gemm_group(pb, &l.o_a, gi * c.o_lora, c.o_lora, gsz, pb.attn_out() + (gi * gsz * 4) as u64, nh * hd, pb.r.ptr + (gi * c.o_lora * 4) as u64, c.o_groups * c.o_lora, n)?;
+        if n <= crate::handoff::MAXT && l.o_a.q6.is_some() && c.o_lora % 16 == 0 {
+            let ([lo, hi, sc, d_p], _, _) = l.o_a.planes(0);
+            let oa_rows = c.o_groups * c.o_lora;
+            let kn = if l.o_a.ty == GType::Q5K { "gemv_q5g4" } else { "gemv_q6g4" };
+            self.g.launch(
+                self.k[kn],
+                ((oa_rows as u32).div_ceil(16), 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(lo), Arg::P(pb.attn_out()), Arg::P(pb.r.ptr),
+                    Arg::I(oa_rows as i32), Arg::I(gsz as i32), Arg::I(n as i32), Arg::I((nh * hd) as i32), Arg::I(oa_rows as i32),
+                    Arg::P(hi), Arg::P(sc), Arg::P(d_p), Arg::I(c.o_lora as i32), Arg::I(gsz as i32),
+                ],
+            )?;
+        } else {
+            for gi in 0..c.o_groups {
+                // gather the group's columns: o is [n][nh*hd]; GEMM with ld = nh*hd needs a strided input -> copy via to_f16 per row block
+                self.gemm_group(pb, &l.o_a, gi * c.o_lora, c.o_lora, gsz, pb.attn_out() + (gi * gsz * 4) as u64, nh * hd, pb.r.ptr + (gi * c.o_lora * 4) as u64, c.o_groups * c.o_lora, n)?;
+            }
         }
         let nr = n * c.o_groups * c.o_lora;
         if let Some(lo) = &lora {
@@ -1062,6 +1096,8 @@ impl GpuModel<'_> {
         let tn_all = r0 + n; // chunk length (every pass ends at the chunk's last row)
         let keep0 = tn_all.saturating_sub(cone); // chunk row of keep_tail row 0
         let tail_start = if li == c.cand_layer { keep0 } else { usize::MAX };
+        // Turing tensor-core indexer: 32 heads x 128 dims only (its fragment layout), loaded only when g.arch == 75 and DSX_INDEX_TC != 0
+        let tc75 = self.g.arch == 75 && nhh == 32 && id == 128 && self.k.contains_key("indexer_score_tc75");
         for s0 in (0..n).step_by(SUB) {
             let rows = SUB.min(n - s0);
             let ns: Vec<i32> = (0..rows).map(|t| ((p0 + r0 + s0 + t + 1) / ratio) as i32).collect();
@@ -1073,13 +1109,27 @@ impl GpuModel<'_> {
                 continue;
             }
             self.up(pb, pb.ns.ptr, &ns)?;
-            self.g.launch(
-                self.k["indexer_score"],
-                ((n_max as u32).div_ceil(8), rows as u32, 1),
-                256,
-                0,
-                &[Arg::P(pb.iq.ptr + (s0 * nhh * id * 4) as u64), Arg::P(kc), Arg::P(pb.iw.ptr + (s0 * nhh * 4) as u64), Arg::P(pb.score.ptr), Arg::P(pb.ns.ptr), Arg::I(n_max as i32), Arg::I(nhh as i32), Arg::I(id as i32)],
-            )?;
+            let (qp, wp) = (pb.iq.ptr + (s0 * nhh * id * 4) as u64, pb.iw.ptr + (s0 * nhh * 4) as u64);
+            if tc75 {
+                // 4 queries per block; the position tiles split over `seg` blocks per query group so ~6 blocks per SM queue (3 resident)
+                let qb = rows.div_ceil(4);
+                let seg = (self.g.sms * 6).div_ceil(qb).clamp(1, n_max.div_ceil(64));
+                self.g.launch(
+                    self.k["indexer_score_tc75"],
+                    (qb as u32, seg as u32, 1),
+                    128,
+                    0,
+                    &[Arg::P(qp), Arg::P(kc), Arg::P(wp), Arg::P(pb.score.ptr), Arg::P(pb.ns.ptr), Arg::I(n_max as i32), Arg::I(nhh as i32), Arg::I(id as i32), Arg::I(rows as i32)],
+                )?;
+            } else {
+                self.g.launch(
+                    self.k["indexer_score"],
+                    ((n_max as u32).div_ceil(8), rows as u32, 1),
+                    256,
+                    0,
+                    &[Arg::P(qp), Arg::P(kc), Arg::P(wp), Arg::P(pb.score.ptr), Arg::P(pb.ns.ptr), Arg::I(n_max as i32), Arg::I(nhh as i32), Arg::I(id as i32)],
+                )?;
+            }
             let rr = crate::topk::Rows { scores: pb.score.ptr, lds: n_max, rows, ns: pb.ns.ptr, n_max };
             // the top-k scratch is shared with decode: never let a pass write past it
             let need = crate::topk::TopK::topk_scratch(n_max, c.idx_topk, rows).max(if li == c.cand_layer { crate::topk::TopK::blocks_scratch(n_max, c.cand_block, c.cand_blocks, rows) } else { 0 });
@@ -1166,7 +1216,9 @@ impl GpuModel<'_> {
         // changes the order of the f32 sums, and so the output in the last bits)
         let streamers: Vec<usize> = (0..self.aux.len()).filter(|&i| !self.skip_experts && self.aux[i].pre.as_ref().is_some_and(|p| !p.estage.is_empty())).collect();
         let rel = |gbs: f64| ((gbs / self.main_gbs * 4.0).round() / 4.0).max(0.25);
-        let bw: Vec<f64> = std::iter::once(stream_main_weight()).chain(streamers.iter().map(|&i| rel(self.aux[i].pre.as_ref().unwrap().link_gbs))).collect();
+        let aux_rels: Vec<f64> = streamers.iter().map(|&i| rel(self.aux[i].pre.as_ref().unwrap().link_gbs)).collect();
+        let symmetric_aux = !aux_rels.is_empty() && aux_rels.iter().all(|&r| r >= 0.75);
+        let bw: Vec<f64> = std::iter::once(stream_main_weight(symmetric_aux)).chain(aux_rels).collect();
         let mut queued: Vec<f64> = bw.iter().enumerate().map(|(j, b)| if j == 0 { 0.0 } else { (n * d * 6) as f64 / b }).collect();
         let mut aux_spans: Vec<Vec<(usize, usize, usize)>> = vec![vec![]; self.aux.len()];
         let mut main_spans = Vec::with_capacity(spans.len());

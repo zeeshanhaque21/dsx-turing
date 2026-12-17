@@ -1,4 +1,9 @@
-//! Speculative decoding drafts that cost nothing to make: continuations looked up in the context itself.
+//! Speculative decoding drafts and online verify-length governor.
+//! Re-exports the pure-Rust `dsx_core::{draft, suffix, verify_gov}` modules and provides `SpecControl`
+//! (legacy heuristic behind `DSX_SPEC_LEGACY=1`, or delegated to `VerifyGovernor` by default) plus
+//! `SuffixDrafter` v5 zero-VRAM lookup drafting.
+
+pub use dsx_core::{draft, suffix, verify_gov};
 
 /// Up to `k` tokens that followed the most recent earlier occurrence of the context's last 3 (else 2) tokens.
 pub fn lookup(ctx: &[u32], k: usize) -> Vec<u32> {
@@ -102,6 +107,9 @@ pub struct Learned {
     pub unprofitable: u64,
     #[serde(default)]
     pub calib: Vec<Vec<[u32; 2]>>,
+    /// Online VerifyGovernor state (monotone cost table + RLS + context-binned acceptance).
+    #[serde(default)]
+    pub gov: Option<dsx_core::verify_gov::GovState>,
 }
 
 /// confidence-head logits are binned per unit from -CONF_BINS/2 to CONF_BINS/2
@@ -234,7 +242,7 @@ impl SpecControl {
     }
 
     pub fn learned(&self) -> Learned {
-        Learned { probe_gap: self.probe_gap, conf_paid: self.conf_paid, hit: self.hit.clone(), since_paid: self.since_paid, skip_until: 0, ms_on: self.ms_on, ms_off: self.ms_off, unprofitable: self.unprofitable, calib: self.calib.clone() }
+        Learned { probe_gap: self.probe_gap, conf_paid: self.conf_paid, hit: self.hit.clone(), since_paid: self.since_paid, skip_until: 0, ms_on: self.ms_on, ms_off: self.ms_off, unprofitable: self.unprofitable, calib: self.calib.clone(), gov: None }
     }
 
     /// continue from what an earlier run learned (sizes that do not fit are ignored)
@@ -524,7 +532,7 @@ mod tests {
         assert_eq!((d.probe_gap, d.since_paid), (super::PROBE_MIN, 0));
         // sizes that do not fit are ignored
         let mut e = super::SpecControl::new(5);
-        e.resume(&super::Learned { probe_gap: 9999, conf_paid: 2.0, hit: vec![0.5; 3], since_paid: 7, skip_until: 0, ms_on: None, ms_off: Some(-1.0), unprofitable: 0, calib: vec![] });
+        e.resume(&super::Learned { probe_gap: 9999, conf_paid: 2.0, hit: vec![0.5; 3], since_paid: 7, skip_until: 0, ms_on: None, ms_off: Some(-1.0), unprofitable: 0, calib: vec![], gov: None });
         assert_eq!(e.ms_off, None);
         assert_eq!((e.probe_gap, e.conf_paid, e.hit.len(), e.since_paid), (super::PROBE_MIN, 1.0, 5, 7));
     }

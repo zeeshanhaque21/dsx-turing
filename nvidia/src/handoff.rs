@@ -294,9 +294,14 @@ impl CpuWorker {
                     x.copy_from_slice(xch.x(nt));
                     let (sel, wts) = (xch.sel(nt * top_k).to_vec(), xch.wts(nt * top_k).to_vec());
                     if let Some(t) = tier {
-                        t.note_picks(l, &sel, top_k, if nt == 1 { defer() } else { None });
+                        // dropped slots (idx -1, DSX_VERIFY_TAIL) are no picks, and note_picks casts the id to usize:
+                        // hand it an id past every table so it skips them
+                        let live: Vec<i32> = sel.iter().map(|&e| if (0..ne as i32).contains(&e) { e } else { i32::MAX }).collect();
+                        t.note_picks(l, &live, top_k, if nt == 1 { defer() } else { None });
                         if vi + 1 == nv {
-                            t.note_decode();
+                            for _ in 0..nt {
+                                t.note_decode();
+                            }
                         }
                     }
                     // inputs copied: under DSX_DEFER the main GPU may now publish the next layer over them
@@ -315,7 +320,12 @@ impl CpuWorker {
                     let (mut dexperts, mut dw): (Vec<usize>, Vec<f32>) = (vec![], vec![]);
                     for t in 0..nt {
                         for j in 0..top_k {
-                            let e = sel[t * top_k + j] as usize;
+                            let e = sel[t * top_k + j];
+                            // dropped slot (DSX_VERIFY_TAIL: idx -1, wts 0) or bad route: no pick, so no score, on_cpu or expert access
+                            if e < 0 || (e as usize) >= ne {
+                                continue;
+                            }
+                            let e = e as usize;
                             let a = &sc[l * ne + e];
                             a.store((f32::from_bits(a.load(Ordering::Relaxed)) + 1.0).to_bits(), Ordering::Relaxed);
                             pk[0].fetch_add(1, Ordering::Relaxed);
@@ -391,8 +401,8 @@ impl CpuWorker {
                         xch.flag(CPUD).store(seq, Ordering::Release);
                     }
                     if vi + 1 == nv {
-                        // end of a token: decay the usage scores (after the flag, off the critical path)
-                        let dk = decay();
+                        // end of a step: decay the usage scores per token (not per step) for multi-token batch/verify
+                        let dk = decay().powi(nt as i32);
                         for a in sc.iter() {
                             let v = f32::from_bits(a.load(Ordering::Relaxed));
                             if v != 0.0 {

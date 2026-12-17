@@ -24,7 +24,8 @@ use std::time::Instant;
 
 use anyhow::Result;
 
-use super::engine::{Engine, Finish, GenParams, GenStats};
+use super::batch_sched::{DramBudgetAdmission, DramBudgetConfig, DpTimeSlicer, StepKind};
+use super::engine::{BatchEngine, Engine, Finish, GenParams, GenStats};
 use super::prefix::{
     best_rewind_point, choose_prefix_reuse, classify_lineage, longest_common_prefix, select_session, CacheAction,
     CheckpointPosition, LineageAction, RewindPoint, SessionCandidate, StateKind,
@@ -59,6 +60,8 @@ pub struct RealEngineArgs {
     pub prefix_anchor_tokens: usize,
     /// checkpoint directory holding DSpark's `mtp.*` shards: speculative decoding (None = off)
     pub dspark: Option<PathBuf>,
+    /// max concurrent sequences for continuous batching (`1` = single-stream fast path, `2..=8` = batched engine)
+    pub parallel: usize,
 }
 
 /// Prompt-boundary snapshots kept for rewinding in the single-lineage fast path. A snapshot copies every layer's
@@ -88,6 +91,15 @@ impl CheckpointPosition for PrefixCheckpoint {
     }
 }
 
+/// Zero-VRAM adaptive suffix speculation for the single-stream engine (`DSX_SERVER_SUFFIX_SPEC=1`, no `--dspark`): drafts are
+/// copied from the prompt and the tokens generated so far (about 0.05 ms of host work per step), so a verify pass stays
+/// exact at any temperature, and the governor picks the draft length by the measured gain (0 = a plain step). The drafter is
+/// re-indexed per request; the governor keeps what it learned (verify cost per row count, acceptance) across requests.
+struct SuffixSpec {
+    drafter: dsx_core::suffix::SuffixDrafter,
+    gov: dsx_core::verify_gov::VerifyGovernor,
+}
+
 struct Real {
     gm: GpuModel<'static>,
     /// single-lineage fast path (`--cache-sessions 1`)
@@ -99,6 +111,8 @@ struct Real {
     vision: Option<VisionWeights>,
     /// DSpark drafts and their live control (None = plain decoding)
     spec: Option<(crate::gpumodel::DsparkGpu, crate::spec::SpecControl)>,
+    /// suffix speculation (None = plain decoding, or DSpark's drafts)
+    suffix: Option<SuffixSpec>,
 }
 
 // GPU state is created and used only on the engine thread (EngineHandle::spawn builds us there).
@@ -187,7 +201,23 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
     } else {
         None
     };
-    Ok(Box::new(Real { gm, cached: vec![], checkpoints: Vec::new(), multi, stats: GenStats::default(), vision, spec }))
+    // DSX_SERVER_SUFFIX_SPEC=1: zero-VRAM suffix speculation, only when DSpark is not asked for (its drafts and controller
+    // own that path). Verify passes need the CPU expert worker and prefill's buffers; without them it stays off.
+    let suffix = if std::env::var("DSX_SERVER_SUFFIX_SPEC").is_ok_and(|v| v == "1") {
+        if args.dspark.is_some() {
+            tracing::warn!("DSX_SERVER_SUFFIX_SPEC=1 ignored: --dspark is set");
+            None
+        } else if !gm.can_verify() {
+            tracing::warn!("DSX_SERVER_SUFFIX_SPEC=1 ignored: verify passes need the CPU expert worker (a GGUF export, DSX_SYNC_MOE unset) and prefill buffers of at least 8 rows (--chunk >= 8)");
+            None
+        } else {
+            tracing::info!(event = "suffix_spec", "suffix speculative decoding on (zero VRAM, draft length by measured gain)");
+            Some(SuffixSpec { drafter: dsx_core::suffix::SuffixDrafter::new(), gov: dsx_core::verify_gov::VerifyGovernor::default() })
+        }
+    } else {
+        None
+    };
+    Ok(Box::new(Real { gm, cached: vec![], checkpoints: Vec::new(), multi, stats: GenStats::default(), vision, spec, suffix }))
 }
 
 /// The image-aware prefix-cache key: every image span position carries the same token id, so key those positions by
@@ -314,7 +344,7 @@ impl Real {
         let mut sampler = Sampler::from_params(p);
         let mut hes = p.hesitation.clone();
         let mut cached_push = |t: u32, _pos: usize| self.cached.push(t);
-        let (fin, _raw, steps) = decode_tokens(&mut self.gm, self.spec.as_mut(), &mut sampler, &mut hes, logits, p.max_new, p.images.is_empty(), emit, &mut cached_push, prompt)?;
+        let (fin, _raw, steps) = decode_tokens(&mut self.gm, self.spec.as_mut(), self.suffix.as_mut(), &mut sampler, &mut hes, logits, p.max_new, p.images.is_empty(), emit, &mut cached_push, prompt)?;
         profile_steps += if profile { steps } else { 0 };
         self.stats = GenStats { prefill: Some(prefill), decode: Some(td.elapsed()), cached_prompt_tokens: decision.start };
         if let Some((busy0, picks0, split0)) = counters0 {
@@ -345,7 +375,7 @@ impl Real {
     fn generate_multi(&mut self, prompt: &[u32], p: &GenParams, cached: &mut dyn FnMut(usize), emit: &mut dyn FnMut(u32) -> bool) -> Result<Finish> {
         // Take the manager out so the GPU model and the cache can be borrowed independently.
         let mut cache = self.multi.take().expect("multi cache");
-        let r = multi_request(&mut self.gm, self.vision.as_ref(), &mut cache, self.spec.as_mut(), prompt, p, cached, emit);
+        let r = multi_request(&mut self.gm, self.vision.as_ref(), &mut cache, self.spec.as_mut(), self.suffix.as_mut(), prompt, p, cached, emit);
         if r.is_err() {
             // the device state and the active lineage's `cached` tokens may disagree after a failed prefill or rewind:
             // forget that lineage so the next request restores a parked session or prefills cold
@@ -555,6 +585,7 @@ fn multi_request(
     vision: Option<&VisionWeights>,
     cache: &mut SessionCache,
     mut spec: Option<&mut (crate::gpumodel::DsparkGpu, crate::spec::SpecControl)>,
+    suffix: Option<&mut SuffixSpec>,
     prompt: &[u32],
     p: &GenParams,
     cached: &mut dyn FnMut(usize),
@@ -913,7 +944,7 @@ fn multi_request(
             }
         }
     };
-    let (fin, raw, generated) = decode_tokens(gm, spec, &mut sampler, &mut hes, logits, p.max_new, images_empty, emit, &mut push, prompt)?;
+    let (fin, raw, generated) = decode_tokens(gm, spec, suffix, &mut sampler, &mut hes, logits, p.max_new, images_empty, emit, &mut push, prompt)?;
     let live_logits = raw;
     if let Some(sid) = session_id {
         cache.hit(sid);
@@ -1045,12 +1076,15 @@ fn save_spec_state(dg: &crate::gpumodel::DsparkGpu, ctl: &crate::spec::SpecContr
 }
 
 /// Decode up to `max_new` tokens from `logits`, speculatively with DSpark when `spec` is given and `spec_ok` (per token
-/// by SpecControl: 0 drafts = a plain step). `push(token, pos)` is called for every token that entered the model state.
+/// by SpecControl: 0 drafts = a plain step), else with suffix drafts when `suffix` is given and `spec_ok` (per token by the
+/// governor's measured gain: no match or a plan of 0 drafts = a plain step). `push(token, pos)` is called for every token
+/// that entered the model state.
 /// Returns how it finished, the raw logits after the last token, and how many tokens went through the model.
 #[allow(clippy::too_many_arguments)]
 fn decode_tokens(
     gm: &mut GpuModel<'static>,
     mut spec: Option<&mut (crate::gpumodel::DsparkGpu, crate::spec::SpecControl)>,
+    suffix: Option<&mut SuffixSpec>,
     sampler: &mut Sampler,
     hes: &mut Option<super::engine::Hesitation>,
     logits: Vec<f32>,
@@ -1062,6 +1096,12 @@ fn decode_tokens(
 ) -> Result<(Finish, Vec<f32>, usize)> {
     if let Some((_, ctl)) = spec.as_deref_mut() {
         ctl.begin(prompt);
+    }
+    // suffix drafts only where DSpark's do not run (the two never share a pass); the drafter starts from this request's
+    // prompt, which is exactly the model state the decode continues from
+    let mut suffix = suffix.filter(|_| spec.is_none() && spec_ok);
+    if let Some(sx) = suffix.as_deref_mut() {
+        sx.drafter.index_prompt(prompt);
     }
     let mut fin = Finish::Length;
     let mut raw = logits;
@@ -1108,6 +1148,10 @@ fn decode_tokens(
             if let Some((_, ctl)) = spec.as_deref_mut() {
                 ctl.note_token(tok);
             }
+            // the context the next draft continues: prompt + every token emitted so far, `tok` included
+            if let Some(sx) = suffix.as_deref_mut() {
+                sx.drafter.commit(&[tok]);
+            }
             if gm.pos + 1 >= gm.max_ctx() {
                 break;
             }
@@ -1147,6 +1191,31 @@ fn decode_tokens(
                 let l = l.max(1).min(d.len().min(want));
                 (d, c, dms, l)
             });
+            // suffix drafts (DSpark off): the longest earlier repeat of the context, cut to the governor's plan; no match, a
+            // plan of 0 or no room is a plain step. `sfx_ctx` is the acceptance context the pass is filed under.
+            let mut sfx_ctx = 0u8;
+            let drafted = match (drafted, suffix.as_deref_mut()) {
+                (None, Some(sx)) if room > 0 && gm.pos > 0 => {
+                    let td0 = Instant::now();
+                    match sx.drafter.draft(room) {
+                        Some(dr) => {
+                            let dms = td0.elapsed().as_secs_f64() * 1e3;
+                            // raw still holds the logits `tok` was sampled from: the main model's confidence in it
+                            let ctx = dsx_core::verify_gov::ctx_bin(true, crate::spec::top_prob(&raw) as f32, dr.len_bucket(), dr.locked);
+                            let offer = sx.gov.offer(dsx_core::verify_gov::Src::Sam, dr.toks.len(), ctx);
+                            let k = sx.gov.plan(&[offer], room).k.min(dr.toks.len());
+                            sfx_ctx = ctx;
+                            if k > 0 {
+                                Some((dr.toks, Vec::new(), dms, k))
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
+                    }
+                }
+                (d, _) => d,
+            };
             let Some((d, conf, dms, l)) = drafted else {
                 let ts = Instant::now();
                 raw = gm.step(tok)?;
@@ -1154,6 +1223,9 @@ fn decode_tokens(
                     ctl.note_step(ts.elapsed().as_secs_f64() * 1e3);
                     ctl.note_conf(crate::spec::top_prob(&raw));
                     dg.observe(&*gm, gm.pos - 1)?;
+                }
+                if let Some(sx) = suffix.as_deref_mut() {
+                    sx.gov.note_step(ts.elapsed().as_secs_f64() * 1e3, None, 0.0);
                 }
                 steps += 1;
                 push(tok, gm.pos);
@@ -1167,6 +1239,7 @@ fn decode_tokens(
             let lv = gm.verify_spec(&pb, &toks);
             gm.pb = Some(pb);
             let lv = lv?;
+            let vms = tv.elapsed().as_secs_f64() * 1e3;
             // exact speculative sampling: each draft is accepted with its probability under this request's sampling,
             // the first rejection resamples from the rest (greedy: argmax agreement)
             let mut j = 0;
@@ -1205,6 +1278,16 @@ fn decode_tokens(
                 }
             }
             gm.keep(1 + kept)?;
+            if let Some(sx) = suffix.as_deref_mut() {
+                // the governor learns this pass (verify cost of 1 + l rows, l drafts offered, j accepted); the drafter takes
+                // the accepted drafts that stayed (`tok` was committed when it was emitted, the bonus token comes next turn)
+                let mut obs = dsx_core::verify_gov::PassObs::new(dsx_core::verify_gov::Src::Sam, l, j, dms, vms);
+                obs.ctx = sfx_ctx;
+                sx.gov.note_pass(&obs);
+                if kept > 0 {
+                    sx.drafter.commit(&d[..kept]);
+                }
+            }
             if let Some((dg, ctl)) = spec.as_deref_mut() {
                 dg.observe_span(&*gm, p0, 0, kept + 1)?;
                 for v in &lv[..=kept] {
@@ -1232,4 +1315,195 @@ fn decode_tokens(
         save_spec_state(dg, ctl);
     }
     Ok((fin, raw, steps))
+}
+
+/// Active request state inside [`RealBatch`].
+struct BatchReq {
+    id: u64,
+    slot_idx: usize,
+    prompt: Vec<u32>,
+    prefilled: usize,
+    sampler: Sampler,
+    hes: Option<super::engine::Hesitation>,
+    next_tok: Option<u32>,
+    ready_decode: bool,
+}
+
+/// Continuous-batching engine implementing [`BatchEngine`] for up to `B <= 8` concurrent streams.
+///
+/// Uses [`DramBudgetAdmission`] to prevent DDR4 bandwidth collapse under multi-stream MoE offload
+/// and [`DpTimeSlicer`] to keep prefill chunks (PCIe-bound) and decode steps (DRAM-bound) strictly
+/// non-overlapping.
+struct RealBatch {
+    gm: GpuModel<'static>,
+    scratch: crate::gpumodel::BatchScratch,
+    slots: Vec<crate::gpumodel::KvSlot>,
+    free_slots: Vec<usize>,
+    reqs: Vec<BatchReq>,
+    admission: DramBudgetAdmission,
+    slicer: DpTimeSlicer,
+    chunk: usize,
+}
+
+unsafe impl Send for RealBatch {}
+
+/// Construct a continuous-batching GPU engine for `--parallel N` (`2..=8`).
+pub fn real_batch_engine(args: &RealEngineArgs) -> Result<Box<dyn BatchEngine>> {
+    let max_slots = args.parallel.clamp(1, crate::handoff::MAXT);
+    let m: &'static Model = Box::leak(Box::new(if args.model.is_dir() {
+        Model::load_hf(&args.model)?
+    } else {
+        Model::load(&args.model, args.engram.as_deref(), args.overlay.as_deref())?
+    }));
+    // Reserve GPU0 VRAM for `max_slots` KV slots + 8 MB batch scratch before placing experts.
+    let slot_bytes = crate::gpumodel::KvSlot::estimate_bytes(m, args.ctx);
+    let extra_gb = ((max_slots * slot_bytes + (16 << 20)) as f64) / 1e9;
+    let gpu0_gb = if args.gpu0_gb < 0.0 {
+        args.gpu0_gb - extra_gb
+    } else {
+        (args.gpu0_gb - extra_gb).max(0.0)
+    };
+    let pl = Placement {
+        gpu0_gb,
+        aux_gb: args.gpu1_gb,
+        arena_gb: args.arena_gb,
+        prefill_chunk: args.chunk,
+        rank: args.rank.clone(),
+    };
+    let gm = GpuModel::with_placement_draft(m, -1, args.ctx, pl, 0)?;
+    let scratch = crate::gpumodel::BatchScratch::new(&gm)?;
+    let mut slots = Vec::with_capacity(max_slots);
+    let mut free_slots = Vec::with_capacity(max_slots);
+    for i in 0..max_slots {
+        slots.push(crate::gpumodel::KvSlot::new(&gm, args.ctx)?);
+        free_slots.push(max_slots - 1 - i);
+    }
+    let total_slot_mb: f64 = slots.iter().map(|s| s.vram_bytes).sum::<usize>() as f64 / 1e6;
+    let expert_bytes = m.layers.first().and_then(|l| l.experts.first()).map_or(9_200_000.0, |e| {
+        (e.gate.bytes().len() + e.up.bytes().len() + e.down.bytes().len()) as f64
+    });
+    tracing::info!(
+        max_slots,
+        ctx = args.ctx,
+        kv_pool_mb = format_args!("{total_slot_mb:.1}"),
+        expert_mb = format_args!("{:.2}", expert_bytes / 1e6),
+        "continuous-batching GPU engine ready"
+    );
+    let cfg = DramBudgetConfig {
+        max_slots,
+        expert_bytes,
+        n_layers: m.cfg.n_layers,
+        ..DramBudgetConfig::default()
+    };
+    Ok(Box::new(RealBatch {
+        gm,
+        scratch,
+        slots,
+        free_slots,
+        reqs: Vec::with_capacity(max_slots),
+        admission: DramBudgetAdmission::new(cfg),
+        slicer: DpTimeSlicer::new(0.50, 250.0),
+        chunk: args.chunk.max(128),
+    }))
+}
+
+impl BatchEngine for RealBatch {
+    fn has_room(&self) -> bool {
+        !self.free_slots.is_empty() && self.admission.can_admit(self.reqs.len())
+    }
+
+    fn start(&mut self, id: u64, prompt: &[u32], p: &GenParams) -> Result<()> {
+        anyhow::ensure!(!prompt.is_empty(), "empty prompt");
+        let slot_idx = self.free_slots.pop().ok_or_else(|| anyhow::anyhow!("no free KV slot"))?;
+        self.slots[slot_idx].reset();
+        self.reqs.push(BatchReq {
+            id,
+            slot_idx,
+            prompt: prompt.to_vec(),
+            prefilled: 0,
+            sampler: Sampler::new(p.temperature, p.top_p, p.seed),
+            hes: p.hesitation.clone(),
+            next_tok: None,
+            ready_decode: false,
+        });
+        Ok(())
+    }
+
+    fn step(&mut self) -> Result<Vec<(u64, u32)>> {
+        let has_decode = self.reqs.iter().any(|r| r.ready_decode);
+        let has_prefill = self.reqs.iter().any(|r| !r.ready_decode);
+        match self.slicer.next_action(has_decode, has_prefill) {
+            StepKind::Idle => Ok(vec![]),
+            StepKind::Prefill => {
+                let t0 = Instant::now();
+                let ri = self.reqs.iter().position(|r| !r.ready_decode).unwrap();
+                let (slot_idx, start, total) = (self.reqs[ri].slot_idx, self.reqs[ri].prefilled, self.reqs[ri].prompt.len());
+                let cone = self.gm.cone();
+                let mut end = (start + self.chunk).min(total);
+                if end < total && total - end < cone {
+                    end = total.saturating_sub(cone).max(start + 1);
+                }
+                let is_last = end == total;
+                let chunk = self.reqs[ri].prompt[start..end].to_vec();
+                let logits = self.gm.prefill_slot_chunk(&mut self.slots[slot_idx], &chunk, is_last)?;
+                self.slicer.finish_prefill(t0.elapsed().as_secs_f64() * 1e3);
+                self.reqs[ri].prefilled = end;
+                if let Some(mut raw) = logits {
+                    if let Some(h) = &self.reqs[ri].hes {
+                        for &id in h.ids.iter() {
+                            if let Some(v) = raw.get_mut(id as usize) {
+                                *v -= h.lambda;
+                            }
+                        }
+                    }
+                    let tok = self.reqs[ri].sampler.sample(&raw);
+                    if self.reqs[ri].hes.as_ref().is_some_and(|h| tok == h.close) {
+                        self.reqs[ri].hes = None;
+                    }
+                    self.reqs[ri].next_tok = Some(tok);
+                    self.reqs[ri].ready_decode = true;
+                    return Ok(vec![(self.reqs[ri].id, tok)]);
+                }
+                Ok(vec![])
+            }
+            StepKind::Decode => {
+                let t0 = Instant::now();
+                let dec_indices: Vec<usize> = self.reqs.iter().enumerate().filter(|(_, r)| r.ready_decode).map(|(i, _)| i).collect();
+                let active_slots: Vec<usize> = dec_indices.iter().map(|&i| self.reqs[i].slot_idx).collect();
+                let tokens: Vec<u32> = dec_indices.iter().map(|&i| self.reqs[i].next_tok.unwrap()).collect();
+                let picks_before = self.gm.cpu_picks();
+                let logits_batch = self.gm.decode_batch_step(&self.scratch, &mut self.slots, &active_slots, &tokens)?;
+                let picks_after = self.gm.cpu_picks();
+                let cpu_picks_step = picks_after.1.saturating_sub(picks_before.1) as usize;
+                self.admission.observe_step(dec_indices.len(), cpu_picks_step, cpu_picks_step);
+                self.slicer.finish_decode(t0.elapsed().as_secs_f64() * 1e3);
+
+                let mut out = Vec::with_capacity(dec_indices.len());
+                for (&ri, mut raw) in dec_indices.iter().zip(logits_batch.into_iter()) {
+                    if let Some(h) = &self.reqs[ri].hes {
+                        for &id in h.ids.iter() {
+                            if let Some(v) = raw.get_mut(id as usize) {
+                                *v -= h.lambda;
+                            }
+                        }
+                    }
+                    let tok = self.reqs[ri].sampler.sample(&raw);
+                    if self.reqs[ri].hes.as_ref().is_some_and(|h| tok == h.close) {
+                        self.reqs[ri].hes = None;
+                    }
+                    self.reqs[ri].next_tok = Some(tok);
+                    out.push((self.reqs[ri].id, tok));
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    fn finish(&mut self, id: u64) {
+        if let Some(pos) = self.reqs.iter().position(|r| r.id == id) {
+            let req = self.reqs.remove(pos);
+            self.slots[req.slot_idx].reset();
+            self.free_slots.push(req.slot_idx);
+        }
+    }
 }

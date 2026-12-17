@@ -65,6 +65,35 @@ enum Cmd {
         #[arg(long, default_value_t = 50)]
         iters: usize,
     },
+    /// Benchmark continuous-batching decode across 1..=8 concurrent streams in a single model load.
+    #[cfg(feature = "cuda")]
+    BenchBatch {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        engram: Option<PathBuf>,
+        /// prompt token ids, comma separated, or @file
+        #[arg(long)]
+        ids: String,
+        /// batch sizes to sweep (e.g. "1,4,8")
+        #[arg(long, default_value = "1,4,8")]
+        streams: String,
+        /// decode steps per batch size
+        #[arg(short, default_value_t = 64)]
+        n: usize,
+        #[arg(long, default_value_t = 16384)]
+        ctx: usize,
+        #[arg(long, default_value_t = 512)]
+        chunk: usize,
+        #[arg(long = "main-gb", value_name = "GB", default_value_t = -1.5, allow_negative_numbers = true)]
+        gpu0_gb: f64,
+        #[arg(long = "aux-gb", value_name = "GB", default_value_t = -1.0, allow_negative_numbers = true)]
+        gpu1_gb: f64,
+        #[arg(long, default_value_t = 0.0)]
+        arena_gb: f64,
+        #[arg(long)]
+        rank: Option<PathBuf>,
+    },
     /// DSpark acceptance on the GPU engine (a GGUF plus the checkpoint's mtp.* shards): greedy decode on the GPUs, a
     /// draft from the CPU reference after every token, scored against the tokens the model actually produces next.
     /// Prints one `dspark-json` line (per draft: accepted count and confidences) for offline cost models.
@@ -496,6 +525,100 @@ fn main() -> Result<()> {
         #[cfg(feature = "cuda")]
         Cmd::BenchGemv { iters } => bench_gemv(iters)?,
         #[cfg(feature = "cuda")]
+        Cmd::BenchBatch { model, engram, ids, streams, n, ctx, chunk, gpu0_gb, gpu1_gb, arena_gb, rank } => {
+            let text = match ids.trim().strip_prefix('@') {
+                Some(f) => std::fs::read_to_string(f)?,
+                None => ids.clone(),
+            };
+            let prompt: Vec<u32> = text
+                .split(|ch: char| ch == ',' || ch.is_whitespace())
+                .filter(|x| !x.is_empty())
+                .map(|x| x.parse())
+                .collect::<std::result::Result<_, _>>()?;
+            let bs: Vec<usize> = streams.split(',').filter(|s| !s.trim().is_empty()).map(|s| s.trim().parse::<usize>()).collect::<std::result::Result<_, _>>()?;
+            let max_b = bs.iter().copied().max().unwrap_or(1).clamp(1, 8);
+            let m = Model::load(&model, engram.as_deref(), None)?;
+            let slot_bytes = dsx::gpumodel::KvSlot::estimate_bytes(&m, ctx);
+            let extra_gb = ((max_b * slot_bytes + (16 << 20)) as f64) / 1e9;
+            let adj_gpu0 = if gpu0_gb < 0.0 { gpu0_gb - extra_gb } else { (gpu0_gb - extra_gb).max(0.0) };
+            let pl = dsx::gpumodel::Placement { gpu0_gb: adj_gpu0, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank };
+            let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, pl)?;
+            let scratch = dsx::gpumodel::BatchScratch::new(&gm)?;
+            let mut slots = Vec::with_capacity(max_b);
+            for _ in 0..max_b {
+                slots.push(dsx::gpumodel::KvSlot::new(&gm, ctx)?);
+            }
+            let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+            let tf: Option<Vec<u32>> = match std::env::var("DSX_BENCH_TF") {
+                Ok(f) => Some(std::fs::read_to_string(f)?.split_whitespace().map(|x| x.parse()).collect::<std::result::Result<_, _>>()?),
+                Err(_) => None,
+            };
+            let out_prefix = std::env::var("DSX_BENCH_OUT").ok();
+            for &b in &bs {
+                anyhow::ensure!((1..=8).contains(&b), "batch size {b} out of 1..=8");
+                let mut cur_toks = Vec::with_capacity(b);
+                let active: Vec<usize> = (0..b).collect();
+                for s in 0..b {
+                    slots[s].reset();
+                    let mut p = prompt.clone();
+                    if s > 0 && p.len() > 2 && std::env::var_os("DSX_BENCH_SAME").is_none() {
+                        // Slightly perturb each stream's final prompt token so streams diverge genuinely (DSX_BENCH_SAME=1: every
+                        // stream gets the same prompt, so every row of a batch must come out identical).
+                        let last = p.len() - 1;
+                        p[last] = ((p[last] as usize + s * 17) % m.cfg.vocab.min(65536)) as u32;
+                    }
+                    let mut off = 0;
+                    let mut last_logits = None;
+                    while off < p.len() {
+                        let end = (off + chunk).min(p.len());
+                        last_logits = gm.prefill_slot_chunk(&mut slots[s], &p[off..end], end == p.len())?;
+                        off = end;
+                    }
+                    cur_toks.push(argmax(&last_logits.unwrap()));
+                }
+                let p0 = gm.cpu_picks();
+                let t0 = Instant::now();
+                let mut out_toks = vec![Vec::with_capacity(n); b];
+                // DSX_BENCH_TF=file: teacher-force stream 0 with these ids (one per step); DSX_BENCH_OUT=prefix: write every
+                // stream's per-step logits (f32 LE) to `prefix.B{b}.s{stream}.logits` and stream 0's fed ids to `prefix.B{b}.toks`
+                let mut fed: Vec<u32> = Vec::with_capacity(n);
+                let mut lfs: Vec<std::fs::File> = match &out_prefix {
+                    Some(p) => (0..b).map(|s| std::fs::File::create(format!("{p}.B{b}.s{s}.logits"))).collect::<std::io::Result<_>>()?,
+                    None => vec![],
+                };
+                for step in 0..n {
+                    if let Some(tf) = &tf {
+                        cur_toks[0] = tf[step];
+                    }
+                    fed.push(cur_toks[0]);
+                    let logits = gm.decode_batch_step(&scratch, &mut slots, &active, &cur_toks)?;
+                    for (f, lv) in lfs.iter_mut().zip(&logits) {
+                        use std::io::Write;
+                        f.write_all(&lv.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+                    }
+                    for (bi, lv) in logits.iter().enumerate() {
+                        let tok = argmax(lv);
+                        out_toks[bi].push(tok);
+                        cur_toks[bi] = tok;
+                    }
+                }
+                let dt = t0.elapsed().as_secs_f64();
+                if let Some(p) = &out_prefix {
+                    std::fs::write(format!("{p}.B{b}.toks"), fed.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "))?;
+                }
+                let p1 = gm.cpu_picks();
+                let cpu_pct = 100.0 * (p1.1 - p0.1) as f64 / (p1.0 - p0.0).max(1) as f64;
+                let agg = (b * n) as f64 / dt;
+                let per_stream = n as f64 / dt;
+                println!(
+                    "batch B={b}: {n} steps ({} tok) in {dt:.2} s -> {agg:.2} tok/s agg ({per_stream:.2} tok/s/stream, {:.1} ms/step, CPU picks {cpu_pct:.1}%); s0={:?}",
+                    b * n,
+                    dt * 1e3 / n as f64,
+                    out_toks[0]
+                );
+            }
+        }
+        #[cfg(feature = "cuda")]
         Cmd::SpecDraft { model, engram, mtp, ids, n, ctx, gpu0_gb, gpu1_gb, arena_gb, rank, gpu, check_cpu, spec, chunk } => {
             // one or more prompts (';' separated, each comma/whitespace ids or @file), measured in one load
             let prompts: Vec<(String, Vec<u32>)> = ids
@@ -833,38 +956,75 @@ fn main() -> Result<()> {
                 let (g2, pb2) = (&mut gm, &pb);
                 let mut ctxt: Vec<u32> = ids.clone();
                 let mut out2: Vec<u32> = vec![];
+                let legacy_spec = std::env::var("DSX_SPEC_LEGACY").is_ok_and(|v| v == "1");
+                let mut sam = dsx::spec::suffix::SuffixDrafter::new();
+                sam.index_prompt(&ids);
+                let mut gov = dsx::spec::verify_gov::VerifyGovernor::new((el * 1e3 / n.max(1) as f64).max(10.0));
                 let (mut passes, mut drafted, mut accepted) = (0usize, 0usize, 0usize);
                 let t0 = Instant::now();
                 let mut next = top(&lg, 1)[0].0;
+                let mut last_pmax = dsx::spec::top_prob(&lg) as f32;
                 while out2.len() < n {
                     ctxt.push(next);
+                    sam.commit(&[next]);
                     let room = (n - out2.len() - 1).min(spec).min(dsx::handoff::MAXT - 1);
                     // DSX_SPEC_ORACLE=1: drafts are plain decode's own continuation (a rollback check and the best case)
-                    let drafts = if room == 0 {
-                        vec![]
+                    let (drafts, draft_ctx, draft_ms) = if room == 0 {
+                        (vec![], 0u8, 0.0)
                     } else if oracle {
                         let i = out2.len() + 1;
-                        out[i.min(out.len())..(i + room).min(out.len())].to_vec()
+                        (out[i.min(out.len())..(i + room).min(out.len())].to_vec(), 0u8, 0.0)
+                    } else if legacy_spec {
+                        (dsx::spec::lookup(&ctxt, room), 0u8, 0.0)
                     } else {
-                        dsx::spec::lookup(&ctxt, room)
+                        let td = Instant::now();
+                        match sam.draft(room) {
+                            Some(d) => {
+                                let dms = td.elapsed().as_secs_f64() * 1e3;
+                                let ctx_b = dsx::spec::verify_gov::ctx_bin(true, last_pmax, d.len_bucket(), d.locked);
+                                let offer = gov.offer(dsx::spec::verify_gov::Src::Sam, d.toks.len(), ctx_b);
+                                let plan = gov.plan(&[offer], room);
+                                let k_use = plan.k.min(d.toks.len());
+                                (d.toks[..k_use].to_vec(), ctx_b, dms)
+                            }
+                            None => (vec![], 0u8, 0.0),
+                        }
                     };
                     if drafts.is_empty() {
                         out2.push(next);
+                        let ts = Instant::now();
                         let l = g2.step(next)?;
+                        gov.note_step(ts.elapsed().as_secs_f64() * 1e3, None, 0.0);
+                        last_pmax = dsx::spec::top_prob(&l) as f32;
                         next = top(&l, 1)[0].0;
                         continue;
                     }
                     let mut toks = vec![next];
                     toks.extend(&drafts);
+                    let tv = Instant::now();
                     let lv = g2.verify_spec(&pb2, &toks)?;
+                    let vms = tv.elapsed().as_secs_f64() * 1e3;
                     let mut j = 0;
                     while j < drafts.len() && top(&lv[j], 1)[0].0 == drafts[j] {
                         j += 1;
                     }
                     g2.keep(1 + j)?;
+                    let mut obs = dsx::spec::verify_gov::PassObs::new(
+                        dsx::spec::verify_gov::Src::Sam,
+                        drafts.len(),
+                        j,
+                        draft_ms,
+                        vms,
+                    );
+                    obs.ctx = draft_ctx;
+                    gov.note_pass(&obs);
                     out2.push(next);
                     out2.extend(&drafts[..j]);
                     ctxt.extend(&drafts[..j]);
+                    if j > 0 {
+                        sam.commit(&drafts[..j]);
+                    }
+                    last_pmax = dsx::spec::top_prob(&lv[j]) as f32;
                     next = top(&lv[j], 1)[0].0;
                     passes += 1;
                     drafted += drafts.len();

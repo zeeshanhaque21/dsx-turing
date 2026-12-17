@@ -1,0 +1,672 @@
+//! Continuous-batching GPU decode path (`B <= 8` concurrent sequences) with O(1) zero-copy KV slot swaps.
+//!
+//! Each active request owns a [`KvSlot`] holding its own per-layer window rings, compressed KV cache,
+//! indexer key cache, compressor carry state, Engram token history, and position counter (~58 MB VRAM
+//! per 16K-context slot on DeepSeek-V4.1-Flash, i.e., ~0.46 GB total for 8 concurrent 16K streams).
+//!
+//! * Prefill chunks (`P-steps`) and single-stream decode (`B == 1`) perform an O(1) pointer swap
+//!   ([`GpuModel::swap_slot`]) so `B == 1` gets full Hybrid Dense-TP2 at zero overhead.
+//! * Multi-stream decode (`2 <= B <= 8`) runs [`GpuModel::decode_batch_step`]:
+//!   - Batched dense GEMMs (`q_a`, `q_b`, `kv`, `o_a`, `o_b`, `engram_kv`, `head`, `gate_w`) read
+//!     dense weights ONCE for all `B` streams (using `gemv_q8_imma75` / `gemv_q5g4` / `gemv_q5s8`).
+//!   - Per-stream KV update, indexer, and `sparse_attn_tile75` + `sparse_attn_merge_rf` index each
+//!     stream's own `KvSlot` buffers directly (~25 us/stream/layer).
+//!   - Routed + shared MoE runs through `moe_fast_t(li, x, a, B)` across GPU0 + GPU1 + Broadwell AVX2
+//!     multi-token CPU worker (where `nt=4` costs only 1.54x of `nt=1`!).
+//!   - No host sync inside the pass: step inputs are staged in pinned memory and uploaded asynchronously, and the Engram
+//!     rows of all streams are gathered by a helper thread while layer 0 runs (the only sync is the logits download).
+//!
+//! Parity: row `i` of a batch is bit-identical to the single-token `step` of the same stream (same placement, same
+//! kernels per row, and the hyper-connection dots reduced in the decode order: see `hc_mixes_dec`).
+
+use anyhow::{Result, anyhow, ensure};
+
+use super::{ATTN_SPLITS, GpuModel};
+use crate::gguf::GType;
+use crate::gpu::{Arg, Buf, HostBuf};
+use crate::handoff::MAXT;
+use crate::model::Model;
+
+/// Per-layer persistent KV state owned by one concurrent sequence slot.
+pub struct SlotLayer {
+    pub window: Buf,
+    pub comp_cache: Option<Buf>,
+    pub idx_cache: Option<Buf>,
+    pub comp_state: Option<(Buf, Buf)>,
+    pub n_comp: usize,
+    pub n_idx: usize,
+}
+
+/// Complete persistent decode state of one concurrent sequence in GPU0 VRAM.
+pub struct KvSlot {
+    pub layers: Vec<SlotLayer>,
+    pub pos: usize,
+    pub engram_hist: Vec<i64>,
+    pub comp_src: usize,
+    pub idxk_src: usize,
+    pub topk_k: usize,
+    pub comp_idx: Buf,
+    pub keep: Buf,
+    pub vram_bytes: usize,
+}
+
+impl KvSlot {
+    /// Allocate a fresh KV slot on GPU0 for up to `max_ctx` tokens.
+    pub fn new(gm: &GpuModel, max_ctx: usize) -> Result<Self> {
+        let m = gm.m;
+        let c = &m.cfg;
+        let g = &gm.g;
+        let mut layers = Vec::with_capacity(c.n_layers);
+        let mut vram_bytes = 0usize;
+        for (li, l) in m.layers.iter().enumerate() {
+            let ratio = l.ratio.max(1);
+            let is_src = c.kv_sources.contains(&li);
+            let window = g.alloc_zeroed(c.window * c.head_dim * 2)?;
+            let comp_cache = if is_src {
+                Some(g.alloc_zeroed((max_ctx / ratio + 1) * c.head_dim * 2)?)
+            } else {
+                None
+            };
+            let idx_cache = if is_src {
+                Some(g.alloc_zeroed((max_ctx / ratio + 1) * c.idx_dim * 2)?)
+            } else {
+                None
+            };
+            let comp_state = if is_src && ratio > 1 {
+                Some((g.alloc_zeroed(ratio * c.head_dim * 4)?, g.alloc_zeroed(ratio * c.head_dim * 4)?))
+            } else {
+                None
+            };
+            vram_bytes += window.bytes
+                + comp_cache.as_ref().map_or(0, |b| b.bytes)
+                + idx_cache.as_ref().map_or(0, |b| b.bytes)
+                + comp_state.as_ref().map_or(0, |(a, b)| a.bytes + b.bytes);
+            layers.push(SlotLayer { window, comp_cache, idx_cache, comp_state, n_comp: 0, n_idx: 0 });
+        }
+        let comp_idx = g.alloc_zeroed(c.idx_topk * 4)?;
+        let keep = g.alloc_zeroed(max_ctx / c.cand_block + 1)?;
+        vram_bytes += comp_idx.bytes + keep.bytes;
+        Ok(Self {
+            layers,
+            pos: 0,
+            engram_hist: Vec::with_capacity(max_ctx.min(4096)),
+            comp_src: 0,
+            idxk_src: 0,
+            topk_k: 0,
+            comp_idx,
+            keep,
+            vram_bytes,
+        })
+    }
+
+    /// Estimate GPU0 VRAM bytes needed for one slot at `max_ctx`.
+    pub fn estimate_bytes(m: &crate::model::Model, max_ctx: usize) -> usize {
+        let c = &m.cfg;
+        let mut bytes = 0usize;
+        for (li, l) in m.layers.iter().enumerate() {
+            let ratio = l.ratio.max(1);
+            bytes += c.window * c.head_dim * 2;
+            if c.kv_sources.contains(&li) {
+                bytes += (max_ctx / ratio + 1) * (c.head_dim + c.idx_dim) * 2;
+                if ratio > 1 {
+                    bytes += 2 * ratio * c.head_dim * 4;
+                }
+            }
+        }
+        bytes + c.idx_topk * 4 + (max_ctx / c.cand_block + 1) + (2 << 20)
+    }
+
+    /// Reset sequence counters so this slot can serve a new request without reallocating VRAM.
+    pub fn reset(&mut self) {
+        for l in &mut self.layers {
+            l.n_comp = 0;
+            l.n_idx = 0;
+        }
+        self.pos = 0;
+        self.engram_hist.clear();
+        self.comp_src = 0;
+        self.idxk_src = 0;
+        self.topk_k = 0;
+    }
+}
+
+/// Dedicated ~8 MB scratch buffers on GPU0 for batched `B <= 8` decode steps, plus the pinned host staging that feeds them.
+pub struct BatchScratch {
+    h: Buf,       // [MAXT][hc * dim] f32
+    x: Buf,       // [MAXT][dim] f32
+    a: Buf,       // [MAXT][dim] f32
+    qr: Buf,      // [MAXT][q_lora] f32
+    q: Buf,       // [MAXT][nh * hd] f32
+    kv: Buf,      // [MAXT][hd] f32
+    o: Buf,       // [MAXT][nh * hd] f32
+    r: Buf,       // [MAXT][o_groups * o_lora] f32
+    mix_a: Buf,   // [MAXT][24] f32
+    mix_f: Buf,   // [MAXT][24] f32
+    pos: Buf,     // [MAXT] i32
+    tokp: Buf,    // [MAXT][256] i32
+    eng_in: Buf,  // [MAXT][(ngram - 1) * heads * edim] f32
+    eng_kv: Buf,  // [MAXT][(hc + 1) * dim] f32
+    logits: Buf,  // [MAXT][vocab] f32
+    hc_part: Buf, // [MAXT][25][HC_SPLITS] f32: split partial dots of the hyper-connection mixes
+    /// pinned: the step's inputs, laid out as [`Stage`]
+    stage: HostBuf,
+    /// elements of `Stage::h` (MAXT * hc * dim)
+    n_h: usize,
+    /// pinned: every Engram layer's rows for the active streams, [engram layer][stream][(ngram - 1) * heads * edim] f32
+    eng_host: HostBuf,
+}
+
+/// Splits of the 16K-long hyper-connection dots: the single-token decode's `hc_mixes` uses 8, and so must every batch row
+/// (a different reduction tree changes the mixes in the last float bit, and the routers amplify that into other experts)
+const HC_SPLITS: usize = 8;
+
+/// Typed views of [`BatchScratch::stage`] for one step: `h` [MAXT][hc * dim] f32, `pre` [MAXT][24] f32, `pos` [MAXT] i32,
+/// `tokp` [MAXT][256] i32 (consecutive, all 4-byte elements).
+struct Stage<'a> {
+    h: &'a mut [f32],
+    pre: &'a mut [f32],
+    pos: &'a mut [i32],
+    tokp: &'a mut [i32],
+}
+
+impl BatchScratch {
+    pub fn new(gm: &GpuModel) -> Result<Self> {
+        let c = &gm.m.cfg;
+        let g = &gm.g;
+        let fz = |n: usize| g.alloc_zeroed(n.max(1) * 4);
+        let eng_per = (c.engram_ngram.saturating_sub(1)) * c.engram_heads * c.engram_dim;
+        Ok(Self {
+            h: fz(MAXT * c.hc * c.dim)?,
+            x: fz(MAXT * c.dim)?,
+            a: fz(MAXT * c.dim)?,
+            qr: fz(MAXT * c.q_lora)?,
+            q: fz(MAXT * c.n_heads * c.head_dim)?,
+            kv: fz(MAXT * c.head_dim)?,
+            o: fz(MAXT * c.n_heads * c.head_dim)?,
+            r: fz(MAXT * c.o_groups * c.o_lora)?,
+            mix_a: fz(MAXT * 24)?,
+            mix_f: fz(MAXT * 24)?,
+            pos: fz(MAXT)?,
+            tokp: fz(MAXT * 256)?,
+            eng_in: fz(MAXT * eng_per.max(1))?,
+            eng_kv: fz(MAXT * (c.hc + 1) * c.dim)?,
+            logits: fz(MAXT * c.vocab)?,
+            hc_part: fz(MAXT * 25 * HC_SPLITS)?,
+            stage: HostBuf::new(4 * MAXT * (c.hc * c.dim + 24 + 1 + 256))?,
+            n_h: MAXT * c.hc * c.dim,
+            eng_host: HostBuf::new(4 * MAXT * c.engram_layers.len() * eng_per.max(1))?,
+        })
+    }
+
+    /// The staging views. `decode_batch_step` holds `&mut GpuModel`, so one step at a time uses them, and the GPU's reads
+    /// of this memory (async copies) are complete when the step returns (its logits download is a stream sync).
+    #[allow(clippy::mut_from_ref)]
+    fn stage(&self) -> Stage<'_> {
+        let (nh, np, nq, nt) = (self.n_h, MAXT * 24, MAXT, MAXT * 256);
+        unsafe {
+            let h = self.stage.host_ptr() as *mut f32;
+            Stage {
+                h: std::slice::from_raw_parts_mut(h, nh),
+                pre: std::slice::from_raw_parts_mut(h.add(nh), np),
+                pos: std::slice::from_raw_parts_mut(h.add(nh + np) as *mut i32, nq),
+                tokp: std::slice::from_raw_parts_mut(h.add(nh + np + nq) as *mut i32, nt),
+            }
+        }
+    }
+}
+
+/// Gathers the Engram rows of the batch's streams for every Engram layer into pinned memory on a helper thread, and
+/// reports each layer's completion in order, so layer 1 waits for its own rows only (the later layer's finish behind
+/// layers 1..13). Joined on drop: the thread never outlives the step, whatever path leaves it.
+struct RowGather {
+    done: std::sync::mpsc::Receiver<Result<()>>,
+    th: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RowGather {
+    /// `tails[s]`: the last `engram_ngram` history entries of stream `s`; `out`/`len`: the pinned f32 buffer (as address)
+    fn spawn(m: &Model, tails: Vec<Vec<i64>>, out: usize, len: usize) -> RowGather {
+        let (tx, done) = std::sync::mpsc::channel();
+        // the model outlives the step and this thread is joined by `Drop` before the step returns
+        let ms: &'static Model = unsafe { std::mem::transmute::<&Model, &'static Model>(m) };
+        let th = std::thread::spawn(move || {
+            crate::cpu::pool::pin_to_set(&crate::cpu::pool::topology().aux);
+            let out = unsafe { std::slice::from_raw_parts_mut(out as *mut f32, len) };
+            for eidx in 0..ms.cfg.engram_layers.len() {
+                let r = Self::layer(ms, &tails, eidx, out);
+                let failed = r.is_err();
+                let _ = tx.send(r);
+                if failed {
+                    return;
+                }
+            }
+        });
+        RowGather { done, th: Some(th) }
+    }
+
+    /// Rows of layer `eidx` for all streams: each is a random 264-byte read from the mmapped table, dealt over 8 plain
+    /// threads (not rayon: its pool shares cores with the spinning CPU-expert workers; uncached rows are NVMe reads, so
+    /// the parallelism is what hides them behind the layers before the first Engram layer)
+    fn layer(m: &Model, tails: &[Vec<i64>], eidx: usize, out: &mut [f32]) -> Result<()> {
+        let c = &m.cfg;
+        let Some(tabs) = m.engram.as_ref() else { return Ok(()) };
+        let ed = c.engram_dim;
+        let row_floats = (c.engram_ngram - 1) * c.engram_heads * ed;
+        let tab = tabs.layer(eidx, ed)?;
+        let tab = &tab;
+        let base = eidx * tails.len() * row_floats;
+        let mut groups: Vec<Vec<(usize, &mut [f32])>> = (0..8).map(|_| vec![]).collect();
+        let mut i = 0;
+        for (tail, dst) in tails.iter().zip(out[base..base + tails.len() * row_floats].chunks_mut(row_floats)) {
+            for (&rid, o) in m.engram_hashes_for(tail, eidx).iter().zip(dst.chunks_mut(ed)) {
+                groups[i % 8].push((rid as usize, o));
+                i += 1;
+            }
+        }
+        std::thread::scope(|sc| {
+            for grp in groups {
+                sc.spawn(move || {
+                    crate::cpu::pool::pin_to_set(&crate::cpu::pool::topology().aux);
+                    for (row, o) in grp {
+                        tab.row(row, o);
+                    }
+                });
+            }
+        });
+        Ok(())
+    }
+
+    /// Wait for the next Engram layer's rows (call once per Engram layer, in layer order).
+    fn wait(&self) -> Result<()> {
+        self.done.recv().map_err(|_| anyhow!("engram gather thread died"))?
+    }
+}
+
+impl Drop for RowGather {
+    fn drop(&mut self) {
+        if let Some(th) = self.th.take() {
+            let _ = th.join();
+        }
+    }
+}
+
+impl GpuModel<'_> {
+    /// O(1) zero-copy swap of GPU0's active KV/sequence state with `slot`.
+    pub fn swap_slot(&mut self, slot: &mut KvSlot) {
+        debug_assert_eq!(self.layers.len(), slot.layers.len());
+        for (gl, sl) in self.layers.iter_mut().zip(slot.layers.iter_mut()) {
+            std::mem::swap(&mut gl.window, &mut sl.window);
+            std::mem::swap(&mut gl.comp_cache, &mut sl.comp_cache);
+            std::mem::swap(&mut gl.idx_cache, &mut sl.idx_cache);
+            std::mem::swap(&mut gl.comp_state, &mut sl.comp_state);
+            std::mem::swap(&mut gl.n_comp, &mut sl.n_comp);
+            std::mem::swap(&mut gl.n_idx, &mut sl.n_idx);
+        }
+        std::mem::swap(&mut self.pos, &mut slot.pos);
+        std::mem::swap(&mut self.engram_hist, &mut slot.engram_hist);
+        std::mem::swap(&mut self.comp_src, &mut slot.comp_src);
+        std::mem::swap(&mut self.idxk_src, &mut slot.idxk_src);
+        std::mem::swap(&mut self.topk_k, &mut slot.topk_k);
+        std::mem::swap(&mut self.comp_idx, &mut slot.comp_idx);
+        std::mem::swap(&mut self.keep, &mut slot.keep);
+        self.mark_tp2_kv_dirty();
+    }
+
+    /// Prefill one chunk of prompt tokens into `slot` via O(1) zero-copy swap.
+    pub fn prefill_slot_chunk(&mut self, slot: &mut KvSlot, tokens: &[u32], last: bool) -> Result<Option<Vec<f32>>> {
+        let pb = self.pb.take().ok_or_else(|| anyhow::anyhow!("prefill buffers not allocated"))?;
+        self.swap_slot(slot);
+        let res = self.prefill_chunk(&pb, tokens, last);
+        self.swap_slot(slot);
+        self.pb = Some(pb);
+        res
+    }
+
+    /// Advance `active.len()` (`1 <= B <= 8`) concurrent decode sequences by one token each.
+    ///
+    /// * When `B == 1`, delegates to the single-token `step` path via O(1) slot swap (getting full Hybrid Dense-TP2).
+    /// * When `2 <= B <= 8`, batches all dense projections, shared experts, and routed MoE (`moe_fast_t`) across all
+    ///   `B` streams so weights are read once per step.
+    ///
+    /// `DSX_DEFER` only applies to `B == 1` (the CPU worker defers a single token's experts, `moe_fast_t` likewise), so a
+    /// stream's output differs between `B == 1` and `B >= 2` when it is set; leave it unset for exact parity
+    /// (`DSX_DEFER=0` means "defer every CPU expert", not "off"). `DSX_DUMP=dir` writes row 0's residual after each layer
+    /// (positions < 4, `bat{row}_p{pos}_l{layer}.bin`, next to the native step's `gpu_*` files).
+    pub fn decode_batch_step(
+        &mut self,
+        scratch: &BatchScratch,
+        slots: &mut [KvSlot],
+        active: &[usize],
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        let b = active.len();
+        ensure!(b >= 1 && b <= MAXT && tokens.len() == b, "decode_batch_step: invalid batch size {b}");
+        if b == 1 {
+            let si = active[0];
+            self.swap_slot(&mut slots[si]);
+            let r = self.step(tokens[0]);
+            self.swap_slot(&mut slots[si]);
+            return Ok(vec![r?]);
+        }
+
+        ensure!(self.worker.is_some() && !self.skip_experts, "decode_batch_step requires the CPU/aux handoff worker");
+        self.adapt_flush()?;
+        self.mark_tp2_kv_dirty();
+        let m = self.m;
+        let c = &m.cfg;
+        let (d, hc, hd, nh, w) = (c.dim, c.hc, c.head_dim, c.n_heads, c.window);
+        self.g.bind();
+
+        for &si in active {
+            ensure!(slots[si].pos + 1 <= self.max_ctx, "slot {si} context full");
+        }
+
+        // 1. Embeddings, initial pre-mix, Engram history, per-slot positions & window index tables: staged in pinned memory
+        // and uploaded asynchronously.
+        let st = scratch.stage();
+        st.pre[..b * 24].fill(0.0);
+        st.tokp[..b * 256].fill(-1);
+        let mut e = vec![0f32; d];
+        let mut tails: Vec<Vec<i64>> = Vec::with_capacity(b);
+        for (bi, (&si, &tk)) in active.iter().zip(tokens.iter()).enumerate() {
+            let sl = &mut slots[si];
+            sl.engram_hist.push(c.engram_token_map[tk as usize] as i64);
+            // `engram_hashes_for` reads the newest `engram_ngram` entries only
+            tails.push(sl.engram_hist[sl.engram_hist.len().saturating_sub(c.engram_ngram)..].to_vec());
+            m.embed.dequant(tk as usize, &mut e);
+            for k in 0..hc {
+                st.h[(bi * hc + k) * d..(bi * hc + k + 1) * d].copy_from_slice(&e);
+            }
+            st.pre[bi * 24] = 1.0;
+            let t = sl.pos;
+            st.pos[bi] = t as i32;
+            let tp = &mut st.tokp[bi * 256..bi * 256 + w + 2];
+            let oldest = t % w + 1;
+            for (j, i) in (oldest..w).chain(0..oldest).enumerate() {
+                tp[j] = if i > t { -1 } else { i as i32 };
+            }
+            tp[w] = ((t + 1) / 1) as i32;
+            tp[w + 1] = ((t + 1) / 2) as i32;
+        }
+        self.g.htod(scratch.h.ptr, &st.h[..b * hc * d])?;
+        self.g.htod(scratch.mix_f.ptr, &st.pre[..b * 24])?;
+        self.g.htod(scratch.pos.ptr, &st.pos[..b])?;
+        self.g.htod(scratch.tokp.ptr, &st.tokp[..b * 256])?;
+
+        // Engram rows of every stream and Engram layer, gathered while layer 0 runs
+        let gather = (m.engram.is_some() && !c.engram_layers.is_empty())
+            .then(|| RowGather::spawn(m, tails, scratch.eng_host.host_ptr() as usize, scratch.eng_host.bytes / 4));
+        let eng_row = (c.engram_ngram - 1) * c.engram_heads * c.engram_dim;
+
+        // 2. Enqueue GPU1's batched expert pass for all 40 layers (T = b).
+        self.enqueue_aux(b)?;
+        self.g.bind();
+
+        // 3. Walk all 40 layers with batched dense GEMMs + per-slot KV/attention + batched MoE.
+        let gsz = nh * hd / c.o_groups;
+        let oa_rows = c.o_groups * c.o_lora;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let tile_k = if self.attn_tile75 && hd == 512 { "sparse_attn_tile75" } else { "sparse_attn_tile" };
+        let dump = std::env::var_os("DSX_DUMP").is_some() && active.iter().any(|&si| slots[si].pos < 4);
+
+        for li in 0..c.n_layers {
+            self.cur_visit = li;
+            self.cur_pass = 0;
+            self.cur_lora = None;
+            let ratio = m.layers[li].ratio;
+            let compressed = ratio > 0;
+            let is_src = compressed && c.kv_sources.contains(&li);
+            let is_idx_src = compressed && c.index_sources.contains(&li);
+
+            // 3a. Batched Engram (if present on this layer): its rows were staged by the helper thread; copy in stream order.
+            if let (Some(eidx), Some(g)) = (c.engram_layers.iter().position(|&x| x == li), gather.as_ref()) {
+                g.wait()?;
+                let rows = &scratch.eng_host.as_slice::<f32>()[eidx * b * eng_row..(eidx + 1) * b * eng_row];
+                self.g.htod(scratch.eng_in.ptr, rows)?;
+                let l = &self.layers[li];
+                self.gemv_t(l.engram_kv.as_ref().unwrap(), scratch.eng_in.ptr, scratch.eng_kv.ptr, b)?;
+                self.g.launch(
+                    self.k["engram_gate_t"],
+                    (hc as u32, b as u32, 1),
+                    1024,
+                    0,
+                    &[Arg::P(scratch.h.ptr), Arg::P(scratch.eng_kv.ptr), Arg::P(l.engram_qk.as_ref().unwrap().ptr), Arg::I(d as i32), Arg::F(c.eps)],
+                )?;
+            }
+
+            // 3b. Batched attention pre-norm + hyper-connection mixes.
+            {
+                let l = &self.layers[li];
+                self.hc_mixes_dec(scratch, &l.hc_attn, scratch.mix_a.ptr, b)?;
+                self.g.launch(self.k["hc_pre"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.mix_f.ptr), Arg::I(0), Arg::P(scratch.x.ptr), Arg::I(d as i32)])?;
+                self.rms_rows(scratch.x.ptr, &l.attn_norm, scratch.x.ptr, d, b, true)?;
+            }
+
+            // 3c. Batched q_a, q_a_norm, q_b, rope, kv across all B streams (weights read ONCE!).
+            {
+                let l = &self.layers[li];
+                self.gemv_t(&l.q_a, scratch.x.ptr, scratch.qr.ptr, b)?;
+                self.rms_rows(scratch.qr.ptr, &l.q_a_norm, scratch.qr.ptr, c.q_lora, b, true)?;
+                self.gemv_t(&l.q_b, scratch.qr.ptr, scratch.q.ptr, b)?;
+                self.rope_rows(scratch.q.ptr, nh, hd, compressed, scratch.pos.ptr, b, false)?;
+                self.gemv_t(&l.kv, scratch.x.ptr, scratch.kv.ptr, b)?;
+            }
+
+            // 3d. Per-stream window store, optional KV compression & indexer, and sparse attention.
+            let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
+            for (bi, &si) in active.iter().enumerate() {
+                let sl = &mut slots[si];
+                let t = sl.pos;
+                let x_i = scratch.x.ptr + (bi * d * 4) as u64;
+                let qr_i = scratch.qr.ptr + (bi * c.q_lora * 4) as u64;
+                let q_i = scratch.q.ptr + (bi * nh * hd * 4) as u64;
+                let kv_i = scratch.kv.ptr + (bi * hd * 4) as u64;
+                let o_i = scratch.o.ptr + (bi * nh * hd * 4) as u64;
+                let tokp_i = scratch.tokp.ptr + (bi * 256 * 4) as u64;
+
+                let l = &self.layers[li];
+                let win_ptr = sl.layers[li].window.ptr;
+                self.g.launch(
+                    self.k["kv_norm_rope_store"],
+                    (1, 1, 1),
+                    1024,
+                    0,
+                    &[Arg::P(kv_i), Arg::P(l.kv_norm.ptr), Arg::I(hd as i32), Arg::F(c.eps), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32), Arg::P(win_ptr + ((t % w) * hd * 2) as u64)],
+                )?;
+
+                let mut n_comp_rows = 0usize;
+                if compressed {
+                    let compress_len = (t + 1) / ratio;
+                    let mut have_latent = false;
+                    if is_src {
+                        if ratio == 1 {
+                            self.gemv(l.comp_kv.as_ref().unwrap(), x_i, self.lat.ptr)?;
+                            self.rmsnorm(self.lat.ptr, l.comp_norm.as_ref().unwrap(), self.lat.ptr, hd, false)?;
+                            have_latent = true;
+                        } else {
+                            let (ks, ss) = sl.layers[li].comp_state.as_ref().unwrap();
+                            let slot = t % ratio;
+                            self.gemv(l.comp_kv.as_ref().unwrap(), x_i, ks.ptr + (slot * hd * 4) as u64)?;
+                            self.gemv(l.comp_gate.as_ref().unwrap(), x_i, ss.ptr + (slot * hd * 4) as u64)?;
+                            if (t + 1) % ratio == 0 {
+                                self.g.launch(self.k["compress_pool"], (1, 1, 1), 512, 0, &[Arg::P(ks.ptr), Arg::P(ss.ptr), Arg::P(self.lat.ptr), Arg::I(ratio as i32), Arg::I(hd as i32)])?;
+                                self.rmsnorm(self.lat.ptr, l.comp_norm.as_ref().unwrap(), self.lat.ptr, hd, false)?;
+                                have_latent = true;
+                            }
+                        }
+                        sl.comp_src = li;
+                    }
+                    if is_idx_src {
+                        if compress_len == 0 {
+                            sl.topk_k = 0;
+                        } else {
+                            self.indexer_for_slot(li, sl, t, have_latent, x_i, qr_i, tokp_i)?;
+                        }
+                    }
+                    if have_latent {
+                        self.rope(self.lat.ptr, 1, hd, true, t + 1 - ratio, false)?;
+                        self.fake_fp4(self.lat.ptr, hd, 16, true)?;
+                        let n = sl.layers[li].n_comp;
+                        self.store_bf16(self.lat.ptr, sl.layers[li].comp_cache.as_ref().unwrap().ptr + (n * hd * 2) as u64, hd)?;
+                        sl.layers[li].n_comp += 1;
+                    }
+                    n_comp_rows = sl.topk_k;
+                }
+
+                let l = &self.layers[li];
+                let comp_ptr = if n_comp_rows > 0 { sl.layers[sl.comp_src].comp_cache.as_ref().unwrap().ptr } else { 0 };
+                let s = (w + n_comp_rows).div_ceil(32);
+                ensure!(s <= ATTN_SPLITS, "batch attention over {} rows exceeds {ATTN_SPLITS} tiles", w + n_comp_rows);
+                self.g.launch(
+                    self.k[tile_k],
+                    (1, (nh / 16) as u32, s as u32),
+                    256,
+                    0,
+                    &[Arg::P(q_i), Arg::P(win_ptr), Arg::P(tokp_i), Arg::I(w as i32), Arg::P(comp_ptr), Arg::P(sl.comp_idx.ptr), Arg::I(n_comp_rows as i32), Arg::P(self.attn_part.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale)],
+                )?;
+                self.g.launch(
+                    self.k["sparse_attn_merge_rf"],
+                    (1, nh as u32, 1),
+                    (hd / 2) as u32,
+                    0,
+                    &[Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(l.sinks.ptr), Arg::P(o_i), Arg::I(nh as i32), Arg::I(hd as i32), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32)],
+                )?;
+            }
+
+            // 3e. Batched grouped o_a, bf16 rounding, o_b, and attention hc_post across all B streams!
+            {
+                let l = &self.layers[li];
+                if l.o_a.q6.is_some() && c.o_lora % 16 == 0 {
+                    let ([lo, hi, sc, d_p], _, _) = l.o_a.planes(0);
+                    let (kn, rpb) = if l.o_a.ty == GType::Q5K { ("gemv_q5g4", 16) } else { ("gemv_q6g4", 16) };
+                    self.g.launch(
+                        self.k[kn],
+                        ((oa_rows as u32).div_ceil(rpb), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(lo), Arg::P(scratch.o.ptr), Arg::P(scratch.r.ptr),
+                            Arg::I(oa_rows as i32), Arg::I(gsz as i32), Arg::I(b as i32), Arg::I((nh * hd) as i32), Arg::I(oa_rows as i32),
+                            Arg::P(hi), Arg::P(sc), Arg::P(d_p), Arg::I(c.o_lora as i32), Arg::I(gsz as i32),
+                        ],
+                    )?;
+                } else {
+                    for gi in 0..c.o_groups {
+                        self.gemv_rows_ld(
+                            &l.o_a,
+                            gi * c.o_lora,
+                            c.o_lora,
+                            scratch.o.ptr + (gi * gsz * 4) as u64,
+                            nh * hd,
+                            scratch.r.ptr + (gi * c.o_lora * 4) as u64,
+                            oa_rows,
+                            b,
+                        )?;
+                    }
+                }
+                let nr = b * oa_rows;
+                self.g.launch(self.k["round_bf16"], ((nr as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(scratch.r.ptr), Arg::I(nr as i32)])?;
+                self.gemv_t(&l.o_b, scratch.r.ptr, scratch.a.ptr, b)?;
+                self.g.launch(self.k["hc_post"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.a.ptr), Arg::P(scratch.mix_a.ptr), Arg::I(d as i32)])?;
+            }
+
+            // 3f. Batched FFN pre-norm, mixes, MoE (GPU0 + GPU1 + Broadwell multi-token CPU!), and hc_post.
+            {
+                let l = &self.layers[li];
+                self.g.launch(self.k["hc_pre"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.mix_a.ptr), Arg::I(0), Arg::P(scratch.x.ptr), Arg::I(d as i32)])?;
+                self.hc_mixes_dec(scratch, &l.hc_ffn, scratch.mix_f.ptr, b)?;
+                self.rms_rows(scratch.x.ptr, &l.ffn_norm, scratch.x.ptr, d, b, true)?;
+            }
+            self.moe_fast_t(li, scratch.x.ptr, scratch.a.ptr, b)?;
+            self.g.launch(self.k["hc_post"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.a.ptr), Arg::P(scratch.mix_f.ptr), Arg::I(d as i32)])?;
+            if dump {
+                // same files as the native step (`gpu_p{pos}_l{li}.bin`), tag `bat{row}`: each row's residual after the layer
+                let hv: Vec<f32> = self.g.download(scratch.h.ptr, b * hc * d)?;
+                for (bi, &si) in active.iter().enumerate() {
+                    crate::model::dump(&format!("bat{bi}"), slots[si].pos, li, &hv[bi * hc * d..(bi + 1) * hc * d]);
+                }
+            }
+        }
+        (self.cur_visit, self.cur_pass, self.cur_lora) = (0, 0, None);
+
+        // 4. Batched out_norm + head logits across all B streams (head read ONCE!).
+        self.g.launch(self.k["hc_pre"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.mix_f.ptr), Arg::I(0), Arg::P(scratch.x.ptr), Arg::I(d as i32)])?;
+        self.rms_rows(scratch.x.ptr, &self.out_norm, scratch.x.ptr, d, b, false)?;
+        self.gemv_t(&self.head, scratch.x.ptr, scratch.logits.ptr, b)?;
+        // the step's only host sync (it also completes every async copy out of the pinned staging above)
+        let all: Vec<f32> = self.g.download(scratch.logits.ptr, b * c.vocab)?;
+        drop(gather);
+
+        for &si in active {
+            slots[si].pos += 1;
+        }
+        self.seq_base += self.n_visits() as u32;
+        self.after_pass(b)?;
+        Ok(all.chunks(c.vocab).map(|r| r.to_vec()).collect())
+    }
+
+    /// Hyper-connection mixes of `b` rows of `scratch.h`, bit-identical to the single-token decode's `hc_mixes`
+    /// (`hc_part` x 8 splits, then `hc_reduce` + the warp `hc_finish_w` = its `hc_reduce_finish`). Prefill's
+    /// `hc_mixes_rows` (`hc_dots_t`) sums the dots in another order.
+    fn hc_mixes_dec(&self, scratch: &BatchScratch, fnw: &(super::DMat, Buf, Buf), out: u64, b: usize) -> Result<()> {
+        let c = &self.m.cfg;
+        let hcd = (c.hc * c.dim) as i32;
+        self.g.launch(self.k["hc_part"], (25, b as u32, HC_SPLITS as u32), 256, 0, &[Arg::P(fnw.0.buf.ptr), Arg::P(scratch.h.ptr), Arg::P(scratch.hc_part.ptr), Arg::I(hcd), Arg::I(HC_SPLITS as i32)])?;
+        self.g.launch(self.k["hc_reduce"], (b as u32, 1, 1), 32, 0, &[Arg::P(scratch.hc_part.ptr), Arg::P(out), Arg::I(hcd), Arg::I(HC_SPLITS as i32), Arg::F(c.eps)])?;
+        self.g.launch(self.k["hc_finish_w"], ((b as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(out), Arg::P(fnw.1.ptr), Arg::P(fnw.2.ptr), Arg::F(c.hc_eps), Arg::I(c.sinkhorn_iters as i32), Arg::I(b as i32)])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn indexer_for_slot(
+        &self,
+        li: usize,
+        sl: &mut KvSlot,
+        t: usize,
+        have_latent: bool,
+        x_i: u64,
+        qr_i: u64,
+        tokp_i: u64,
+    ) -> Result<()> {
+        let m = self.m;
+        let c = &m.cfg;
+        let ratio = m.layers[li].ratio;
+        let (id, nh) = (c.idx_dim, c.idx_heads);
+        let l = &self.layers[li];
+        if c.kv_sources.contains(&li) {
+            if have_latent {
+                self.gemv(l.idx_k.as_ref().unwrap(), self.lat.ptr, self.tmp.ptr)?;
+                self.rmsnorm(self.tmp.ptr, l.idx_k_norm.as_ref().unwrap(), self.tmp.ptr, id, false)?;
+                self.rope(self.tmp.ptr, 1, id, true, t + 1 - ratio, false)?;
+                self.fake_fp4(self.tmp.ptr, id, 32, false)?;
+                let n = sl.layers[li].n_idx;
+                self.store_bf16(self.tmp.ptr, sl.layers[li].idx_cache.as_ref().unwrap().ptr + (n * id * 2) as u64, id)?;
+                sl.layers[li].n_idx += 1;
+            }
+            sl.idxk_src = li;
+        }
+        self.gemv(l.idx_q_b.as_ref().unwrap(), qr_i, self.iq.ptr)?;
+        self.rope(self.iq.ptr, nh, id, true, t, false)?;
+        self.fake_fp4(self.iq.ptr, nh * id, 32, false)?;
+        self.gemv(l.idx_proj.as_ref().unwrap(), x_i, self.iw.ptr)?;
+        let wscale = (id as f32).powf(-0.5) * (nh as f32).powf(-0.5);
+        self.g.launch(self.k["scale_bf16"], (1, 1, 1), 32, 0, &[Arg::P(self.iw.ptr), Arg::I(nh as i32), Arg::F(wscale)])?;
+        let end = (t + 1) / ratio;
+        let nvis = tokp_i + 4 * (c.window + if ratio == 1 { 0 } else { 1 }) as u64;
+        let kc = sl.layers[sl.idxk_src].idx_cache.as_ref().unwrap().ptr;
+        self.g.launch(
+            self.k["indexer_score"],
+            ((end as u32).div_ceil(8), 1, 1),
+            256,
+            0,
+            &[Arg::P(self.iq.ptr), Arg::P(kc), Arg::P(self.iw.ptr), Arg::P(self.score.ptr), Arg::P(nvis), Arg::I(end as i32), Arg::I(nh as i32), Arg::I(id as i32)],
+        )?;
+        let rows = crate::topk::Rows { scores: self.score.ptr, lds: end, rows: 1, ns: 0, n_max: end };
+        if li == c.cand_layer {
+            self.topk.blocks(&self.g, &rows, c.cand_block, c.cand_blocks, sl.keep.ptr, end.div_ceil(c.cand_block), self.topk_scratch.ptr)?;
+        }
+        let mask = if li > c.cand_layer { sl.keep.ptr } else { 0 };
+        self.topk.topk(&self.g, &rows, c.idx_topk, mask, end.div_ceil(c.cand_block), c.cand_block, sl.comp_idx.ptr, c.idx_topk, self.topk_scratch.ptr)?;
+        sl.topk_k = c.idx_topk.min(end);
+        Ok(())
+    }
+}

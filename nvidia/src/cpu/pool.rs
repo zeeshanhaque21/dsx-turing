@@ -112,9 +112,61 @@ pub struct Topology {
 }
 
 impl Topology {
-    /// the layout for a process allowed to run on `allowed` (sorted, deduplicated)
-    pub fn for_cpus(allowed: &[usize]) -> Topology {
-        if ALL_CPUS.iter().all(|c| allowed.contains(c)) {
+    /// Parse a Linux sysfs CPU list such as "0,20" or "0-3" into sorted logical CPU IDs.
+    fn parse_cpu_list(s: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        for part in s.trim().split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some((a, b)) = part.split_once('-') {
+                if let (Ok(lo), Ok(hi)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+                    out.extend(lo..=hi);
+                }
+            } else if let Ok(v) = part.parse::<usize>() {
+                out.push(v);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Read physical-core sibling groups from Linux sysfs (`/sys/devices/system/cpu/cpu*/topology/thread_siblings_list`),
+    /// intersected with `allowed`. Returns one sorted Vec of allowed logical CPUs per distinct physical core.
+    fn read_core_groups(allowed: &[usize]) -> Vec<Vec<usize>> {
+        let mut seen = vec![false; allowed.last().copied().unwrap_or(0) + 1];
+        let mut groups = Vec::new();
+        for &cpu in allowed {
+            if seen[cpu] {
+                continue;
+            }
+            let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+            let sibs = std::fs::read_to_string(&path)
+                .ok()
+                .map(|s| Self::parse_cpu_list(&s))
+                .unwrap_or_else(|| vec![cpu]);
+            let mut g: Vec<usize> = sibs.into_iter().filter(|c| allowed.binary_search(c).is_ok()).collect();
+            if g.is_empty() {
+                g.push(cpu);
+            }
+            for &c in &g {
+                if c < seen.len() {
+                    seen[c] = true;
+                }
+            }
+            groups.push(g);
+        }
+        groups
+    }
+
+    /// Build a topology given allowed CPUs and optional physical-core sibling groups.
+    /// The i7-12700K reference layout is used ONLY when `allowed` is exactly `0..20` (20 logical CPUs);
+    /// larger multi-core servers (e.g. 20C/40T Xeon E5-2698 v4) place every spinning thread and expert worker
+    /// on distinct physical cores instead of inheriting the 12700K 14-thread cap.
+    pub fn for_cpus_with_cores(allowed: &[usize], core_groups: Option<&[Vec<usize>]>) -> Topology {
+        if allowed.len() == ALL_CPUS.len() && allowed == ALL_CPUS {
             return Topology {
                 main: MAIN_CPU,
                 worker: WORKER_CPU,
@@ -126,10 +178,51 @@ impl Topology {
         }
         let n = allowed.len();
         assert!(n > 0, "no allowed CPUs");
+        if let Some(groups) = core_groups {
+            // One primary logical CPU per physical core, in core order.
+            let primaries: Vec<usize> = groups.iter().filter_map(|g| g.first().copied()).collect();
+            let nc = primaries.len();
+            if nc >= 16 {
+                // Large multi-core server (e.g. 20C/40T Xeon E5-2698 v4): give the expert pool nc - 2 physical cores
+                // (18 cores on a 20C Xeon), dedicating the last 2 physical cores to main GPU issue and coordinator.
+                // Aux helpers (Engram prefetch / idle tiering) share the upper 2 pool cores only between MoE bursts.
+                let main = primaries[nc - 2];
+                let worker = primaries[nc - 1];
+                let aux = primaries[nc - 4..nc - 2].to_vec();
+                let pool = primaries[..nc - 2].to_vec();
+                return Topology { main, worker, pool, aux, all: allowed.to_vec(), reference: false };
+            }
+            if nc >= 6 {
+                // Dedicated physical cores: last 2 for main & worker spinners, previous 2 for Engram/aux helpers,
+                // and all remaining physical cores for the expert pool.
+                let main = primaries[nc - 2];
+                let worker = primaries[nc - 1];
+                let aux = primaries[nc - 4..nc - 2].to_vec();
+                let pool = primaries[..nc - 4].to_vec();
+                return Topology { main, worker, pool, aux, all: allowed.to_vec(), reference: false };
+            }
+            if nc >= 4 {
+                let main = primaries[nc - 2];
+                let worker = primaries[nc - 1];
+                let pool = primaries[..nc - 2].to_vec();
+                let aux = vec![main, worker];
+                return Topology { main, worker, pool, aux, all: allowed.to_vec(), reference: false };
+            }
+        }
         if n < 4 {
             // too few CPUs to give the spinners their own: everything shares
             let last = allowed[n - 1];
             return Topology { main: last, worker: last, pool: allowed.to_vec(), aux: allowed.to_vec(), all: allowed.to_vec(), reference: false };
+        }
+        if n >= 24 {
+            // Fallback when sysfs topology is unavailable (e.g., synthetic tests or containers on >20-CPU hosts):
+            // assume standard Linux Intel/AMD half-split SMT (0..half are physical cores) or keep 2 dedicated aux cores.
+            let half = n / 2;
+            let main = allowed[half - 2];
+            let worker = allowed[half - 1];
+            let aux = allowed[half - 4..half - 2].to_vec();
+            let pool = allowed[..half - 4].to_vec();
+            return Topology { main, worker, pool, aux, all: allowed.to_vec(), reference: false };
         }
         Topology {
             main: allowed[n - 2],
@@ -141,9 +234,15 @@ impl Topology {
         }
     }
 
-    /// default number of expert-pool threads (`DSX_CPU_THREADS` overrides): 14 on the reference layout
+    /// the layout for a process allowed to run on `allowed` (sorted, deduplicated)
+    pub fn for_cpus(allowed: &[usize]) -> Topology {
+        Self::for_cpus_with_cores(allowed, None)
+    }
+
+    /// default number of expert-pool threads (`DSX_CPU_THREADS` overrides): 14 on the 12700K reference layout,
+    /// all physical pool cores on multi-core server CPUs (e.g., 16 on a 20-core Xeon E5-2698 v4).
     pub fn default_threads(&self) -> usize {
-        14.min(self.pool.len())
+        if self.reference { 14.min(self.pool.len()) } else { self.pool.len() }
     }
 
     /// most expert-pool threads `DSX_CPU_THREADS` may ask for (the reference layout keeps the main thread's CPU free)
@@ -181,7 +280,9 @@ pub fn allowed_cpus() -> Vec<usize> {
 pub fn topology() -> &'static Topology {
     static T: std::sync::OnceLock<Topology> = std::sync::OnceLock::new();
     T.get_or_init(|| {
-        let mut t = Topology::for_cpus(&allowed_cpus());
+        let allowed = allowed_cpus();
+        let groups = Topology::read_core_groups(&allowed);
+        let mut t = Topology::for_cpus_with_cores(&allowed, Some(&groups));
         if let Some(n) = std::env::var("DSX_CPU_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) {
             t.give_helpers_unused_pool_cpus(n);
         }
@@ -309,17 +410,37 @@ mod tests {
 
     #[test]
     fn topology_reference_layout_unchanged() {
-        for allowed in [(0..20).collect::<Vec<_>>(), (0..32).collect()] {
-            let t = Topology::for_cpus(&allowed);
-            assert!(t.reference);
-            assert_eq!((t.main, t.worker), (MAIN_CPU, WORKER_CPU));
-            assert_eq!(t.aux, AUX_CPUS.to_vec());
-            assert_eq!(t.all, ALL_CPUS.to_vec());
-            // the handoff pool's default 14 threads: CPUs 0-13, as before
-            assert_eq!(&t.pool[..t.default_threads()], &(0..14).collect::<Vec<_>>()[..]);
-            assert_eq!(t.max_threads(), MAIN_CPU);
-            assert_eq!(t.sync_pool(), P_CORES.to_vec());
-        }
+        let allowed = (0..20).collect::<Vec<_>>();
+        let t = Topology::for_cpus(&allowed);
+        assert!(t.reference);
+        assert_eq!((t.main, t.worker), (MAIN_CPU, WORKER_CPU));
+        assert_eq!(t.aux, AUX_CPUS.to_vec());
+        assert_eq!(t.all, ALL_CPUS.to_vec());
+        // the handoff pool's default 14 threads: CPUs 0-13, as before
+        assert_eq!(&t.pool[..t.default_threads()], &(0..14).collect::<Vec<_>>()[..]);
+        assert_eq!(t.max_threads(), MAIN_CPU);
+        assert_eq!(t.sync_pool(), P_CORES.to_vec());
+    }
+
+    #[test]
+    fn topology_xeon_20c_40t_uses_physical_cores() {
+        // Xeon E5-2698 v4: 20 physical cores, sibling pairs (i, i+20)
+        let allowed: Vec<usize> = (0..40).collect();
+        let groups: Vec<Vec<usize>> = (0..20).map(|i| vec![i, i + 20]).collect();
+        let t = Topology::for_cpus_with_cores(&allowed, Some(&groups));
+        assert!(!t.reference);
+        assert_eq!((t.main, t.worker), (18, 19));
+        assert_eq!(t.aux, vec![16, 17]);
+        assert_eq!(t.pool, (0..18).collect::<Vec<_>>());
+        assert_eq!(t.default_threads(), 18);
+        assert_eq!(t.max_threads(), 18);
+        // Also verify interleaved sibling pairs (2i, 2i+1) never collide on a physical core
+        let interleaved: Vec<Vec<usize>> = (0..20).map(|i| vec![2 * i, 2 * i + 1]).collect();
+        let t2 = Topology::for_cpus_with_cores(&allowed, Some(&interleaved));
+        assert_eq!((t2.main, t2.worker), (36, 38));
+        assert_eq!(t2.aux, vec![32, 34]);
+        assert_eq!(t2.pool.len(), 18);
+        assert!(t2.pool.iter().all(|c| c % 2 == 0));
     }
 
     #[test]

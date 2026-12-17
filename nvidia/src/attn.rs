@@ -5,47 +5,70 @@
 use crate::gpu::{Arg, Gpu, Kernel};
 use anyhow::{Result, ensure};
 
-/// rows per smem tile (TC_NT in dsx.cu)
+/// rows per smem tile (TC_NT in dsx.cu for sm_80+, and NT75 for Turing sm_75)
 const NT: usize = 32;
+const NT75: usize = 16;
 /// opt-in dynamic smem limit per block on sm_86 and sm_120
 pub const MAX_SMEM: usize = 99 * 1024;
 
-/// dynamic smem for `rows` = W + K candidate rows per token: 2 row tiles, partial scores, P (hi, lo), corr/l, scan, row list
+/// dynamic smem for sm_80+ (`rows` = W + K candidate rows per token)
 pub fn smem_bytes(rows: usize) -> usize {
     2 * NT * 512 * 2 + 4 * 32 * (NT + 4) * 4 + 2 * 32 * (NT + 8) * 2 + 64 * 4 + 8 * 4 + rows * 4
+}
+
+/// dynamic smem for Turing sm_75 (single fp16 row tile + register prefetch, NT75 = 16)
+pub fn smem_bytes_75(rows: usize, split: bool) -> usize {
+    let nq = if split { 2 } else { 1 };
+    NT75 * 512 * 2 + 4 * 32 * (NT75 + 4) * 4 + nq * 32 * (NT75 + 8) * 2 + 64 * 4 + 8 * 4 + rows * 4
 }
 
 pub struct SparseAttnTc {
     k: Kernel,
     kf: Kernel,
-    /// arch < 80: the CUDA-core `sparse_attn` replaces the tensor-core kernels (same 12 arguments)
+    /// true when using Turing's fp16 m16n8k8 kernels (sparse_attn_tc75*)
+    turing: bool,
+    /// arch < 75 (or DSX_ATTN_SERIAL=1): CUDA-core `sparse_attn` replaces tensor-core kernels
     serial: Option<Kernel>,
-    /// use sparse_attn_tc_fast: q and p as single bf16 (2x fewer mma, ~bf16-level error on peaky softmax)
+    /// use *_fast: single fp16/bf16 Q and P (2x fewer mma)
     pub fast: bool,
 }
 
 impl SparseAttnTc {
     /// looks the kernels up and raises their dynamic smem limit (once per Gpu)
     pub fn new(g: &Gpu) -> Result<Self> {
-        let (k, kf) = (
-            g.kernel("sparse_attn_tc")?,
-            g.kernel("sparse_attn_tc_fast")?,
-        );
-        // Volta: the mma kernels do not exist (dsx.cu traps on them), and its 96 KB dynamic-smem ceiling is below
-        // MAX_SMEM, so no limit raise. launch() sends every call to `sparse_attn`.
-        if g.arch < 80 {
+        let force_serial = std::env::var("DSX_ATTN_SERIAL").is_ok_and(|v| v == "1");
+        if force_serial || !g.has_turing_mma() {
+            let (k, kf) = (g.kernel("sparse_attn_tc")?, g.kernel("sparse_attn_tc_fast")?);
             return Ok(SparseAttnTc {
                 k,
                 kf,
+                turing: false,
                 serial: Some(g.kernel("sparse_attn")?),
                 fast: false,
             });
         }
-        g.set_smem(k, MAX_SMEM)?;
-        g.set_smem(kf, MAX_SMEM)?;
+        if g.arch < 80 {
+            let (k, kf) = (g.kernel("sparse_attn_tc75")?, g.kernel("sparse_attn_tc75_fast")?);
+            let _ = g.set_smem_carveout(k, 100);
+            let _ = g.set_smem_carveout(kf, 100);
+            g.set_smem(k, g.smem_optin)?;
+            g.set_smem(kf, g.smem_optin)?;
+            return Ok(SparseAttnTc {
+                k,
+                kf,
+                turing: true,
+                serial: None,
+                fast: false,
+            });
+        }
+        let (k, kf) = (g.kernel("sparse_attn_tc")?, g.kernel("sparse_attn_tc_fast")?);
+        let lim = MAX_SMEM.min(g.smem_optin);
+        g.set_smem(k, lim)?;
+        g.set_smem(kf, lim)?;
         Ok(SparseAttnTc {
             k,
             kf,
+            turing: false,
             serial: None,
             fast: false,
         })
@@ -92,11 +115,14 @@ impl SparseAttnTc {
             // SM70: one warp per head over the gathered rows (nh % 32 == 0 implies nh % 8 == 0)
             return g.launch(serial, (t as u32, (nh / 8) as u32, 1), 256, 0, &args);
         }
-        let smem = smem_bytes(w + k);
+        let smem = if self.turing { smem_bytes_75(w + k, !self.fast) } else { smem_bytes(w + k) };
+        let limit = if self.turing { g.smem_optin } else { MAX_SMEM.min(g.smem_optin) };
         ensure!(
-            smem <= MAX_SMEM,
-            "sparse_attn_tc: {} rows per token do not fit in smem",
-            w + k
+            smem <= limit,
+            "sparse_attn_tc: {} rows per token ({} B) exceed smem limit ({} B)",
+            w + k,
+            smem,
+            limit
         );
         g.launch(
             if self.fast { self.kf } else { self.k },

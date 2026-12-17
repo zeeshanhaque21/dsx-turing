@@ -1,0 +1,508 @@
+#![cfg(feature = "cuda")]
+//! Rigorous on-hardware parity + microbenchmark verification of our custom Turing (sm_75) kernels:
+//!   1. indexer_score_tc75 vs indexer_score (FP16 m16n8k8 prefill sparse indexer)
+//!   2. sparse_attn_tile75 vs sparse_attn_tile (AP_R=16, 3 blocks/SM split-K decode/verify attention)
+//!   3. gemv_q8_imma75 + quant_act_q8_75 vs gemv_q8r (INT8 m8n8k16 multi-token dense Q8_0 GEMM)
+//!   4. verify_route_mask vs exact CPU reference (singleton-tail pruning, bit-identical untouched rows, union counts)
+//!
+//! Run on a Turing (sm_75) GPU, e.g. the second GPU of a 2x RTX 2080 Ti box:
+//!   CUDA_VISIBLE_DEVICES=1 cargo test --release -p dsx --features cuda --test gpu_turing_custom -- --nocapture
+
+use dsx::gpu::*;
+use half::{bf16, f16};
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn unif(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+    }
+}
+
+fn read_vec<T: Copy + Default>(g: &Gpu, ptr: u64, n: usize) -> Vec<T> {
+    let mut v = vec![T::default(); n];
+    g.dtoh(&mut v, ptr).unwrap();
+    v
+}
+
+fn time_ms(g: &Gpu, iters: usize, mut f: impl FnMut() -> anyhow::Result<()>) -> f64 {
+    let (e0, e1) = (g.timed_event().unwrap(), g.timed_event().unwrap());
+    for _ in 0..5 {
+        f().unwrap();
+    }
+    g.sync().unwrap();
+    g.record(e0, false).unwrap();
+    for _ in 0..iters {
+        f().unwrap();
+    }
+    g.record(e1, false).unwrap();
+    g.sync().unwrap();
+    g.elapsed_ms(e0, e1).unwrap() as f64 / iters as f64
+}
+
+#[test]
+fn test_indexer_score_tc75_parity_and_speed() {
+    let g = Gpu::new(0).unwrap();
+    if g.arch != 75 {
+        println!("skipping indexer_score_tc75 on sm_{}", g.arch);
+        return;
+    }
+    let k_ref = g.kernel("indexer_score").unwrap();
+    let k_tc = g.kernel("indexer_score_tc75").unwrap();
+    g.bind();
+    let _ = g.set_smem_carveout(k_tc, 100);
+
+    let mut rng = Rng(0x1234_5678_9ABC_DEF0);
+    let ih = 32usize;
+    let id = 128usize;
+
+    // 1. Parity test across odd T and N with varying n_vis masks (including partial tiles and n_vis == 0).
+    for &(t, n) in &[(1usize, 77usize), (5, 257), (17, 1029), (64, 4096)] {
+        let q: Vec<f32> = (0..t * ih * id).map(|_| bf16::from_f32(rng.unif() * 2.0).to_f32()).collect();
+        let k: Vec<bf16> = (0..n * id).map(|_| bf16::from_f32(rng.unif() * 2.0)).collect();
+        let w: Vec<f32> = (0..t * ih).map(|_| bf16::from_f32((rng.unif() + 1.0) * 0.5).to_f32()).collect();
+        let n_vis: Vec<i32> = (0..t)
+            .map(|i| {
+                if i == 0 {
+                    0
+                } else if i == t - 1 {
+                    n as i32
+                } else {
+                    ((i * 137) % (n + 1)) as i32
+                }
+            })
+            .collect();
+
+        let dq = g.upload(&q).unwrap();
+        let dk = g.upload(&k).unwrap();
+        let dw = g.upload(&w).unwrap();
+        let dn = g.upload(&n_vis).unwrap();
+        let s_ref = g.alloc_zeroed(t * n * 4).unwrap();
+        let s_tc = g.alloc_zeroed(t * n * 4).unwrap();
+
+        g.launch(
+            k_ref,
+            ((n as u32).div_ceil(8), t as u32, 1),
+            256,
+            0,
+            &[
+                Arg::P(dq.ptr),
+                Arg::P(dk.ptr),
+                Arg::P(dw.ptr),
+                Arg::P(s_ref.ptr),
+                Arg::P(dn.ptr),
+                Arg::I(n as i32),
+                Arg::I(ih as i32),
+                Arg::I(id as i32),
+            ],
+        )
+        .unwrap();
+
+        let qb = t.div_ceil(4);
+        let seg = (g.sms * 6).div_ceil(qb).clamp(1, n.div_ceil(64));
+        g.launch(
+            k_tc,
+            (qb as u32, seg as u32, 1),
+            128,
+            0,
+            &[
+                Arg::P(dq.ptr),
+                Arg::P(dk.ptr),
+                Arg::P(dw.ptr),
+                Arg::P(s_tc.ptr),
+                Arg::P(dn.ptr),
+                Arg::I(n as i32),
+                Arg::I(ih as i32),
+                Arg::I(id as i32),
+                Arg::I(t as i32),
+            ],
+        )
+        .unwrap();
+        g.sync().unwrap();
+
+        let h_ref: Vec<f32> = read_vec(&g, s_ref.ptr, t * n);
+        let h_tc: Vec<f32> = read_vec(&g, s_tc.ptr, t * n);
+
+        let mut max_abs = 0.0f32;
+        let mut max_rel = 0.0f32;
+        let mut rms_ref = 0.0f64;
+        let mut rms_err = 0.0f64;
+        for i in 0..t * n {
+            let r = h_ref[i];
+            let c = h_tc[i];
+            if r.is_infinite() && r.is_sign_negative() {
+                assert!(
+                    c.is_infinite() && c.is_sign_negative(),
+                    "T={t} N={n} idx={i}: expected -inf, got {c}"
+                );
+                continue;
+            }
+            assert!(c.is_finite(), "T={t} N={n} idx={i}: non-finite {c} vs ref {r}");
+            let e = (r - c).abs();
+            max_abs = max_abs.max(e);
+            if r.abs() > 1e-2 {
+                max_rel = max_rel.max(e / r.abs());
+            }
+            rms_ref += (r as f64) * (r as f64);
+            rms_err += (e as f64) * (e as f64);
+        }
+        let nrms = if rms_ref > 0.0 { (rms_err / rms_ref).sqrt() } else { 0.0 };
+        println!("indexer_score_tc75 T={t:3} N={n:4}: max_abs={max_abs:.3e} max_rel={max_rel:.3e} nrms={nrms:.3e}");
+        assert!(nrms < 2e-3, "nrms too high: {nrms}");
+    }
+
+    // 2. Real prefill-scale speed benchmark: SUB=256 queries x N=16384 positions
+    let (t, n) = (256usize, 16384usize);
+    let q: Vec<f32> = (0..t * ih * id).map(|_| bf16::from_f32(rng.unif()).to_f32()).collect();
+    let k: Vec<bf16> = (0..n * id).map(|_| bf16::from_f32(rng.unif())).collect();
+    let w: Vec<f32> = vec![0.125f32; t * ih];
+    let n_vis: Vec<i32> = vec![n as i32; t];
+    let dq = g.upload(&q).unwrap();
+    let dk = g.upload(&k).unwrap();
+    let dw = g.upload(&w).unwrap();
+    let dn = g.upload(&n_vis).unwrap();
+    let sc = g.alloc_zeroed(t * n * 4).unwrap();
+
+    let ms_ref = time_ms(&g, 15, || {
+        g.launch(
+            k_ref,
+            ((n as u32).div_ceil(8), t as u32, 1),
+            256,
+            0,
+            &[
+                Arg::P(dq.ptr),
+                Arg::P(dk.ptr),
+                Arg::P(dw.ptr),
+                Arg::P(sc.ptr),
+                Arg::P(dn.ptr),
+                Arg::I(n as i32),
+                Arg::I(ih as i32),
+                Arg::I(id as i32),
+            ],
+        )
+    });
+    let qb = t.div_ceil(4);
+    let seg = (g.sms * 6).div_ceil(qb).clamp(1, n.div_ceil(64));
+    let ms_tc = time_ms(&g, 15, || {
+        g.launch(
+            k_tc,
+            (qb as u32, seg as u32, 1),
+            128,
+            0,
+            &[
+                Arg::P(dq.ptr),
+                Arg::P(dk.ptr),
+                Arg::P(dw.ptr),
+                Arg::P(sc.ptr),
+                Arg::P(dn.ptr),
+                Arg::I(n as i32),
+                Arg::I(ih as i32),
+                Arg::I(id as i32),
+                Arg::I(t as i32),
+            ],
+        )
+    });
+    let flops = 2.0 * (t as f64) * (n as f64) * (ih as f64) * (id as f64);
+    println!(
+        "indexer_score BENCH T={t} N={n}: ref={ms_ref:.3} ms ({:.1} TF/s) | tc75={ms_tc:.3} ms ({:.1} TF/s) -> {:.2}x speedup!",
+        flops / (ms_ref * 1e-3) / 1e12,
+        flops / (ms_tc * 1e-3) / 1e12,
+        ms_ref / ms_tc
+    );
+    assert!(ms_tc < ms_ref, "expected tc75 ({ms_tc:.3} ms) < ref ({ms_ref:.3} ms)");
+}
+
+#[test]
+fn test_sparse_attn_tile75_parity_and_speed() {
+    let g = Gpu::new(0).unwrap();
+    let k_ref = g.kernel("sparse_attn_tile").unwrap();
+    let k_75 = g.kernel("sparse_attn_tile75").unwrap();
+    let k_merge = g.kernel("sparse_attn_merge").unwrap();
+    g.bind();
+    let _ = g.set_smem_carveout(k_75, 100);
+
+    let (h, hd, w, k) = (64usize, 512usize, 128usize, 512usize);
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    let mut rng = Rng(0xCAFE_BABE_1337_0001);
+
+    for &t in &[1usize, 4, 8] {
+        let q: Vec<f32> = (0..t * h * hd).map(|_| rng.unif() * 3.0).collect();
+        let win: Vec<bf16> = (0..w * hd).map(|_| bf16::from_f32(rng.unif() * 3.0)).collect();
+        let comp: Vec<bf16> = (0..k * hd).map(|_| bf16::from_f32(rng.unif() * 3.0)).collect();
+        let win_idx: Vec<i32> = (0..t * w).map(|i| if i % 19 == 0 { -1 } else { (i % w) as i32 }).collect();
+        let comp_idx: Vec<i32> = (0..t * k).map(|i| if i % 23 == 0 { -1 } else { (i % k) as i32 }).collect();
+        let sinks: Vec<f32> = (0..h).map(|_| rng.unif() * 0.5).collect();
+
+        let dq = g.upload(&q).unwrap();
+        let dwin = g.upload(&win).unwrap();
+        let dcomp = g.upload(&comp).unwrap();
+        let dwi = g.upload(&win_idx).unwrap();
+        let dci = g.upload(&comp_idx).unwrap();
+        let dsinks = g.upload(&sinks).unwrap();
+
+        let s_ref = (w + k).div_ceil(32); // 20 splits
+        let s_75 = (w + k).div_ceil(16);  // 40 splits (16-row tiles, 3 blocks/SM)
+        let part_ref = g.alloc_zeroed(t * s_ref * h * (hd + 2) * 4).unwrap();
+        let part_75 = g.alloc_zeroed(t * s_75 * h * (hd + 2) * 4).unwrap();
+        let out_ref = g.alloc_zeroed(t * h * hd * 4).unwrap();
+        let out_75 = g.alloc_zeroed(t * h * hd * 4).unwrap();
+
+        let run_ref = || -> anyhow::Result<()> {
+            g.launch(
+                k_ref,
+                (t as u32, (h / 16) as u32, s_ref as u32),
+                256,
+                0,
+                &[
+                    Arg::P(dq.ptr), Arg::P(dwin.ptr), Arg::P(dwi.ptr), Arg::I(w as i32),
+                    Arg::P(dcomp.ptr), Arg::P(dci.ptr), Arg::I(k as i32),
+                    Arg::P(part_ref.ptr), Arg::I(h as i32), Arg::I(hd as i32), Arg::F(scale),
+                ],
+            )?;
+            g.launch(
+                k_merge,
+                (t as u32, h as u32, 1),
+                256,
+                0,
+                &[
+                    Arg::P(part_ref.ptr), Arg::I(s_ref as i32), Arg::P(dsinks.ptr), Arg::P(out_ref.ptr),
+                    Arg::I(h as i32), Arg::I(hd as i32),
+                ],
+            )
+        };
+
+        let run_75 = |s: usize| -> anyhow::Result<()> {
+            g.launch(
+                k_75,
+                (t as u32, (h / 16) as u32, s as u32),
+                256,
+                0,
+                &[
+                    Arg::P(dq.ptr), Arg::P(dwin.ptr), Arg::P(dwi.ptr), Arg::I(w as i32),
+                    Arg::P(dcomp.ptr), Arg::P(dci.ptr), Arg::I(k as i32),
+                    Arg::P(part_75.ptr), Arg::I(h as i32), Arg::I(hd as i32), Arg::F(scale),
+                ],
+            )?;
+            g.launch(
+                k_merge,
+                (t as u32, h as u32, 1),
+                256,
+                0,
+                &[
+                    Arg::P(part_75.ptr), Arg::I(s as i32), Arg::P(dsinks.ptr), Arg::P(out_75.ptr),
+                    Arg::I(h as i32), Arg::I(hd as i32),
+                ],
+            )
+        };
+
+        run_ref().unwrap();
+        run_75(s_75).unwrap();
+        g.sync().unwrap();
+
+        let h_ref: Vec<f32> = read_vec(&g, out_ref.ptr, t * h * hd);
+        let h_75: Vec<f32> = read_vec(&g, out_75.ptr, t * h * hd);
+        let mut max_abs = 0.0f32;
+        for i in 0..h_ref.len() {
+            max_abs = max_abs.max((h_ref[i] - h_75[i]).abs());
+        }
+        assert!(max_abs < 2e-2, "T={t}: sparse_attn_tile75 max_abs={max_abs}");
+
+        let ms_ref = time_ms(&g, 40, run_ref);
+        let ms_75_40 = time_ms(&g, 40, || run_75(s_75));
+        let ms_75_20 = time_ms(&g, 40, || run_75(s_ref));
+        println!(
+            "sparse_attn_tile75 T={t}: max_abs={max_abs:.2e} | tile(S=20)={:.1} us | tile75(S=40)={:.1} us ({:.2}x) | tile75(S=20)={:.1} us ({:.2}x)",
+            ms_ref * 1e3,
+            ms_75_40 * 1e3,
+            ms_ref / ms_75_40,
+            ms_75_20 * 1e3,
+            ms_ref / ms_75_20,
+        );
+    }
+}
+
+#[test]
+fn test_gemv_q8_imma75_parity_and_speed() {
+    let g = Gpu::new(0).unwrap();
+    if g.arch != 75 {
+        println!("skipping gemv_q8_imma75 on sm_{}", g.arch);
+        return;
+    }
+    let k_ref = g.kernel("gemv_q8r").unwrap();
+    let k_q = g.kernel("quant_act_q8_75").unwrap();
+    let k_imma = g.kernel("gemv_q8_imma75").unwrap();
+
+    // Realistic DeepSeek-V4.1 dense projection shape: o_b / gate / up ~ 5120 x 5120
+    let (rows, k) = (5120usize, 5120usize);
+    let nb = k / 32;
+    let mut rng = Rng(0xFEED_FACE_9999_0007);
+    let qs: Vec<i8> = (0..rows * k).map(|_| ((rng.next() % 251) as i32 - 125) as i8).collect();
+    let d: Vec<f16> = (0..rows * nb).map(|_| f16::from_f32(rng.unif().abs() * 0.05 + 0.005)).collect();
+    let dqs = g.upload(&qs).unwrap();
+    let dd = g.upload(&d).unwrap();
+
+    for &t in &[1usize, 3, 4, 6, 8] {
+        let x: Vec<f32> = (0..t * k).map(|_| rng.unif() * 2.0).collect();
+        let dx = g.upload(&x).unwrap();
+        let dy_ref = g.alloc_zeroed(t * rows * 4).unwrap();
+        let dy_imma = g.alloc_zeroed(t * rows * 4).unwrap();
+        let dxq = g.alloc_zeroed(t * k).unwrap();
+        let dxd = g.alloc_zeroed(t * (k / 256) * 4).unwrap();
+
+        let run_ref = || -> anyhow::Result<()> {
+            g.launch(
+                k_ref,
+                ((rows as u32).div_ceil(4), 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(dqs.ptr), Arg::P(dx.ptr), Arg::P(dy_ref.ptr),
+                    Arg::I(rows as i32), Arg::I(k as i32), Arg::I(t as i32),
+                    Arg::I(k as i32), Arg::I(rows as i32), Arg::P(dd.ptr),
+                ],
+            )
+        };
+        let run_imma = || -> anyhow::Result<()> {
+            g.launch(
+                k_q,
+                ((k / 256) as u32, t as u32, 1),
+                256,
+                0,
+                &[Arg::P(dx.ptr), Arg::I(k as i32), Arg::I(k as i32), Arg::P(dxq.ptr), Arg::P(dxd.ptr)],
+            )?;
+            g.launch(
+                k_imma,
+                ((rows as u32).div_ceil(16), 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(dqs.ptr), Arg::P(dxq.ptr), Arg::P(dxd.ptr), Arg::P(dy_imma.ptr),
+                    Arg::I(rows as i32), Arg::I(k as i32), Arg::I(t as i32), Arg::I(rows as i32), Arg::P(dd.ptr),
+                ],
+            )
+        };
+
+        run_ref().unwrap();
+        run_imma().unwrap();
+        g.sync().unwrap();
+
+        let h_ref: Vec<f32> = read_vec(&g, dy_ref.ptr, t * rows);
+        let h_imma: Vec<f32> = read_vec(&g, dy_imma.ptr, t * rows);
+        let (mut rms_r, mut rms_e) = (0.0f64, 0.0f64);
+        for i in 0..h_ref.len() {
+            let r = h_ref[i] as f64;
+            let e = (h_ref[i] - h_imma[i]) as f64;
+            rms_r += r * r;
+            rms_e += e * e;
+        }
+        let nrms = (rms_e / rms_r).sqrt();
+        assert!(nrms < 1.5e-2, "T={t}: gemv_q8_imma75 nrms={nrms} too high");
+
+        let ms_ref = time_ms(&g, 40, run_ref);
+        let ms_imma = time_ms(&g, 40, run_imma);
+        println!(
+            "gemv_q8_imma75 {rows}x{k} T={t}: nrms={nrms:.3e} | gemv_q8r={:.1} us | imma75={:.1} us ({:.2}x)",
+            ms_ref * 1e3,
+            ms_imma * 1e3,
+            ms_ref / ms_imma
+        );
+    }
+}
+
+#[test]
+fn test_verify_route_mask_exact_parity() {
+    let g = Gpu::new(0).unwrap();
+    let k_mask = g.kernel("verify_route_mask").unwrap();
+
+    // 4 verify rows, k=6 experts/row, E=384, route_scale=2.5.
+    // Row 0: untouched (first_row=1)
+    // Row 1: expert 10 is shared with row 2 (cnt>=2 -> MUST KEEP even if low score!),
+    //        expert 99 is GPU-resident (res[99]=1 -> MUST KEEP!),
+    //        expert 200 is CPU singleton at rank 4 with score 0.1 < 0.9*0.8 -> MUST DROP & RENORM!
+    // Row 2: no dropped slots -> MUST BE BIT-IDENTICAL!
+    // Row 3: cut by len_ptr = 3 -> MUST COPY FINAL ROW 2!
+    let (t, k, e) = (4usize, 6usize, 384usize);
+    let route_scale = 2.5f32;
+    let idx_in: Vec<i32> = vec![
+        1, 2, 3, 4, 5, 6,           // row 0 (first_row=1 -> never pruned)
+        11, 12, 13, 10, 200, 99,    // row 1 (10 shared, 200 CPU singleton drop, 99 GPU resident keep)
+        21, 22, 23, 24, 10, 26,     // row 2 (all scores >= thr*top0 -> untouched!)
+        301, 302, 303, 304, 305, 306, // row 3 (cut since L=3)
+    ];
+    let wts_in: Vec<f32> = vec![
+        0.9, 0.5, 0.4, 0.3, 0.2, 0.2,
+        0.8, 0.6, 0.5, 0.1, 0.1, 0.1,
+        0.5, 0.45, 0.45, 0.45, 0.45, 0.45,
+        0.9, 0.5, 0.4, 0.3, 0.2, 0.2,
+    ];
+    let mut res = vec![0u8; e];
+    res[99] = 1;
+    let len_val = vec![3i32];
+
+    let didx = g.upload(&idx_in).unwrap();
+    let dwts = g.upload(&wts_in).unwrap();
+    let dlen = g.upload(&len_val).unwrap();
+    let dres = g.upload(&res).unwrap();
+    let dunion = g.alloc_zeroed((t + 1) * 4).unwrap();
+
+    g.launch(
+        k_mask,
+        (1, 1, 1),
+        128,
+        0,
+        &[
+            Arg::P(didx.ptr),
+            Arg::P(dwts.ptr),
+            Arg::I(t as i32),
+            Arg::I(k as i32),
+            Arg::I(e as i32),
+            Arg::F(route_scale),
+            Arg::P(dlen.ptr),
+            Arg::P(dres.ptr),
+            Arg::F(0.90f32),
+            Arg::I(3),
+            Arg::I(1),
+            Arg::I(1),
+            Arg::P(dunion.ptr),
+        ],
+    )
+    .unwrap();
+    g.sync().unwrap();
+
+    let idx_out: Vec<i32> = read_vec(&g, didx.ptr, t * k);
+    let wts_out: Vec<f32> = read_vec(&g, dwts.ptr, t * k);
+    let union_out: Vec<i32> = read_vec(&g, dunion.ptr, t + 1);
+
+    // Row 0 bit-identical
+    assert_eq!(&idx_out[0..6], &idx_in[0..6]);
+    for i in 0..6 {
+        assert_eq!(wts_out[i].to_bits(), wts_in[i].to_bits());
+    }
+    // Row 1: slot 4 (expert 200) dropped -> -1 / 0.0; slot 3 (shared 10) & slot 5 (GPU-resident 99) KEPT; sum == route_scale
+    assert_eq!(idx_out[6 + 3], 10);
+    assert_eq!(idx_out[6 + 4], -1);
+    assert_eq!(wts_out[6 + 4], 0.0);
+    assert_eq!(idx_out[6 + 5], 99);
+    let r1_sum: f32 = wts_out[6..12].iter().sum();
+    assert!((r1_sum - route_scale).abs() < 1e-5, "row 1 renorm sum={r1_sum}");
+    // Row 2 bit-identical
+    assert_eq!(&idx_out[12..18], &idx_in[12..18]);
+    for i in 12..18 {
+        assert_eq!(wts_out[i].to_bits(), wts_in[i].to_bits());
+    }
+    // Row 3 copied from row 2
+    assert_eq!(&idx_out[18..24], &idx_out[12..18]);
+    // Per-prefix CPU-unique union:
+    // prefix 0: 0
+    // prefix 1 (row 0): 6 CPU experts {1..6}
+    // prefix 2 (+row 1): +4 CPU experts {11,12,13,10} (200 dropped, 99 GPU) = 10
+    // prefix 3 (+row 2): +5 CPU experts {21,22,23,24,26} (10 already seen) = 15
+    // prefix 4 (+row 3=copy of row 2): +0 = 15
+    assert_eq!(union_out, vec![0, 6, 10, 15, 15]);
+    println!("verify_route_mask exact parity PASSED: union_out={union_out:?}");
+}

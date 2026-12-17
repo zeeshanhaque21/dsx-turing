@@ -3,10 +3,12 @@ use std::{env, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rerun-if-changed=src/kernels");
     println!("cargo:rerun-if-env-changed=NVCC");
+    println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_ARCHS");
     println!("cargo:rerun-if-env-changed=DSX_KDEFS");
     println!("cargo:rerun-if-env-changed=DSX_KS");
     println!("cargo:rerun-if-env-changed=DSX_ROWT");
+    println!("cargo:rerun-if-env-changed=DSX_PTXAS_V");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("dsx.fatbin");
     // the same kernels without fused multiply-add: some GPUs (the CMP 170HX, a GA100) throttle FFMA but not FMUL/FADD
     let out_nofma = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("dsx_nofma.fatbin");
@@ -18,19 +20,37 @@ fn main() {
         return;
     }
     let nvcc = env::var("NVCC").unwrap_or_else(|_| {
-        for p in ["/usr/local/cuda-13/bin/nvcc", "/opt/cuda/bin/nvcc", "/usr/local/cuda/bin/nvcc"] {
+        if let Ok(cp) = env::var("CUDA_PATH") {
+            let p = PathBuf::from(cp).join("bin/nvcc");
+            if p.exists() {
+                return p.to_string_lossy().into_owned();
+            }
+        }
+        for p in [
+            "/usr/local/cuda-13.5/bin/nvcc",
+            "/usr/local/cuda-13/bin/nvcc",
+            "/opt/cuda/bin/nvcc",
+            "/usr/local/cuda/bin/nvcc",
+        ] {
             if std::path::Path::new(p).exists() {
                 return p.to_string();
             }
         }
         "nvcc".to_string()
     });
-    // 86 = RTX 3090 (the target); 120 = the RTX 5090 dev box
-    let archs = env::var("CUDA_ARCHS").unwrap_or_else(|_| "86,120".into());
+    // 75 = RTX 2080 Ti (Turing); 86 = RTX 3090; 120 = RTX 5090
+    let archs = env::var("CUDA_ARCHS").unwrap_or_else(|_| "75,86,120".into());
+    let arch_list: Vec<&str> = archs.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
     let mut cmd = Command::new(nvcc);
     cmd.args(["--fatbin", "-std=c++17", "-O3", "--prec-div=true", "--prec-sqrt=true", "-lineinfo"]);
-    for a in archs.split(',') {
+    if env::var("DSX_PTXAS_V").is_ok_and(|v| v == "1") {
+        cmd.arg("-Xptxas=-v");
+    }
+    for &a in &arch_list {
         cmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
+    }
+    if let Some(&lowest) = arch_list.iter().min_by_key(|a| a.parse::<u32>().unwrap_or(u32::MAX)) {
+        cmd.arg(format!("-gencode=arch=compute_{lowest},code=compute_{lowest}"));
     }
     // DSX_KDEFS="-DABL=5": extra nvcc defines for experiments (expert_fast.cuh ABL ablations); never for real runs
     if let Ok(r) = env::var("DSX_ROWT") {

@@ -1,0 +1,395 @@
+#pragma once
+// Custom Turing (sm_75, RTX 2080 Ti) kernels. Included from dsx.cu after every helper they use (warp_max / warp_sum /
+// bf16r from dsx.cu, the mma / ldmatrix / pack wrappers from sm75.cuh).
+//
+//   indexer_score_tc75  prefill sparse indexer on fp16 m16n8k8 tensor cores (indexer_score spends ~160 shuffles per
+//                       (query, position) pair and is shuffle-bound on every GPU)
+//   sparse_attn_tile75  split-K decode / verify attention, same signature as sparse_attn_tile, 16-row tiles:
+//                       ~17.4 KB static smem instead of 35.6 KB, so 3 blocks fit Turing's 64 KB SM instead of 1
+//   gemv_q8_imma75      dense Q8_0 GEMM for 1..8 tokens on m8n8k16 s8 tensor cores, with quant_act_q8_75 for its
+//                       int8 activations (the fp32 FFMA path is ALU-bound on Turing from T = 6)
+//
+// The two tensor-core kernels exist under the same name on every other arch as __trap() stubs, so the module always
+// exports them and cuModuleGetFunction always resolves; the host picks them only when Gpu::arch == 75.
+// Only sm_75 instructions are used: HMMA m16n8k8 f16, IMMA m8n8k16 s8, ldmatrix. No cp.async, no bf16 mma, no m16n8k32.
+
+// =============================================================================================================
+// Prefill sparse indexer
+// score[t][s] = sum_h relu(q[t][h] . k[s]) * w[t][h] for s < n_vis[t]; -INFINITY for n_vis[t] <= s < n.
+// Same arguments and contract as indexer_score, plus T (the number of queries), which the grid no longer carries.
+//   q [T][32][128] f32 (fake-fp4), k bf16 [n][128], w [T][32] f32 (scaled, bf16-rounded), score [T][n] f32.
+// D[32 heads][8 positions] = Q[32][128] . K^T is 2 m16 tiles x 16 k8 steps = 32 HMMA per 8 positions. The K tile
+// (64 positions x 128 dims, fp16, 16 KB, chunk index XOR (row & 7) so ldmatrix is conflict-free) is staged once per
+// block and shared by its 4 warps; a warp owns one query for the whole kernel, so the query's 64 A-fragment registers
+// are loaded once. The epilogue keeps relu(D) * w per head in registers and folds the 8 head groups with 3 shuffles.
+// Grid (ceil(T / 4), S): block (x, y) scores 4 queries on position tiles [y * tps, (y + 1) * tps), tps = ceil(tiles / S),
+// so the host sizes S for occupancy (3 blocks per SM). Block 128, static smem 16 KB.
+// Numerics: q and k are fp4 / fp8-scaled values, exact in fp16 unless a block scale is below 2^-24 or above 65504 (the
+// k conversion clamps at +-65504). The head sum is reordered against indexer_score, so near-ties in the top-k can flip.
+// =============================================================================================================
+#ifdef DSX_TURING
+#define IDX75_QPB 4  // queries per block, one per warp
+
+// this thread's share of one 64-position tile of k (8 x 16 B), raw bf16; rows >= n are zero
+__device__ __forceinline__ void idx75_load(uint4 (&pre)[8], const __nv_bfloat16 *k, int tile, int n, int tid) {
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    const int i = tid + j * 128, pos = tile * 64 + (i >> 4);
+    pre[j] = pos < n ? __ldg((const uint4 *)(k + (size_t)pos * 128 + (i & 15) * 8)) : make_uint4(0, 0, 0, 0);
+  }
+}
+
+// bf16 -> fp16 into the swizzled tile: row r, 16-byte chunk c at Kt[r * 16 + (c ^ (r & 7))]
+__device__ __forceinline__ void idx75_store(uint4 *Kt, const uint4 (&pre)[8], int tid) {
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    const int i = tid + j * 128, row = i >> 4;
+    Kt[row * 16 + ((i & 15) ^ (row & 7))] = bf16x8_to_f16x8(pre[j]);
+  }
+}
+
+// one query x one 64-position tile: 8 position groups of 8. sc = this query's score row, vis = its n_vis.
+__device__ __forceinline__ void idx75_tile(const uint4 *Kt, const uint32_t (&qa)[2][16][2], const float (&wv)[4], float *sc, int n,
+                                           int vis, int tile, int lane) {
+  const int c = lane & 3, r8 = lane & 7, m8 = lane >> 3;
+#pragma unroll 1
+  for (int nt = 0; nt < 8; nt++) {
+    float d0[4] = {0.f, 0.f, 0.f, 0.f}, d1[4] = {0.f, 0.f, 0.f, 0.f};  // heads 0..15 and 16..31 x 8 positions
+    const uint4 *kr = Kt + (nt * 8 + r8) * 16;
+#pragma unroll
+    for (int kq = 0; kq < 4; kq++) {
+      // ldmatrix x4, matrix m = dims (kq * 4 + m) * 8 .. +8 of positions nt * 8 .. +8: exactly the B fragment of k8 step kq * 4 + m
+      uint32_t b[4];
+      ldsm4(b, kr + ((kq * 4 + m8) ^ r8));
+#pragma unroll
+      for (int m = 0; m < 4; m++) {
+        mma_f16_k8(d0, qa[0][kq * 4 + m][0], qa[0][kq * 4 + m][1], b[m]);
+        mma_f16_k8(d1, qa[1][kq * 4 + m][0], qa[1][kq * 4 + m][1], b[m]);
+      }
+    }
+    // thread (g, c) holds heads g, g + 8 (d0) and g + 16, g + 24 (d1) for positions 2c, 2c + 1; wv[j] is head g + 8 j
+    float s0 = fmaxf(d0[0], 0.f) * wv[0] + fmaxf(d0[2], 0.f) * wv[1] + fmaxf(d1[0], 0.f) * wv[2] + fmaxf(d1[2], 0.f) * wv[3];
+    float s1 = fmaxf(d0[1], 0.f) * wv[0] + fmaxf(d0[3], 0.f) * wv[1] + fmaxf(d1[1], 0.f) * wv[2] + fmaxf(d1[3], 0.f) * wv[3];
+#pragma unroll
+    for (int o = 4; o < 32; o <<= 1) {  // fold the 8 row groups (lane bits 2..4)
+      s0 += __shfl_xor_sync(0xffffffff, s0, o);
+      s1 += __shfl_xor_sync(0xffffffff, s1, o);
+    }
+    if (lane < 4) {
+      const int p = tile * 64 + nt * 8 + 2 * c;
+      if (p < n) sc[p] = p < vis ? s0 : -INFINITY;
+      if (p + 1 < n) sc[p + 1] = p + 1 < vis ? s1 : -INFINITY;
+    }
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3) indexer_score_tc75(const float *__restrict__ q, const __nv_bfloat16 *__restrict__ k,
+                                                                        const float *__restrict__ w, float *score,
+                                                                        const int *__restrict__ n_vis, int n, int IH, int ID, int T) {
+  if (IH != 32 || ID != 128) __trap();  // the fragment layout below is 32 heads x 128 dims
+  __shared__ __align__(16) uint4 Kt[64 * 16];
+  const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, c = lane & 3;
+  const int t = blockIdx.x * IDX75_QPB + (tid >> 5);
+  const bool qv = t < T;
+
+  // A fragments of this warp's query: [m16 tile][k8 step][row g, row g + 8]
+  uint32_t qa[2][16][2];
+  float wv[4] = {0.f, 0.f, 0.f, 0.f};
+  int vis = 0;
+  if (qv) {
+    const float *qq = q + (size_t)t * 32 * 128;
+#pragma unroll
+    for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+      for (int kk = 0; kk < 16; kk++) {
+        const float2 x0 = __ldg((const float2 *)(qq + (mt * 16 + g) * 128 + kk * 8 + 2 * c));
+        const float2 x1 = __ldg((const float2 *)(qq + (mt * 16 + g + 8) * 128 + kk * 8 + 2 * c));
+        qa[mt][kk][0] = pack_f16(x0.x, x0.y);
+        qa[mt][kk][1] = pack_f16(x1.x, x1.y);
+      }
+#pragma unroll
+    for (int j = 0; j < 4; j++) wv[j] = __ldg(w + (size_t)t * 32 + g + 8 * j);
+    vis = n_vis[t];
+  } else {
+#pragma unroll
+    for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+      for (int kk = 0; kk < 16; kk++) qa[mt][kk][0] = qa[mt][kk][1] = 0u;
+  }
+  // positions at or past every query's n_vis in this block need no K tile, only -INFINITY
+  int bmax = 0;
+#pragma unroll
+  for (int j = 0; j < IDX75_QPB; j++) {
+    const int tt = blockIdx.x * IDX75_QPB + j;
+    if (tt < T) bmax = max(bmax, __ldg(n_vis + tt));
+  }
+  bmax = min(bmax, n);
+  const int ntiles = (n + 63) >> 6, tps = (ntiles + (int)gridDim.y - 1) / (int)gridDim.y;
+  const int tb = blockIdx.y * tps, te = min(ntiles, tb + tps), tv = min(te, (bmax + 63) >> 6);
+  float *sc = qv ? score + (size_t)t * n : nullptr;
+
+  uint4 pre[8];
+  if (tb < tv) idx75_load(pre, k, tb, n, tid);
+  for (int tile = tb; tile < tv; tile++) {
+    idx75_store(Kt, pre, tid);
+    __syncthreads();
+    if (tile + 1 < tv) idx75_load(pre, k, tile + 1, n, tid);  // global latency hides behind this tile's HMMAs
+    if (qv) idx75_tile(Kt, qa, wv, sc, n, vis, tile, lane);
+    __syncthreads();
+  }
+  if (qv)
+    for (int tile = max(tb, tv); tile < te; tile++)
+      for (int p = tile * 64 + lane; p < min(n, tile * 64 + 64); p += 32) sc[p] = -INFINITY;
+}
+#else
+// Not Turing: same name so the module exports it; the host only launches it when Gpu::arch == 75
+extern "C" __global__ void __launch_bounds__(128) indexer_score_tc75(const float *__restrict__ q, const __nv_bfloat16 *__restrict__ k,
+                                                                     const float *__restrict__ w, float *score,
+                                                                     const int *__restrict__ n_vis, int n, int IH, int ID, int T) {
+  (void)q; (void)k; (void)w; (void)score; (void)n_vis; (void)n; (void)IH; (void)ID; (void)T;
+  __trap();
+}
+#endif
+
+// =============================================================================================================
+// Split-K decode / verify attention, 16-row tiles
+// Same arguments, grid (T, H / 16, S), block 256 and part layout part[t][z][h][hd + 2] = {unnormalized acc, m, l} as
+// sparse_attn_tile, so sparse_attn_merge consumes it unchanged. Static smem is 16 * 520 * 2 + 16 * 16 * 4 + 2 * 16 * 4
+// = 17,792 B (sparse_attn_tile: 35,584 B), so with __launch_bounds__(256, 3) three blocks share one 64 KB Turing SM.
+// Split z owns rows [z * per, (z + 1) * per), per = ceil((W + K) / S) rounded up to a multiple of 16, handled as
+// per / 16 passes of 16 rows with an online softmax carried between them. Launch S = ceil((W + K) / 16): one pass per
+// block, twice the blocks of sparse_attn_tile (the part buffer needs room for it). An S sized for 32-row splits
+// still works (two passes, same partition as sparse_attn_tile), just with 3 resident blocks per SM.
+// Not bit-identical to sparse_attn_tile (the softmax partition and the head-dim sum order differ), same math.
+// Prefer Gpu::set_smem_carveout(kernel, 100) so the driver keeps 64 KB for smem. hd must be 512.
+// Plain CUDA-core code, built for every arch.
+// =============================================================================================================
+#define AP75_R 16
+#define AP75_H 16
+#define AP75_LD 520
+
+// reductions inside each 16-lane half warp
+__device__ __forceinline__ float hmax16(float v) {
+#pragma unroll
+  for (int o = 8; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, o));
+  return v;
+}
+__device__ __forceinline__ float hsum16(float v) {
+#pragma unroll
+  for (int o = 8; o; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+  return v;
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3) sparse_attn_tile75(const float *q, const __nv_bfloat16 *win, const int *win_idx, int W,
+                                                                        const __nv_bfloat16 *comp, const int *comp_idx, int K, float *part,
+                                                                        int H, int hd, float scale) {
+  __shared__ __align__(16) __nv_bfloat16 R[AP75_R][AP75_LD];
+  __shared__ __align__(16) float P[AP75_H][AP75_R];
+  __shared__ float Sc[AP75_H];  // factor the accumulators take when a pass raises a head's running max
+  __shared__ int ok[AP75_R];
+  const int t = blockIdx.x, h0 = blockIdx.y * AP75_H, z = blockIdx.z, S = gridDim.z, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+  const int nrows = W + K;
+  int per = (nrows + S - 1) / S;
+  per = max((per + AP75_R - 1) / AP75_R, 1) * AP75_R;
+  const int npass = per / AP75_R, rr = lane & 15, hf = lane >> 4;
+  // scores: warp w = heads 2w, 2w + 1; lane = (row rr, half hf of the 512 dims)
+  const float *qa = q + ((size_t)t * H + h0 + 2 * w) * hd + hf * 256, *qb = qa + hd;
+  float ma_run = -1e30f, mb_run = -1e30f, la_run = 0.f, lb_run = 0.f;
+  // PV: thread = dims 2 * tid, 2 * tid + 1 for all 16 heads
+  float acc[AP75_H][2];
+#pragma unroll
+  for (int h = 0; h < AP75_H; h++) acc[h][0] = acc[h][1] = 0.f;
+
+  for (int pass = 0; pass < npass; pass++) {
+    const int base = z * per + pass * AP75_R;
+    if (base >= nrows) break;  // uniform: the rest of this split is empty
+    for (int c = tid; c < AP75_R * 64; c += 256) {  // 16 rows x 64 chunks of 16 B
+      const int r = c >> 6, p16 = c & 63, i = base + r;
+      const int idx = i >= nrows ? -1 : (i < W ? win_idx[t * W + i] : comp_idx[t * K + (i - W)]);
+      uint4 v = make_uint4(0, 0, 0, 0);
+      if (idx >= 0) v = *(const uint4 *)((i < W ? win : comp) + (size_t)idx * hd + p16 * 8);
+      *(uint4 *)&R[r][p16 * 8] = v;
+      if (p16 == 0) ok[r] = idx >= 0;
+    }
+    __syncthreads();
+    {
+      float sa = 0.f, sb = 0.f;
+#pragma unroll 4
+      for (int d = 0; d < 256; d += 8) {
+        const uint4 rv = *(const uint4 *)&R[rr][hf * 256 + d];
+        const __nv_bfloat162 *r2 = (const __nv_bfloat162 *)&rv;
+        const float4 a0 = __ldg((const float4 *)(qa + d)), a1 = __ldg((const float4 *)(qa + d + 4));
+        const float4 b0 = __ldg((const float4 *)(qb + d)), b1 = __ldg((const float4 *)(qb + d + 4));
+        const float2 x0 = __bfloat1622float2(r2[0]), x1 = __bfloat1622float2(r2[1]), x2 = __bfloat1622float2(r2[2]), x3 = __bfloat1622float2(r2[3]);
+        sa += a0.x * x0.x + a0.y * x0.y + a0.z * x1.x + a0.w * x1.y + a1.x * x2.x + a1.y * x2.y + a1.z * x3.x + a1.w * x3.y;
+        sb += b0.x * x0.x + b0.y * x0.y + b0.z * x1.x + b0.w * x1.y + b1.x * x2.x + b1.y * x2.y + b1.z * x3.x + b1.w * x3.y;
+      }
+      sa += __shfl_xor_sync(0xffffffff, sa, 16);  // the two dim halves of a row
+      sb += __shfl_xor_sync(0xffffffff, sb, 16);
+      const bool v = ok[rr];
+      sa = v ? sa * scale : -1e30f;
+      sb = v ? sb * scale : -1e30f;
+      const float na = fmaxf(ma_run, hmax16(sa)), nb = fmaxf(mb_run, hmax16(sb));
+      const float fa = expf(ma_run - na), fb = expf(mb_run - nb);
+      const float pa = v ? expf(sa - na) : 0.f, pb = v ? expf(sb - nb) : 0.f;
+      la_run = la_run * fa + hsum16(pa);
+      lb_run = lb_run * fb + hsum16(pb);
+      ma_run = na;
+      mb_run = nb;
+      if (hf == 0) {
+        P[2 * w][rr] = pa;
+        P[2 * w + 1][rr] = pb;
+      }
+      if (lane == 0) {
+        Sc[2 * w] = fa;
+        Sc[2 * w + 1] = fb;
+      }
+    }
+    __syncthreads();
+    if (pass) {
+#pragma unroll
+      for (int h = 0; h < AP75_H; h++) {
+        const float f = Sc[h];
+        acc[h][0] *= f;
+        acc[h][1] *= f;
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < AP75_R; r += 4) {
+      const float2 x0 = __bfloat1622float2(*(const __nv_bfloat162 *)&R[r][2 * tid]);
+      const float2 x1 = __bfloat1622float2(*(const __nv_bfloat162 *)&R[r + 1][2 * tid]);
+      const float2 x2 = __bfloat1622float2(*(const __nv_bfloat162 *)&R[r + 2][2 * tid]);
+      const float2 x3 = __bfloat1622float2(*(const __nv_bfloat162 *)&R[r + 3][2 * tid]);
+#pragma unroll
+      for (int h = 0; h < AP75_H; h++) {
+        const float4 p = *(const float4 *)&P[h][r];
+        acc[h][0] += p.x * x0.x;
+        acc[h][1] += p.x * x0.y;
+        acc[h][0] += p.y * x1.x;
+        acc[h][1] += p.y * x1.y;
+        acc[h][0] += p.z * x2.x;
+        acc[h][1] += p.z * x2.y;
+        acc[h][0] += p.w * x3.x;
+        acc[h][1] += p.w * x3.y;
+      }
+    }
+    __syncthreads();  // R, P and Sc are rewritten by the next pass
+  }
+#pragma unroll
+  for (int h = 0; h < AP75_H; h++) {
+    float *ph = part + (((size_t)t * S + z) * H + h0 + h) * (hd + 2);
+    *(float2 *)(ph + 2 * tid) = make_float2(acc[h][0], acc[h][1]);
+  }
+  if (lane == 0) {
+    float *pa = part + (((size_t)t * S + z) * H + h0 + 2 * w) * (hd + 2), *pb = pa + (hd + 2);
+    pa[hd] = ma_run;
+    pa[hd + 1] = la_run;
+    pb[hd] = mb_run;
+    pb[hd + 1] = lb_run;
+  }
+}
+
+// =============================================================================================================
+// Dense Q8_0 GEMM for T <= 8 tokens on int8 tensor cores
+// y[t][r] = sum_k W[r][k] x[t][k] for a repacked Q8_0 matrix (gemv_q8r layout: qs int8 [rows][k], then d f16 [rows][k/32])
+// with x quantized by quant_act_q8_75 (int8 [T][k] in natural order, f32 scale per 256 per token). k % 256 == 0.
+// m8n8k16 s8: A = 8 weight rows x 16 k, B = 16 k x 8 tokens, D = int32 [8 rows][8 tokens]. A 32-weight group is two
+// MMAs (int32 dot), scaled by the group's f16 d; a 256 chunk's 8 groups are summed in fp32 and scaled by the token's
+// x scale. Per lane the 16 k of one MMA are 4 bytes at group offset 8 * (lane & 3) + 4 * j: A and B use the same
+// slot -> k map, so every lane loads one 8-byte vector per 32 weights and both MMAs of a group stay inside the group.
+// Block 128 = 4 warps: 16 rows (two 8-row tiles share each B fragment); warp w takes 256-chunks w, w + 4, ...; the
+// partial sums are added in a fixed order through smem. grid ceil(rows / 16).
+// Not bit-identical to gemv_q8r: x is int8 (error ~ 2^-8 of each 256 chunk's max), weights and scales are exact.
+// Gate it behind its own flag and compare KL / top-1 before making it default.
+// =============================================================================================================
+// x [T][ldx] f32 -> q int8 [T][k] (round to nearest, scale = max|x| / 127 per 256), d f32 [T][k / 256]. grid (k / 256, T), block 256.
+extern "C" __global__ void quant_act_q8_75(const float *x, int k, int ldx, int8_t *q, float *d) {
+  __shared__ float sh[8];
+  const int tid = threadIdx.x, t = blockIdx.y, ch = blockIdx.x;
+  const float v = x[(size_t)t * ldx + ch * 256 + tid];
+  float a = warp_max(fabsf(v));
+  if ((tid & 31) == 0) sh[tid >> 5] = a;
+  __syncthreads();
+  a = sh[0];
+#pragma unroll
+  for (int j = 1; j < 8; j++) a = fmaxf(a, sh[j]);
+  const float dd = a / 127.f, id = dd > 0.f ? 1.f / dd : 0.f;
+  q[(size_t)t * k + ch * 256 + tid] = (int8_t)__float2int_rn(v * id);
+  if (tid == 0) d[(size_t)t * (k >> 8) + ch] = dd;
+}
+
+#ifdef DSX_TURING
+#define Q8I_RT 2  // 8-row MMA tiles per warp
+static_assert(Q8I_RT * 64 == 128, "the final reduction maps one thread to each (tile, row, token) output");
+
+extern "C" __global__ void __launch_bounds__(128) gemv_q8_imma75(const int8_t *__restrict__ qs, const int8_t *__restrict__ xq,
+                                                                 const float *__restrict__ xd, float *__restrict__ y, int rows, int k,
+                                                                 int T, int ldy, const __half *__restrict__ d) {
+  __shared__ float red[4][Q8I_RT * 64];
+  const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, c = lane & 3;
+  const int r0 = blockIdx.x * (Q8I_RT * 8), nch = k >> 8, nb = k >> 5;
+  const int8_t *ap[Q8I_RT];
+  const __half *dp[Q8I_RT];
+#pragma unroll
+  for (int rt = 0; rt < Q8I_RT; rt++) {
+    const int row = min(r0 + rt * 8 + g, rows - 1);  // rows past the end read a valid row, their outputs are dropped
+    ap[rt] = qs + (size_t)row * k + c * 8;
+    dp[rt] = d + (size_t)row * nb;
+  }
+  const int8_t *bp = xq + (size_t)min(g, T - 1) * k + c * 8;  // B column = token g
+  const float *xa = xd + (size_t)min(2 * c, T - 1) * nch, *xb = xd + (size_t)min(2 * c + 1, T - 1) * nch;  // D columns = tokens 2c, 2c + 1
+  float tot[Q8I_RT][2];
+#pragma unroll
+  for (int rt = 0; rt < Q8I_RT; rt++) tot[rt][0] = tot[rt][1] = 0.f;
+
+  for (int ch = w; ch < nch; ch += 4) {
+    const int kb = ch * 256;
+    uint2 a[Q8I_RT][8], b[8];
+    uint4 dv[Q8I_RT];
+#pragma unroll
+    for (int gi = 0; gi < 8; gi++) {
+      b[gi] = __ldg((const uint2 *)(bp + kb + gi * 32));
+#pragma unroll
+      for (int rt = 0; rt < Q8I_RT; rt++) a[rt][gi] = __ldg((const uint2 *)(ap[rt] + kb + gi * 32));
+    }
+#pragma unroll
+    for (int rt = 0; rt < Q8I_RT; rt++) dv[rt] = __ldg((const uint4 *)(dp[rt] + ch * 8));  // the chunk's 8 group scales (f16)
+    const float xs0 = xa[ch], xs1 = xb[ch];
+#pragma unroll
+    for (int rt = 0; rt < Q8I_RT; rt++) {
+      const __half2 *dh = (const __half2 *)&dv[rt];
+      float f0 = 0.f, f1 = 0.f;
+#pragma unroll
+      for (int gi = 0; gi < 8; gi++) {
+        int c0 = 0, c1 = 0;
+        imma8816(c0, c1, a[rt][gi].x, b[gi].x);
+        imma8816(c0, c1, a[rt][gi].y, b[gi].y);
+        const float2 sc2 = __half22float2(dh[gi >> 1]);
+        const float sc = (gi & 1) ? sc2.y : sc2.x;
+        f0 += (float)c0 * sc;
+        f1 += (float)c1 * sc;
+      }
+      tot[rt][0] += f0 * xs0;
+      tot[rt][1] += f1 * xs1;
+    }
+  }
+#pragma unroll
+  for (int rt = 0; rt < Q8I_RT; rt++) {
+    red[w][rt * 64 + g * 8 + 2 * c] = tot[rt][0];
+    red[w][rt * 64 + g * 8 + 2 * c + 1] = tot[rt][1];
+  }
+  __syncthreads();
+  {
+    // thread = (tile, row, token) = (tid >> 6, (tid >> 3) & 7, tid & 7)
+    const int tok = tid & 7, row = r0 + (tid >> 6) * 8 + ((tid >> 3) & 7);
+    if (tok < T && row < rows) y[(size_t)tok * ldy + row] = red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid];
+  }
+}
+#else
+extern "C" __global__ void __launch_bounds__(128) gemv_q8_imma75(const int8_t *__restrict__ qs, const int8_t *__restrict__ xq,
+                                                                 const float *__restrict__ xd, float *__restrict__ y, int rows, int k,
+                                                                 int T, int ldy, const __half *__restrict__ d) {
+  (void)qs; (void)xq; (void)xd; (void)y; (void)rows; (void)k; (void)T; (void)ldy; (void)d;
+  __trap();
+}
+#endif

@@ -60,22 +60,50 @@ const fn t1_idx() -> [u8; 160] {
 }
 static Q2_IDX: [u8; 128] = q2_idx();
 static T1_IDX: [u8; 160] = t1_idx();
-/// IQ2_XXS codebook rows with their signs applied: entry 128 * grid + pattern holds ggml's iq2xxs_grid[grid] as i8,
-/// negated where ksigns_iq2xs[pattern] has the weight's bit set (256 KB, built once).
-fn iq2_signed() -> &'static [u64] {
-    static T: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+/// 1 KB L1d-resident sign byte masks for `KSIGNS_IQ2XS` (128 entries x 8 bytes: 0xFF = -1, 0x01 = +1).
+/// Replaces the 6-instruction vector sign expansion in `rows_iq2_xs` and the 256 KB L2-thrashing table in `rows_iq2_xxs`.
+fn ksigns_mask() -> &'static [u64; 128] {
+    static T: std::sync::OnceLock<[u64; 128]> = std::sync::OnceLock::new();
     T.get_or_init(|| {
-        let mut t = vec![0u64; 256 * 128];
-        for (gi, &g) in crate::iqgrid::IQ2XXS_GRID.iter().enumerate() {
-            for (si, &sb) in crate::iqgrid::KSIGNS_IQ2XS.iter().enumerate() {
-                let b: [u8; 8] = std::array::from_fn(|j| {
-                    let m = (g >> (8 * j)) as u8 as i8;
-                    (if sb >> j & 1 != 0 { -m } else { m }) as u8
-                });
-                t[gi << 7 | si] = u64::from_le_bytes(b);
-            }
+        std::array::from_fn(|si| {
+            let sb = crate::iqgrid::KSIGNS_IQ2XS[si];
+            let b: [u8; 8] = std::array::from_fn(|j| if (sb >> j) & 1 != 0 { 0xFFu8 } else { 0x01u8 });
+            u64::from_le_bytes(b)
+        })
+    })
+}
+
+/// 2 KB L1d-resident sign byte masks for arbitrary 8-bit sign bytes (`IQ2_S`): 0xFF = -1, 0x01 = +1.
+fn sign_mask_256() -> &'static [u64; 256] {
+    static T: std::sync::OnceLock<[u64; 256]> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        std::array::from_fn(|sb| {
+            let b: [u8; 8] = std::array::from_fn(|j| if (sb >> j) & 1 != 0 { 0xFFu8 } else { 0x01u8 });
+            u64::from_le_bytes(b)
+        })
+    })
+}
+
+/// True on x86_64 CPUs with fast hardware BMI2 `pdep` (Intel Haswell/Broadwell+ and AMD Zen 3+).
+#[cfg(target_arch = "x86_64")]
+fn fast_bmi2() -> bool {
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAST.get_or_init(|| {
+        if !is_x86_feature_detected!("bmi2") {
+            return false;
         }
-        t
+        // Check CPUID vendor: Intel always has 3-cycle 1/clk hardware pdep on BMI2 CPUs.
+        let r = unsafe { std::arch::x86_64::__cpuid(0) };
+        let is_intel = r.ebx == 0x756e_6547 && r.edx == 0x4965_6e69 && r.ecx == 0x6c65_746e; // "GenuineIntel"
+        if is_intel {
+            return true;
+        }
+        // AMD Zen 3+ (family >= 0x19) also has fast hardware pdep.
+        let r1 = unsafe { std::arch::x86_64::__cpuid(1) };
+        let base_fam = (r1.eax >> 8) & 0xf;
+        let ext_fam = (r1.eax >> 20) & 0xff;
+        let fam = if base_fam == 0xf { base_fam + ext_fam } else { base_fam };
+        fam >= 0x19
     })
 }
 
@@ -415,6 +443,7 @@ fn dot_rows_isa(isa: Isa, ty: GType, rows: &[u8], cols: usize, act: &QAct, toks:
                 match isa {
                     Isa::Vnni => run!(vnni, $f),
                     Isa::Vnni512 => run!(vnni512, $f),
+                    _ if fast_bmi2() => run!(avx2_bmi2, $f),
                     _ => run!(avx2, $f),
                 }
             };
@@ -937,36 +966,105 @@ macro_rules! isa_kernels {
             }
 
             /// IQ2_XXS (ggml's format and tables): per 32 weights, four signed codebook rows from `iq2_signed` (one
-            /// load per 8 weights instead of a grid and a sign lookup), then |w| x sign(x, w) by maddubs and madd by
-            /// the block's 2 ls + 1 (i16 exact: two products of at most 43 * 127). d / 8 per 256-block.
+            /// IQ2_XXS: L1d-resident 2 KB magnitude grid + 1 KB sign-byte table (replaces 256 KB L2-thrashing table)
+            /// and 2-row register-blocked inner loop for Broadwell ILP + activation reuse.
             #[target_feature(enable = $feat)]
             pub(super) unsafe fn rows_iq2_xxs<const T: usize>(w: &[u8], nr: usize, cols: usize, tp: &[Tok; MAX_T], out: *mut f32, os: usize) {
-                let sg_t = iq2_signed().as_ptr();
+                let grid = crate::iqgrid::IQ2XXS_GRID.as_ptr();
+                let km = ksigns_mask().as_ptr();
                 let rb = cols / 256 * 66;
-                for r in 0..nr {
+                let mut r = 0;
+                while r + 2 <= nr {
+                    let mut acc0 = [_mm256_setzero_ps(); T];
+                    let mut acc1 = [_mm256_setzero_ps(); T];
+                    for blk in 0..cols / 256 {
+                        unsafe {
+                            let p0 = w.as_ptr().add(r * rb + 66 * blk);
+                            let p1 = p0.add(rb);
+                            let mut tot0 = [_mm256_setzero_si256(); T];
+                            let mut tot1 = [_mm256_setzero_si256(); T];
+                            for ib in 0..8 {
+                                let g0 = std::ptr::read_unaligned(p0.add(2 + 8 * ib) as *const u32);
+                                let sg0 = std::ptr::read_unaligned(p0.add(6 + 8 * ib) as *const u32);
+                                let aw0 = _mm256_set_epi64x(
+                                    *grid.add(((g0 >> 24) & 255) as usize) as i64,
+                                    *grid.add(((g0 >> 16) & 255) as usize) as i64,
+                                    *grid.add(((g0 >> 8) & 255) as usize) as i64,
+                                    *grid.add((g0 & 255) as usize) as i64,
+                                );
+                                let sm0 = _mm256_set_epi64x(
+                                    *km.add(((sg0 >> 21) & 127) as usize) as i64,
+                                    *km.add(((sg0 >> 14) & 127) as usize) as i64,
+                                    *km.add(((sg0 >> 7) & 127) as usize) as i64,
+                                    *km.add((sg0 & 127) as usize) as i64,
+                                );
+                                let ls0 = _mm256_set1_epi16(2 * (sg0 >> 28) as i16 + 1);
+
+                                let g1 = std::ptr::read_unaligned(p1.add(2 + 8 * ib) as *const u32);
+                                let sg1 = std::ptr::read_unaligned(p1.add(6 + 8 * ib) as *const u32);
+                                let aw1 = _mm256_set_epi64x(
+                                    *grid.add(((g1 >> 24) & 255) as usize) as i64,
+                                    *grid.add(((g1 >> 16) & 255) as usize) as i64,
+                                    *grid.add(((g1 >> 8) & 255) as usize) as i64,
+                                    *grid.add((g1 & 255) as usize) as i64,
+                                );
+                                let sm1 = _mm256_set_epi64x(
+                                    *km.add(((sg1 >> 21) & 127) as usize) as i64,
+                                    *km.add(((sg1 >> 14) & 127) as usize) as i64,
+                                    *km.add(((sg1 >> 7) & 127) as usize) as i64,
+                                    *km.add((sg1 & 127) as usize) as i64,
+                                );
+                                let ls1 = _mm256_set1_epi16(2 * (sg1 >> 28) as i16 + 1);
+
+                                for j in 0..T {
+                                    let xv = ld(tp[j].x.add(256 * blk + 32 * ib));
+                                    let x0 = _mm256_sign_epi8(xv, sm0);
+                                    let x1 = _mm256_sign_epi8(xv, sm1);
+                                    tot0[j] = _mm256_add_epi32(tot0[j], _mm256_madd_epi16(_mm256_maddubs_epi16(aw0, x0), ls0));
+                                    tot1[j] = _mm256_add_epi32(tot1[j], _mm256_madd_epi16(_mm256_maddubs_epi16(aw1, x1), ls1));
+                                }
+                            }
+                            let dw0 = _mm256_set1_ps(f16_ld(p0) * 0.125);
+                            let dw1 = _mm256_set1_ps(f16_ld(p1) * 0.125);
+                            for j in 0..T {
+                                let xd = _mm256_broadcast_ss(&*tp[j].d.add(blk));
+                                acc0[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tot0[j]), _mm256_mul_ps(dw0, xd), acc0[j]);
+                                acc1[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tot1[j]), _mm256_mul_ps(dw1, xd), acc1[j]);
+                            }
+                        }
+                    }
+                    for j in 0..T {
+                        unsafe {
+                            *out.add(j * os + r) = hsum(acc0[j]);
+                            *out.add(j * os + r + 1) = hsum(acc1[j]);
+                        }
+                    }
+                    r += 2;
+                }
+                while r < nr {
                     let mut acc = [_mm256_setzero_ps(); T];
                     for blk in 0..cols / 256 {
                         unsafe {
                             let p = w.as_ptr().add(r * rb + 66 * blk);
                             let mut tot = [_mm256_setzero_si256(); T];
                             for ib in 0..8 {
-                                let g = std::ptr::read_unaligned(p.add(2 + 8 * ib) as *const u32) as u64;
-                                let sg = std::ptr::read_unaligned(p.add(6 + 8 * ib) as *const u32) as u64;
-                                // entry (grid, signs) = 128 * grid + signs: four 15-bit indices in u16 lanes (two pdeps where
-                                // pdep is fast; microcoded on Zen 1/2, which take the AVX2 path)
-                                let ix = if $pdep {
-                                    _pdep_u64(g, 0x7f80_7f80_7f80_7f80) | _pdep_u64(sg, 0x007f_007f_007f_007f)
-                                } else {
-                                    (0..4).fold(0u64, |a, l| a | ((g >> (8 * l)) & 255) << (16 * l + 7) | ((sg >> (7 * l)) & 127) << (16 * l))
-                                };
-                                let e = |l: usize| *sg_t.add((ix >> (16 * l)) as u16 as usize);
-                                let lo = _mm_set_epi64x(e(1) as i64, e(0) as i64);
-                                let hi = _mm_set_epi64x(e(3) as i64, e(2) as i64);
-                                let wv = _mm256_set_m128i(hi, lo);
-                                let aw = _mm256_abs_epi8(wv);
+                                let g = std::ptr::read_unaligned(p.add(2 + 8 * ib) as *const u32);
+                                let sg = std::ptr::read_unaligned(p.add(6 + 8 * ib) as *const u32);
+                                let aw = _mm256_set_epi64x(
+                                    *grid.add(((g >> 24) & 255) as usize) as i64,
+                                    *grid.add(((g >> 16) & 255) as usize) as i64,
+                                    *grid.add(((g >> 8) & 255) as usize) as i64,
+                                    *grid.add((g & 255) as usize) as i64,
+                                );
+                                let sm = _mm256_set_epi64x(
+                                    *km.add(((sg >> 21) & 127) as usize) as i64,
+                                    *km.add(((sg >> 14) & 127) as usize) as i64,
+                                    *km.add(((sg >> 7) & 127) as usize) as i64,
+                                    *km.add((sg & 127) as usize) as i64,
+                                );
                                 let ls = _mm256_set1_epi16(2 * (sg >> 28) as i16 + 1);
                                 for j in 0..T {
-                                    let x = _mm256_sign_epi8(ld(tp[j].x.add(256 * blk + 32 * ib)), wv);
+                                    let x = _mm256_sign_epi8(ld(tp[j].x.add(256 * blk + 32 * ib)), sm);
                                     tot[j] = _mm256_add_epi32(tot[j], _mm256_madd_epi16(_mm256_maddubs_epi16(aw, x), ls));
                                 }
                             }
@@ -983,6 +1081,7 @@ macro_rules! isa_kernels {
                     for j in 0..T {
                         unsafe { *out.add(j * os + r) = hsum(acc[j]) };
                     }
+                    r += 1;
                 }
             }
 
@@ -1039,27 +1138,97 @@ macro_rules! isa_kernels {
                 }
             }
 
-            /// IQ2_XS: per 8 weights a u16 (9-bit index into the 512-row magnitude grid, 7-bit ksigns index); per 16 weights a
-            /// 4-bit scale s (weight = d (2s + 1) / 8 x magnitude x sign). Signs become a byte mask (broadcast, and, cmpeq) for
-            /// sign(x, mask | 1); |w| x x by maddubs, madd by the two 16-weight scales.
+            /// IQ2_XS: 4 KB L1d grid + 1 KB L1d sign-byte mask table (eliminating 6 vector sign-expansion ops/sub-block)
+            /// and 2-row register-blocked inner loop.
             #[target_feature(enable = $feat)]
             pub(super) unsafe fn rows_iq2_xs<const T: usize>(w: &[u8], nr: usize, cols: usize, tp: &[Tok; MAX_T], out: *mut f32, os: usize) {
                 let grid = crate::iqgrid::IQ2XS_GRID.as_ptr();
-                let ks = crate::iqgrid::KSIGNS_IQ2XS.as_ptr();
+                let km = ksigns_mask().as_ptr();
                 let rb = cols / 256 * 74;
-                let rep = _mm256_set_epi64x(0x0303030303030303, 0x0202020202020202, 0x0101010101010101, 0);
-                let bits = _mm256_set1_epi64x(0x8040201008040201u64 as i64);
-                let one = _mm256_set1_epi8(1);
                 // i16 lane l of the scale vector: byte 2 ib (low 8 lanes = first 16 weights) or 2 ib + 1, high byte zero
                 let lsi = _mm256_set_epi64x(0x8001_8001_8001_8001u64 as i64, 0x8001_8001_8001_8001u64 as i64, 0x8000_8000_8000_8000u64 as i64, 0x8000_8000_8000_8000u64 as i64);
-                for r in 0..nr {
+                let mut r = 0;
+                while r + 2 <= nr {
+                    let mut acc0 = [_mm256_setzero_ps(); T];
+                    let mut acc1 = [_mm256_setzero_ps(); T];
+                    for blk in 0..cols / 256 {
+                        unsafe {
+                            let p0 = w.as_ptr().add(r * rb + 74 * blk);
+                            let p1 = p0.add(rb);
+                            let mut tot0 = [_mm256_setzero_si256(); T];
+                            let mut tot1 = [_mm256_setzero_si256(); T];
+                            let mk_lsb = |p: *const u8| {
+                                let sc8 = _mm_loadl_epi64(p.add(66) as *const __m128i);
+                                let m = _mm_set1_epi8(15);
+                                let v = _mm_unpacklo_epi8(_mm_and_si128(sc8, m), _mm_and_si128(_mm_srli_epi16(sc8, 4), m));
+                                _mm256_broadcastsi128_si256(_mm_add_epi8(_mm_add_epi8(v, v), _mm_set1_epi8(1)))
+                            };
+                            let lsb0 = mk_lsb(p0);
+                            let lsb1 = mk_lsb(p1);
+                            for ib in 0..8 {
+                                let q0 = std::ptr::read_unaligned(p0.add(2 + 8 * ib) as *const u64);
+                                let wv0 = _mm256_set_epi64x(
+                                    *grid.add(((q0 >> 48) & 511) as usize) as i64,
+                                    *grid.add(((q0 >> 32) & 511) as usize) as i64,
+                                    *grid.add(((q0 >> 16) & 511) as usize) as i64,
+                                    *grid.add((q0 & 511) as usize) as i64,
+                                );
+                                let sm0 = _mm256_set_epi64x(
+                                    *km.add(((q0 >> 57) & 127) as usize) as i64,
+                                    *km.add(((q0 >> 41) & 127) as usize) as i64,
+                                    *km.add(((q0 >> 25) & 127) as usize) as i64,
+                                    *km.add(((q0 >> 9) & 127) as usize) as i64,
+                                );
+                                let lsh = _mm256_add_epi8(lsi, _mm256_set1_epi8(2 * ib as i8));
+                                let ls0 = _mm256_shuffle_epi8(lsb0, lsh);
+
+                                let q1 = std::ptr::read_unaligned(p1.add(2 + 8 * ib) as *const u64);
+                                let wv1 = _mm256_set_epi64x(
+                                    *grid.add(((q1 >> 48) & 511) as usize) as i64,
+                                    *grid.add(((q1 >> 32) & 511) as usize) as i64,
+                                    *grid.add(((q1 >> 16) & 511) as usize) as i64,
+                                    *grid.add((q1 & 511) as usize) as i64,
+                                );
+                                let sm1 = _mm256_set_epi64x(
+                                    *km.add(((q1 >> 57) & 127) as usize) as i64,
+                                    *km.add(((q1 >> 41) & 127) as usize) as i64,
+                                    *km.add(((q1 >> 25) & 127) as usize) as i64,
+                                    *km.add(((q1 >> 9) & 127) as usize) as i64,
+                                );
+                                let ls1 = _mm256_shuffle_epi8(lsb1, lsh);
+
+                                for j in 0..T {
+                                    let xv = ld(tp[j].x.add(256 * blk + 32 * ib));
+                                    let x0 = _mm256_sign_epi8(xv, sm0);
+                                    let x1 = _mm256_sign_epi8(xv, sm1);
+                                    tot0[j] = _mm256_add_epi32(tot0[j], _mm256_madd_epi16(_mm256_maddubs_epi16(wv0, x0), ls0));
+                                    tot1[j] = _mm256_add_epi32(tot1[j], _mm256_madd_epi16(_mm256_maddubs_epi16(wv1, x1), ls1));
+                                }
+                            }
+                            let dw0 = _mm256_set1_ps(f16_ld(p0) * 0.125);
+                            let dw1 = _mm256_set1_ps(f16_ld(p1) * 0.125);
+                            for j in 0..T {
+                                let xd = _mm256_broadcast_ss(&*tp[j].d.add(blk));
+                                acc0[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tot0[j]), _mm256_mul_ps(dw0, xd), acc0[j]);
+                                acc1[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tot1[j]), _mm256_mul_ps(dw1, xd), acc1[j]);
+                            }
+                        }
+                    }
+                    for j in 0..T {
+                        unsafe {
+                            *out.add(j * os + r) = hsum(acc0[j]);
+                            *out.add(j * os + r + 1) = hsum(acc1[j]);
+                        }
+                    }
+                    r += 2;
+                }
+                while r < nr {
                     let mut acc = [_mm256_setzero_ps(); T];
                     for blk in 0..cols / 256 {
                         unsafe {
                             let p = w.as_ptr().add(r * rb + 74 * blk);
                             let mut tot = [_mm256_setzero_si256(); T];
                             let lsb = {
-                                // 2s + 1 per 16 weights as bytes (lo, hi of each 32), in both lanes
                                 let sc8 = _mm_loadl_epi64(p.add(66) as *const __m128i);
                                 let m = _mm_set1_epi8(15);
                                 let v = _mm_unpacklo_epi8(_mm_and_si128(sc8, m), _mm_and_si128(_mm_srli_epi16(sc8, 4), m));
@@ -1067,12 +1236,18 @@ macro_rules! isa_kernels {
                             };
                             for ib in 0..8 {
                                 let q = std::ptr::read_unaligned(p.add(2 + 8 * ib) as *const u64);
-                                let e = |l: usize| *grid.add(((q >> (16 * l)) & 511) as usize);
-                                let sg = |l: usize| *ks.add(((q >> (16 * l + 9)) & 127) as usize) as u32;
-                                let wv = _mm256_set_epi64x(e(3) as i64, e(2) as i64, e(1) as i64, e(0) as i64);
-                                let sb = sg(0) | sg(1) << 8 | sg(2) << 16 | sg(3) << 24;
-                                let m = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(sb as i32), rep), bits), bits);
-                                let sm = _mm256_or_si256(m, one);
+                                let wv = _mm256_set_epi64x(
+                                    *grid.add(((q >> 48) & 511) as usize) as i64,
+                                    *grid.add(((q >> 32) & 511) as usize) as i64,
+                                    *grid.add(((q >> 16) & 511) as usize) as i64,
+                                    *grid.add((q & 511) as usize) as i64,
+                                );
+                                let sm = _mm256_set_epi64x(
+                                    *km.add(((q >> 57) & 127) as usize) as i64,
+                                    *km.add(((q >> 41) & 127) as usize) as i64,
+                                    *km.add(((q >> 25) & 127) as usize) as i64,
+                                    *km.add(((q >> 9) & 127) as usize) as i64,
+                                );
                                 let ls = _mm256_shuffle_epi8(lsb, _mm256_add_epi8(lsi, _mm256_set1_epi8(2 * ib as i8)));
                                 for j in 0..T {
                                     let x = _mm256_sign_epi8(ld(tp[j].x.add(256 * blk + 32 * ib)), sm);
@@ -1088,28 +1263,103 @@ macro_rules! isa_kernels {
                     for j in 0..T {
                         unsafe { *out.add(j * os + r) = hsum(acc[j]) };
                     }
+                    r += 1;
                 }
             }
 
-            /// IQ2_S: per 8 weights a 10-bit index into the 1024-row magnitude grid (low byte in qs, 2 bits in qh) and an
-            /// explicit sign byte; scales as IQ2_XS.
+            /// IQ2_S: 8 KB L1d grid + 2 KB L1d sign-byte mask table and 2-row register-blocked inner loop.
             #[target_feature(enable = $feat)]
             pub(super) unsafe fn rows_iq2_s<const T: usize>(w: &[u8], nr: usize, cols: usize, tp: &[Tok; MAX_T], out: *mut f32, os: usize) {
                 let grid = crate::iqgrid::IQ2S_GRID.as_ptr();
+                let smt = sign_mask_256().as_ptr();
                 let rb = cols / 256 * 82;
-                let rep = _mm256_set_epi64x(0x0303030303030303, 0x0202020202020202, 0x0101010101010101, 0);
-                let bits = _mm256_set1_epi64x(0x8040201008040201u64 as i64);
-                let one = _mm256_set1_epi8(1);
-                // i16 lane l of the scale vector: byte 2 ib (low 8 lanes = first 16 weights) or 2 ib + 1, high byte zero
                 let lsi = _mm256_set_epi64x(0x8001_8001_8001_8001u64 as i64, 0x8001_8001_8001_8001u64 as i64, 0x8000_8000_8000_8000u64 as i64, 0x8000_8000_8000_8000u64 as i64);
-                for r in 0..nr {
+                let mut r = 0;
+                while r + 2 <= nr {
+                    let mut acc0 = [_mm256_setzero_ps(); T];
+                    let mut acc1 = [_mm256_setzero_ps(); T];
+                    for blk in 0..cols / 256 {
+                        unsafe {
+                            let p0 = w.as_ptr().add(r * rb + 82 * blk);
+                            let p1 = p0.add(rb);
+                            let mut tot0 = [_mm256_setzero_si256(); T];
+                            let mut tot1 = [_mm256_setzero_si256(); T];
+                            let mk_lsb = |p: *const u8| {
+                                let sc8 = _mm_loadl_epi64(p.add(74) as *const __m128i);
+                                let m = _mm_set1_epi8(15);
+                                let v = _mm_unpacklo_epi8(_mm_and_si128(sc8, m), _mm_and_si128(_mm_srli_epi16(sc8, 4), m));
+                                _mm256_broadcastsi128_si256(_mm_add_epi8(_mm_add_epi8(v, v), _mm_set1_epi8(1)))
+                            };
+                            let lsb0 = mk_lsb(p0);
+                            let lsb1 = mk_lsb(p1);
+                            for ib in 0..8 {
+                                let qs0 = std::ptr::read_unaligned(p0.add(2 + 4 * ib) as *const u32) as usize;
+                                let qh0 = *p0.add(66 + ib) as usize;
+                                let wv0 = _mm256_set_epi64x(
+                                    *grid.add((qs0 >> 24) & 255 | (qh0 << 2) & 0x300) as i64,
+                                    *grid.add((qs0 >> 16) & 255 | (qh0 << 4) & 0x300) as i64,
+                                    *grid.add((qs0 >> 8) & 255 | (qh0 << 6) & 0x300) as i64,
+                                    *grid.add(qs0 & 255 | (qh0 << 8) & 0x300) as i64,
+                                );
+                                let sb0 = std::ptr::read_unaligned(p0.add(34 + 4 * ib) as *const u32) as usize;
+                                let sm0 = _mm256_set_epi64x(
+                                    *smt.add((sb0 >> 24) & 255) as i64,
+                                    *smt.add((sb0 >> 16) & 255) as i64,
+                                    *smt.add((sb0 >> 8) & 255) as i64,
+                                    *smt.add(sb0 & 255) as i64,
+                                );
+                                let lsh = _mm256_add_epi8(lsi, _mm256_set1_epi8(2 * ib as i8));
+                                let ls0 = _mm256_shuffle_epi8(lsb0, lsh);
+
+                                let qs1 = std::ptr::read_unaligned(p1.add(2 + 4 * ib) as *const u32) as usize;
+                                let qh1 = *p1.add(66 + ib) as usize;
+                                let wv1 = _mm256_set_epi64x(
+                                    *grid.add((qs1 >> 24) & 255 | (qh1 << 2) & 0x300) as i64,
+                                    *grid.add((qs1 >> 16) & 255 | (qh1 << 4) & 0x300) as i64,
+                                    *grid.add((qs1 >> 8) & 255 | (qh1 << 6) & 0x300) as i64,
+                                    *grid.add(qs1 & 255 | (qh1 << 8) & 0x300) as i64,
+                                );
+                                let sb1 = std::ptr::read_unaligned(p1.add(34 + 4 * ib) as *const u32) as usize;
+                                let sm1 = _mm256_set_epi64x(
+                                    *smt.add((sb1 >> 24) & 255) as i64,
+                                    *smt.add((sb1 >> 16) & 255) as i64,
+                                    *smt.add((sb1 >> 8) & 255) as i64,
+                                    *smt.add(sb1 & 255) as i64,
+                                );
+                                let ls1 = _mm256_shuffle_epi8(lsb1, lsh);
+
+                                for j in 0..T {
+                                    let xv = ld(tp[j].x.add(256 * blk + 32 * ib));
+                                    let x0 = _mm256_sign_epi8(xv, sm0);
+                                    let x1 = _mm256_sign_epi8(xv, sm1);
+                                    tot0[j] = _mm256_add_epi32(tot0[j], _mm256_madd_epi16(_mm256_maddubs_epi16(wv0, x0), ls0));
+                                    tot1[j] = _mm256_add_epi32(tot1[j], _mm256_madd_epi16(_mm256_maddubs_epi16(wv1, x1), ls1));
+                                }
+                            }
+                            let dw0 = _mm256_set1_ps(f16_ld(p0) * 0.125);
+                            let dw1 = _mm256_set1_ps(f16_ld(p1) * 0.125);
+                            for j in 0..T {
+                                let xd = _mm256_broadcast_ss(&*tp[j].d.add(blk));
+                                acc0[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tot0[j]), _mm256_mul_ps(dw0, xd), acc0[j]);
+                                acc1[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tot1[j]), _mm256_mul_ps(dw1, xd), acc1[j]);
+                            }
+                        }
+                    }
+                    for j in 0..T {
+                        unsafe {
+                            *out.add(j * os + r) = hsum(acc0[j]);
+                            *out.add(j * os + r + 1) = hsum(acc1[j]);
+                        }
+                    }
+                    r += 2;
+                }
+                while r < nr {
                     let mut acc = [_mm256_setzero_ps(); T];
                     for blk in 0..cols / 256 {
                         unsafe {
                             let p = w.as_ptr().add(r * rb + 82 * blk);
                             let mut tot = [_mm256_setzero_si256(); T];
                             let lsb = {
-                                // 2s + 1 per 16 weights as bytes (lo, hi of each 32), in both lanes
                                 let sc8 = _mm_loadl_epi64(p.add(74) as *const __m128i);
                                 let m = _mm_set1_epi8(15);
                                 let v = _mm_unpacklo_epi8(_mm_and_si128(sc8, m), _mm_and_si128(_mm_srli_epi16(sc8, 4), m));
@@ -1118,11 +1368,19 @@ macro_rules! isa_kernels {
                             for ib in 0..8 {
                                 let qs = std::ptr::read_unaligned(p.add(2 + 4 * ib) as *const u32) as usize;
                                 let qh = *p.add(66 + ib) as usize;
-                                let e = |l: usize| *grid.add((qs >> (8 * l)) & 255 | (qh << (8 - 2 * l)) & 0x300);
-                                let wv = _mm256_set_epi64x(e(3) as i64, e(2) as i64, e(1) as i64, e(0) as i64);
-                                let sb = std::ptr::read_unaligned(p.add(34 + 4 * ib) as *const i32);
-                                let m = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(sb), rep), bits), bits);
-                                let sm = _mm256_or_si256(m, one);
+                                let wv = _mm256_set_epi64x(
+                                    *grid.add((qs >> 24) & 255 | (qh << 2) & 0x300) as i64,
+                                    *grid.add((qs >> 16) & 255 | (qh << 4) & 0x300) as i64,
+                                    *grid.add((qs >> 8) & 255 | (qh << 6) & 0x300) as i64,
+                                    *grid.add(qs & 255 | (qh << 8) & 0x300) as i64,
+                                );
+                                let sb = std::ptr::read_unaligned(p.add(34 + 4 * ib) as *const u32) as usize;
+                                let sm = _mm256_set_epi64x(
+                                    *smt.add((sb >> 24) & 255) as i64,
+                                    *smt.add((sb >> 16) & 255) as i64,
+                                    *smt.add((sb >> 8) & 255) as i64,
+                                    *smt.add(sb & 255) as i64,
+                                );
                                 let ls = _mm256_shuffle_epi8(lsb, _mm256_add_epi8(lsi, _mm256_set1_epi8(2 * ib as i8)));
                                 for j in 0..T {
                                     let x = _mm256_sign_epi8(ld(tp[j].x.add(256 * blk + 32 * ib)), sm);
@@ -1138,6 +1396,7 @@ macro_rules! isa_kernels {
                     for j in 0..T {
                         unsafe { *out.add(j * os + r) = hsum(acc[j]) };
                     }
+                    r += 1;
                 }
             }
 
@@ -1176,6 +1435,7 @@ macro_rules! isa_kernels {
 
 isa_kernels!(vnni, "avx2,avxvnni,fma,f16c,bmi2", true, |s, a, b| _mm256_dpbusd_avx_epi32(s, a, b));
 isa_kernels!(vnni512, "avx2,avx512vnni,avx512vl,fma,f16c,bmi2", true, |s, a, b| _mm256_dpbusd_epi32(s, a, b));
+isa_kernels!(avx2_bmi2, "avx2,fma,f16c,bmi2", true, |s, a, b| _mm256_add_epi32(s, _mm256_madd_epi16(_mm256_maddubs_epi16(a, b), _mm256_set1_epi16(1))));
 isa_kernels!(avx2, "avx2,fma,f16c", false, |s, a, b| _mm256_add_epi32(s, _mm256_madd_epi16(_mm256_maddubs_epi16(a, b), _mm256_set1_epi16(1))));
 
 #[cfg(test)]

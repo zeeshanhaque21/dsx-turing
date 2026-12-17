@@ -118,6 +118,9 @@ struct Cli {
     /// core passes with --loop (the adapter trains 2-3; 1 is the stock model)
     #[arg(long, value_name = "N", default_value_t = 2)]
     loop_passes: usize,
+    /// max concurrent sequences for continuous batching (`1` = single-stream fast path, `2..=8` = batched GPU engine)
+    #[arg(long, default_value_t = 1)]
+    parallel: usize,
 }
 
 #[tokio::main]
@@ -231,8 +234,13 @@ fn real(cli: &Cli) -> Result<EngineHandle> {
         session_cache_gb: cli.session_cache_gb,
         prefix_anchor_tokens: cli.prefix_anchor_tokens,
         dspark: cli.dspark.clone(),
+        parallel: cli.parallel,
     };
-    EngineHandle::spawn(move || dsx::server::real::real_engine(&args))
+    if args.parallel > 1 {
+        EngineHandle::spawn_batch(move || dsx::server::real::real_batch_engine(&args))
+    } else {
+        EngineHandle::spawn(move || dsx::server::real::real_engine(&args))
+    }
 }
 
 #[cfg(not(feature = "cuda"))]

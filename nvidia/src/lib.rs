@@ -31,6 +31,8 @@ pub mod server {
     pub mod prefix;
     /// pure cache policy: LRU/admission arithmetic, independent of the GPU
     pub mod session_policy;
+    /// DRAM-budget continuous-batching admission & strict D/P non-overlap time-slicer
+    pub mod batch_sched;
     /// host cache manager for several conversation lineages (needs the GPU state capture in `gpumodel`)
     #[cfg(feature = "cuda")]
     pub mod session_cache;

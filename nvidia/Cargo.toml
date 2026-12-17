@@ -55,6 +55,16 @@ name = "prefill-bench"
 path = "src/bin/prefill-bench.rs"
 required-features = ["cuda"]
 
+[[bin]]
+name = "allreduce-probe"
+path = "src/bin/allreduce-probe.rs"
+required-features = ["cuda"]
+
+[[bin]]
+name = "tflops-probe"
+path = "src/bin/tflops-probe.rs"
+required-features = ["cuda"]
+
 [features]
 default = []
 cuda = ["dep:cudarc"]
