@@ -65,7 +65,7 @@ enum Cmd {
         #[arg(long, default_value_t = 50)]
         iters: usize,
     },
-    /// Benchmark continuous-batching decode across 1..=8 concurrent streams in a single model load.
+    /// Benchmark continuous-batching decode across 1..=32 concurrent streams in a single model load.
     #[cfg(feature = "cuda")]
     BenchBatch {
         #[arg(long)]
@@ -75,7 +75,7 @@ enum Cmd {
         /// prompt token ids, comma separated, or @file
         #[arg(long)]
         ids: String,
-        /// batch sizes to sweep (e.g. "1,4,8")
+        /// batch sizes to sweep, each 1..=32 (e.g. "1,4,8,16,32"); every stream holds its own KV cache on GPU0 (~58 MB at --ctx 16384)
         #[arg(long, default_value = "1,4,8")]
         streams: String,
         /// decode steps per batch size
@@ -628,17 +628,29 @@ fn main() -> Result<()> {
                 .map(|x| x.parse())
                 .collect::<std::result::Result<_, _>>()?;
             let bs: Vec<usize> = streams.split(',').filter(|s| !s.trim().is_empty()).map(|s| s.trim().parse::<usize>()).collect::<std::result::Result<_, _>>()?;
-            let max_b = bs.iter().copied().max().unwrap_or(1).clamp(1, 8);
+            // before the model loads: a batch size the engine cannot run is an argument error, not one found minutes in
+            if let Some(b) = bs.iter().find(|b| !(1..=dsx::handoff::MAX_BATCH).contains(*b)) {
+                anyhow::bail!("batch size {b} out of 1..={}", dsx::handoff::MAX_BATCH);
+            }
+            let max_b = bs.iter().copied().max().unwrap_or(1);
             let m = Model::load(&model, engram.as_deref(), None)?;
+            anyhow::ensure!(max_b <= dsx::gpumodel::BatchScratch::max_rows(&m), "this model's experts take at most {} streams per batch, got {max_b}", dsx::gpumodel::BatchScratch::max_rows(&m));
             let slot_bytes = dsx::gpumodel::KvSlot::estimate_bytes(&m, ctx);
-            let extra_gb = ((max_b * slot_bytes + (16 << 20)) as f64) / 1e9;
+            let scratch_bytes = dsx::gpumodel::BatchScratch::estimate_bytes(&m, max_b);
+            let extra_gb = ((max_b * slot_bytes + dsx::gpumodel::BatchScratch::reserve_bytes(&m, max_b)) as f64) / 1e9;
+            eprintln!("bench-batch: reserving {extra_gb:.2} GB on GPU0 for {max_b} KV slots ({:.1} MB each at ctx {ctx}) and {:.1} MB of step scratch", slot_bytes as f64 / 1e6, scratch_bytes as f64 / 1e6);
             let adj_gpu0 = if gpu0_gb < 0.0 { gpu0_gb - extra_gb } else { (gpu0_gb - extra_gb).max(0.0) };
             let pl = dsx::gpumodel::Placement { gpu0_gb: adj_gpu0, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank };
             let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, pl)?;
-            let scratch = dsx::gpumodel::BatchScratch::new(&gm)?;
+            let scratch = dsx::gpumodel::BatchScratch::new(&mut gm, max_b)?;
             let mut slots = Vec::with_capacity(max_b);
+            let free_before = gm.g.mem_info().map(|(free, _)| free).ok();
             for _ in 0..max_b {
                 slots.push(dsx::gpumodel::KvSlot::new(&gm, ctx)?);
+            }
+            if let (Some(before), Ok((after, _))) = (free_before, gm.g.mem_info()) {
+                // device bytes include cuMemAlloc's rounding to 2 MiB pages, which the packed estimate behind the reserve does not
+                eprintln!("bench-batch: {max_b} KV slots took {:.1} MB on GPU0 ({:.1} MB estimated)", before.saturating_sub(after) as f64 / 1e6, (max_b * slot_bytes) as f64 / 1e6);
             }
             let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
             let tf: Option<Vec<u32>> = match std::env::var("DSX_BENCH_TF") {
@@ -647,7 +659,6 @@ fn main() -> Result<()> {
             };
             let out_prefix = std::env::var("DSX_BENCH_OUT").ok();
             for &b in &bs {
-                anyhow::ensure!((1..=8).contains(&b), "batch size {b} out of 1..=8");
                 let mut cur_toks = Vec::with_capacity(b);
                 let active: Vec<usize> = (0..b).collect();
                 for s in 0..b {

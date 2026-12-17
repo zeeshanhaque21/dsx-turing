@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 
-use super::batch_sched::{prefill_chunk_end, DramBudgetAdmission, DramBudgetConfig, DpTimeSlicer, StepKind};
+use super::batch_sched::{prefill_chunk_end, slo_ms_from_env, DramBudgetAdmission, DramBudgetConfig, DpTimeSlicer, StepKind};
 use super::engine::{BatchEngine, Engine, Finish, GenParams, GenStats};
 use super::prefix::{
     best_rewind_point, choose_prefix_reuse, classify_lineage, longest_common_prefix, select_session, CacheAction,
@@ -60,7 +60,7 @@ pub struct RealEngineArgs {
     pub prefix_anchor_tokens: usize,
     /// checkpoint directory holding DSpark's `mtp.*` shards: speculative decoding (None = off)
     pub dspark: Option<PathBuf>,
-    /// max concurrent sequences for continuous batching (`1` = single-stream fast path, `2..=8` = batched engine)
+    /// max concurrent sequences for continuous batching (`1` = single-stream fast path, `2..=32` = batched engine)
     pub parallel: usize,
 }
 
@@ -1327,7 +1327,7 @@ struct BatchReq {
     ready_decode: bool,
 }
 
-/// Continuous-batching engine implementing [`BatchEngine`] for up to `B <= 8` concurrent streams.
+/// Continuous-batching engine implementing [`BatchEngine`] for up to `B <= 32` (`handoff::MAX_BATCH`) concurrent streams.
 ///
 /// Uses [`DramBudgetAdmission`] to prevent DDR4 bandwidth collapse under multi-stream MoE offload
 /// and [`DpTimeSlicer`] to keep prefill chunks (PCIe-bound) and decode steps (DRAM-bound) strictly
@@ -1345,17 +1345,23 @@ struct RealBatch {
 
 unsafe impl Send for RealBatch {}
 
-/// Construct a continuous-batching GPU engine for `--parallel N` (`2..=8`).
+/// Construct a continuous-batching GPU engine for `--parallel N` (`2..=32`; a larger N is clamped to 32 with a warning).
 pub fn real_batch_engine(args: &RealEngineArgs) -> Result<Box<dyn BatchEngine>> {
-    let max_slots = args.parallel.clamp(1, crate::handoff::MAXT);
     let m: &'static Model = Box::leak(Box::new(if args.model.is_dir() {
         Model::load_hf(&args.model)?
     } else {
         Model::load(&args.model, args.engram.as_deref(), args.overlay.as_deref())?
     }));
-    // Reserve GPU0 VRAM for `max_slots` KV slots + 8 MB batch scratch before placing experts.
+    // 32 streams (`handoff::MAX_BATCH`), 16 with T16 experts
+    let max_slots = args.parallel.clamp(1, crate::gpumodel::BatchScratch::max_rows(m));
+    if max_slots != args.parallel {
+        tracing::warn!(requested = args.parallel, max_slots, "--parallel is above this model's maximum batch: clamped");
+    }
+    // Reserve GPU0 VRAM for `max_slots` KV slots + the batch step scratch before placing experts (the experts take the rest,
+    // so every GB of KV here is a GB fewer resident experts: 32 slots at ctx 16384 are about 1.8 GB, ~200 experts)
     let slot_bytes = crate::gpumodel::KvSlot::estimate_bytes(m, args.ctx);
-    let extra_gb = ((max_slots * slot_bytes + (16 << 20)) as f64) / 1e9;
+    let scratch_bytes = crate::gpumodel::BatchScratch::estimate_bytes(m, max_slots);
+    let extra_gb = ((max_slots * slot_bytes + crate::gpumodel::BatchScratch::reserve_bytes(m, max_slots)) as f64) / 1e9;
     let gpu0_gb = if args.gpu0_gb < 0.0 {
         args.gpu0_gb - extra_gb
     } else {
@@ -1368,31 +1374,40 @@ pub fn real_batch_engine(args: &RealEngineArgs) -> Result<Box<dyn BatchEngine>> 
         prefill_chunk: args.chunk,
         rank: args.rank.clone(),
     };
-    let gm = GpuModel::with_placement_draft(m, -1, args.ctx, pl, 0)?;
-    let scratch = crate::gpumodel::BatchScratch::new(&gm)?;
+    let mut gm = GpuModel::with_placement_draft(m, -1, args.ctx, pl, 0)?;
+    let scratch = crate::gpumodel::BatchScratch::new(&mut gm, max_slots)?;
     let mut slots = Vec::with_capacity(max_slots);
     let mut free_slots = Vec::with_capacity(max_slots);
+    let free_before = gm.g.mem_info().map(|(free, _)| free).ok();
     for i in 0..max_slots {
         slots.push(crate::gpumodel::KvSlot::new(&gm, args.ctx)?);
         free_slots.push(max_slots - 1 - i);
     }
     let total_slot_mb: f64 = slots.iter().map(|s| s.vram_bytes).sum::<usize>() as f64 / 1e6;
+    // what the slots really took on GPU0 (cuMemAlloc rounds a buffer over 1 MiB up to 2 MiB pages, which the packed estimate
+    // behind the reserve does not count): if this is well above the reserve, the default GPU0 headroom is what absorbed it
+    if let (Some(before), Ok((after, _))) = (free_before, gm.g.mem_info()) {
+        tracing::info!(
+            kv_pool_on_device_mb = format_args!("{:.1}", before.saturating_sub(after) as f64 / 1e6),
+            kv_pool_estimated_mb = format_args!("{:.1}", (max_slots * slot_bytes) as f64 / 1e6),
+            "KV slots allocated on GPU0 (device bytes include allocator rounding)"
+        );
+    }
     let expert_bytes = m.layers.first().and_then(|l| l.experts.first()).map_or(9_200_000.0, |e| {
         (e.gate.bytes().len() + e.up.bytes().len() + e.down.bytes().len()) as f64
     });
+    // the admission's SLO scales with the slots (batch_sched::DramBudgetConfig::for_slots); DSX_ADMISSION_SLO_MS overrides it
+    let cfg = DramBudgetConfig::for_slots(max_slots, expert_bytes, m.cfg.n_layers, slo_ms_from_env());
     tracing::info!(
         max_slots,
         ctx = args.ctx,
         kv_pool_mb = format_args!("{total_slot_mb:.1}"),
+        scratch_mb = format_args!("{:.1}", scratch_bytes as f64 / 1e6),
+        gpu0_reserved_gb = format_args!("{extra_gb:.2}"),
         expert_mb = format_args!("{:.2}", expert_bytes / 1e6),
-        "continuous-batching GPU engine ready"
+        admission_slo_ms = format_args!("{:.0}", cfg.slo_ms),
+        "continuous-batching GPU engine ready (GPU0: KV pool + step scratch reserved before experts; see `experts resident` for the experts' share)"
     );
-    let cfg = DramBudgetConfig {
-        max_slots,
-        expert_bytes,
-        n_layers: m.cfg.n_layers,
-        ..DramBudgetConfig::default()
-    };
     // a prefill chunk can hold at most the rows the prefill buffers were sized for (`--chunk`; the engine used to round it
     // up to 128, which overran a smaller buffer), and every chunk but the last skips the decoder half, so a prompt longer
     // than one chunk needs a chunk that holds the decoder cone

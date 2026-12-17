@@ -45,14 +45,29 @@ The shared expert is split by rows and columns and adds its partial straight int
 It is opt-in because it costs about 4 GB on GPU1, which pushes some experts to the CPU: on Maya-S IQ2_XXS it was 7% slower at B=1 (18.51 against 19.98 tok/s) before Milestone 2, so measure it on your own model.
 After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with the SMT pool it was 5.5% faster at B=1 (34.18 against 32.41 tok/s, see below).
 
-### Continuous batching (`dsx-server --parallel N`, N = 2 to 8)
+### Continuous batching (`dsx-server --parallel N`, N = 2 to 32)
 
 `nvidia/src/gpumodel/batch.rs` and `nvidia/src/server/batch_sched.rs`:
 
-- Each request owns a KV slot (about 58 MB per 16K-context slot) and slot swaps are O(1) pointer swaps.
-- Dense GEMMs read the weights once for all B streams.
-- Per-stream attention reads each stream's own slot buffers directly.
+- Each request owns a KV slot (about 58 MB per 16K-context slot, so about 1.8 GB for 32) and slot swaps are O(1) pointer swaps.
+  The slots are reserved on GPU0 before the experts are placed, so every slot costs resident experts.
+- Dense GEMMs read the weights once for all B streams up to B = 8, and once per tile of 8 streams beyond that.
+  The kernels hold 8 per-token accumulators in registers (`handoff::MAXT`), so a larger batch runs in tiles of 8 rows (`GpuModel::for_token_tiles`).
+  Every row is the same dot by the same kernel in any tile, so a row does not depend on where the tiles fall.
+- Per-stream attention reads each stream's own slot buffers directly, one stream after another.
 - Routed and shared MoE run across GPU0, GPU1 and the CPU pool for all rows at once.
+  The GPUs' resident experts also run in tiles of 8 tokens (`GpuExperts::run_device_fast`), the CPU's in tiles of 8 per expert (`qdot::dot_rows_sel`), so an expert that more than 8 streams picked is read once per tile.
+- The exchange with the CPU worker holds 32 tokens (`handoff::MAX_BATCH`, `XCH_MAX_BATCH` in `dsx.cu`; a unit test compares them).
+  It is 8 MiB of pinned memory (sized for dims up to 7168; 6 MB of it is used at dim 5120).
+- The buffers for more than 8 rows (the router's result rows, the shared expert's rows, each GPU's expert staging, the step scratch) are allocated only by the batch engine, and sized by its `--parallel`.
+  A single-stream engine allocates what it always did, and `--parallel` up to 8 reserves the same 16 MiB of GPU0 VRAM beyond the KV slots as before, so B = 1, 4 and 8 place their experts as before.
+- Admission (`DramBudgetConfig::for_slots`) holds a step's predicted CPU expert reads to a time budget that grows with `--parallel`, about 120 ms for up to 4 slots, 175 ms at 8, 320 ms at 16 and 490 ms at 32 on the priors.
+  `DSX_ADMISSION_SLO_MS` sets it directly, and real overload still throttles below `--parallel`.
+- Status: type-checked on a host without CUDA, with the exchange layout, tiling and admission tests run there.
+  The `qdot.rs` test that tokens beyond 8 are tiled bit-identically also ran there, on the Broadwell AVX2 kernels under qemu (speed was not measured).
+  The `moe.rs` 32-token test has not run, `dsx.cu` has not been compiled, and nothing above B = 8 has run on a GPU.
+  The B = 1, 4 and 8 paths must be re-measured for bit-exactness and latency before this merges.
+  Not done: batching the per-stream attention launches (about 200 per stream per step) and an 8-token-tile-free IMMA kernel for the dense GEMMs.
 - Engram rows are gathered by an asynchronous helper (`RowGather`) while layer 0 runs.
 - The hyper-connection mixes use 8 split partial dots (`HC_SPLITS = 8`), reduced in the single-token decode order, so row `i` of a batch is bit-identical to the single-token step of the same stream.
 

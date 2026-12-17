@@ -13,7 +13,10 @@
 //!    P-step of `t_p` ms, run D-steps for at least `t_p` ms before the next P-step) and orders active slots by
 //!    `prefix_family_id` to maximize cross-stream expert reuse `rho`.
 
-/// Default interactive decode SLO per step (ms).
+/// Most concurrent decode slots (`--parallel`): the exchange, the batch scratch and the KV pool are sized for this many
+/// (`handoff::MAX_BATCH`, which a test compares this with).
+pub const MAX_PARALLEL: usize = 32;
+/// Default interactive decode SLO per step (ms), the floor of the SLO `DramBudgetConfig::for_slots` derives.
 pub const DEFAULT_SLO_MS: f64 = 120.0;
 /// Measured Broadwell 4-channel DDR4 streaming ceiling (GB/s, `Q8_0` 16T measured 47.8 GB/s; peak ~55 GB/s).
 pub const DEFAULT_DRAM_GBS: f64 = 50.0;
@@ -41,7 +44,7 @@ pub fn broadwell_nt_cost(nt: f64) -> f64 {
 /// Configuration for the DRAM-budget admission controller.
 #[derive(Clone, Debug)]
 pub struct DramBudgetConfig {
-    /// Maximum active decode slots (`<= 8` to match `handoff::MAXT`).
+    /// Maximum active decode slots (`<= MAX_PARALLEL`, the engine's `handoff::MAX_BATCH`).
     pub max_slots: usize,
     /// Target per-D-step latency budget in milliseconds.
     pub slo_ms: f64,
@@ -57,10 +60,38 @@ pub struct DramBudgetConfig {
     pub ema_alpha: f64,
 }
 
+/// `DSX_ADMISSION_SLO_MS`: the per-step latency budget (ms) the admission holds the predicted DRAM bytes to, in place of
+/// the one `DramBudgetConfig::for_slots` derives from `--parallel`. Unset, empty, not a positive number: `None`.
+pub fn slo_ms_from_env() -> Option<f64> {
+    std::env::var("DSX_ADMISSION_SLO_MS").ok().and_then(|v| parse_slo_ms(&v))
+}
+
+fn parse_slo_ms(v: &str) -> Option<f64> {
+    v.trim().parse::<f64>().ok().filter(|ms| ms.is_finite() && *ms > 0.0)
+}
+
+impl DramBudgetConfig {
+    /// The config of an engine with `max_slots` decode slots of `expert_bytes` routed experts over `n_layers` layers.
+    ///
+    /// `slo_ms` (`slo_ms_from_env()`) is used as given. Without it the SLO is `DEFAULT_SLO_MS`, or more when the cold-start
+    /// prediction for all `max_slots` streams needs more (+10%): the bytes a step reads grow with the batch, so a fixed
+    /// 120 ms would stop `--parallel 16` or `32` at about B = 6 on the priors alone (before a single step measured the
+    /// overlap between streams). This only sets where the start is: `observe_step` still moves the prediction, and a
+    /// real DDR4 overload (low overlap, many cold picks) throttles admission below `max_slots` as before.
+    pub fn for_slots(max_slots: usize, expert_bytes: f64, n_layers: usize, slo_ms: Option<f64>) -> Self {
+        let mut cfg = Self { max_slots, expert_bytes, n_layers, ..Self::default() };
+        cfg.slo_ms = slo_ms.unwrap_or_else(|| {
+            let cold = DramBudgetAdmission::new(cfg.clone()).predict_step_bytes(max_slots);
+            (1.1 * cold / (cfg.dram_gbs * cfg.bw_frac * 1e6)).max(DEFAULT_SLO_MS)
+        });
+        cfg
+    }
+}
+
 impl Default for DramBudgetConfig {
     fn default() -> Self {
         Self {
-            max_slots: 8,
+            max_slots: MAX_PARALLEL,
             slo_ms: DEFAULT_SLO_MS,
             dram_gbs: DEFAULT_DRAM_GBS,
             bw_frac: DEFAULT_DRAM_FRAC,
@@ -464,5 +495,66 @@ mod tests {
         assert!(picked.contains(&4));
         assert!(picked.contains(&0) && picked.contains(&2) && picked.contains(&3));
         assert!(!picked.contains(&1));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn max_parallel_is_the_engines_max_batch() {
+        assert_eq!(MAX_PARALLEL, crate::handoff::MAX_BATCH);
+    }
+
+    /// The priors alone must not stop `--parallel N` below N (a fixed 120 ms caps N = 16 / 32 at about 6), for every N
+    /// up to the engine's limit; one slot over is refused.
+    #[test]
+    fn for_slots_admits_every_slot_on_the_priors() {
+        for n in [1usize, 2, 4, 8, 16, 24, MAX_PARALLEL] {
+            let adm = DramBudgetAdmission::new(DramBudgetConfig::for_slots(n, 9_200_000.0, 40, None));
+            for active in 0..n {
+                assert!(adm.can_admit(active), "--parallel {n}: slot {} refused on the priors", active + 1);
+            }
+            assert!(!adm.can_admit(n), "--parallel {n}: admitted a slot past max_slots");
+            assert_eq!(adm.max_admissible_batch(), n, "--parallel {n}");
+        }
+    }
+
+    #[test]
+    fn derived_slo_grows_with_slots_and_never_drops_below_the_default() {
+        let slo = |n| DramBudgetConfig::for_slots(n, 9_200_000.0, 40, None).slo_ms;
+        assert_eq!(slo(1), DEFAULT_SLO_MS);
+        let all: Vec<f64> = [1usize, 2, 4, 8, 16, 32].iter().map(|&n| slo(n)).collect();
+        assert!(all.windows(2).all(|w| w[1] >= w[0]), "{all:?}");
+        // a 32-stream step reads far more than an 8-stream one, so its step-time budget is several times larger
+        assert!(slo(32) > 2.0 * slo(8) && slo(8) > DEFAULT_SLO_MS, "{all:?}");
+        // a smaller expert (Maya-XS) or fewer layers needs less
+        assert!(DramBudgetConfig::for_slots(32, 7_600_000.0, 40, None).slo_ms < slo(32));
+    }
+
+    /// DSX_ADMISSION_SLO_MS is used as given (a tight one throttles 32 slots, a loose one admits them), and the
+    /// derived start does not hide real overload: cold misses with no overlap still cut admission below 32.
+    #[test]
+    fn slo_override_wins_and_overload_still_throttles() {
+        let tight = DramBudgetAdmission::new(DramBudgetConfig::for_slots(MAX_PARALLEL, 9_200_000.0, 40, Some(DEFAULT_SLO_MS)));
+        assert_eq!(tight.step_byte_budget(), DEFAULT_SLO_MS * DEFAULT_DRAM_GBS * DEFAULT_DRAM_FRAC * 1e6);
+        assert!(tight.max_admissible_batch() < 8, "120 ms at 32 slots admitted {}", tight.max_admissible_batch());
+        let loose = DramBudgetAdmission::new(DramBudgetConfig::for_slots(MAX_PARALLEL, 9_200_000.0, 40, Some(2000.0)));
+        assert_eq!(loose.max_admissible_batch(), MAX_PARALLEL);
+
+        let mut adm = DramBudgetAdmission::new(DramBudgetConfig::for_slots(MAX_PARALLEL, 9_200_000.0, 40, None));
+        assert!(adm.can_admit(MAX_PARALLEL - 1));
+        for _ in 0..30 {
+            // 32 streams, 5 CPU picks per token per layer, every pick a distinct expert (no overlap between streams)
+            adm.observe_step(32, 32 * 40 * 5, 32 * 40 * 5);
+        }
+        assert!(!adm.can_admit(MAX_PARALLEL - 1), "overload at 32 streams was not throttled");
+        assert!(adm.can_admit(0));
+    }
+
+    #[test]
+    fn slo_env_parses_only_positive_numbers() {
+        assert_eq!(parse_slo_ms(" 400 "), Some(400.0));
+        assert_eq!(parse_slo_ms("0"), None);
+        assert_eq!(parse_slo_ms("-5"), None);
+        assert_eq!(parse_slo_ms("nan"), None);
+        assert_eq!(parse_slo_ms("fast"), None);
     }
 }

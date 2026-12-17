@@ -18,16 +18,31 @@ use std::time::Duration;
 
 pub const ROUTE: usize = 0;
 pub const CPU: usize = 64;
-/// aux GPU 0's flag; further aux GPUs use the free lines between WTS and X (`aux_flag`)
+/// aux GPU 0's flag; further aux GPUs use the free lines at 768.. (`aux_flag`)
 pub const GPU1: usize = 128;
 pub const NTOK: usize = 192;
-pub const SEL: usize = 256;
-pub const WTS: usize = 512;
-pub const X: usize = 1024;
-/// tokens per handoff (verify batches)
+/// tokens per verify pass or DSpark block, and the width of the dense kernels' per-token accumulators (`MAXT` in dsx.cu):
+/// a kernel call never takes more rows than this, larger batches are run in tiles of it
 pub const MAXT: usize = 8;
+/// tokens per batched decode step (continuous batching: `--parallel`, `bench-batch --streams`). Sizes the exchange: the
+/// picks, the input rows and every result slot hold this many tokens. `XCH_MAX_BATCH` in dsx.cu must equal it (a unit
+/// test compares them).
+pub const MAX_BATCH: usize = 32;
+/// routed picks per token the exchange has room for (`experts::MAXK`)
+pub const MAX_PICKS: usize = 8;
+/// [MAX_BATCH][MAX_PICKS] i32 expert ids, then f32 routing weights: 1 KiB each
+pub const SEL: usize = 1024;
+pub const WTS: usize = 2048;
+/// the input rows [MAX_BATCH][dim] f32, then the result slots (`slot_bytes` each), after a 4 KiB control page
+pub const X: usize = 4096;
 /// aux GPUs the exchange has flags and result slots for
 pub const MAX_AUX: usize = 5;
+/// largest model dim the exchange has room for (DeepSeek V4: 5120)
+pub const MAX_DIM: usize = 7168;
+
+const _: () = assert!(SEL + 4 * MAX_BATCH * MAX_PICKS <= WTS && WTS + 4 * MAX_BATCH * MAX_PICKS <= X);
+// the CPU worker hands a batched step's tokens to one `CpuMoe::forward` call
+const _: () = assert!(crate::cpu::moe::MAX_TOKENS >= MAX_BATCH);
 
 /// flag offset of aux GPU `i`
 pub fn aux_flag(i: usize) -> usize {
@@ -35,9 +50,25 @@ pub fn aux_flag(i: usize) -> usize {
     if i == 0 { GPU1 } else { 768 + 64 * (i - 1) }
 }
 
-/// result slot offset of aux GPU `i` ([MAXT][dim] f32; combine_experts reads the same layout)
+/// A batch of `t` rows as tiles of at most `MAXT`: `(first row, rows)` of each, in order. The dense GEMV kernels and the
+/// resident-expert kernels take at most `MAXT` rows a call, so a step of up to `MAX_BATCH` rows runs as these.
+pub fn token_tiles(t: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..t).step_by(MAXT).map(move |t0| (t0, MAXT.min(t - t0)))
+}
+
+/// bytes of one [MAX_BATCH][dim] f32 slot: the input rows, y_cpu, each aux GPU's result, the deferred CPU results
+pub fn slot_bytes(dim: usize) -> usize {
+    MAX_BATCH * 4 * dim
+}
+
+/// the CPU's immediate result slot ([t][dim] f32, one row per token; combine_experts reads the same layout)
+pub fn y_cpu_off(dim: usize) -> usize {
+    X + slot_bytes(dim)
+}
+
+/// result slot offset of aux GPU `i` ([t][dim] f32; combine_experts reads the same layout)
 pub fn aux_y(i: usize, dim: usize) -> usize {
-    X + (64 + 32 * i) * dim
+    X + (2 + i) * slot_bytes(dim)
 }
 
 /// DSX_DEFER: the CPU's deferred results alternate between two slots by layer (even layers here, odd in y_cpu3), after
@@ -46,7 +77,7 @@ pub fn y_cpu2(dim: usize) -> usize {
     aux_y(MAX_AUX, dim)
 }
 pub fn y_cpu3(dim: usize) -> usize {
-    y_cpu2(dim) + MAXT * 4 * dim
+    y_cpu2(dim) + slot_bytes(dim)
 }
 
 /// DSX_DEFER: the CPU raises this to a layer's sequence number when its deferred experts are in their slot
@@ -79,8 +110,8 @@ pub struct Xch {
 
 impl Xch {
     pub fn new(dim: usize) -> Result<Xch> {
-        let end = y_cpu3(dim) + MAXT * 4 * dim;
-        anyhow::ensure!(end <= DIAG, "exchange: dim {dim} too large for {MAX_AUX} aux slots below DIAG");
+        let end = y_cpu3(dim) + slot_bytes(dim);
+        anyhow::ensure!(end <= CPUD, "exchange: dim {dim} too large for {MAX_BATCH} tokens and {MAX_AUX} aux slots (max dim {MAX_DIM})");
         Ok(Xch { buf: HostBuf::new(DIAG + 16 * 64)?, dim }) // 64 layers of diagnostics
     }
     pub fn at<T>(&self, off: usize) -> *mut T {
@@ -113,7 +144,7 @@ impl Xch {
     }
     #[allow(clippy::mut_from_ref)]
     pub fn y_cpu(&self, t: usize) -> &mut [f32] {
-        unsafe { std::slice::from_raw_parts_mut(self.at(X + 32 * self.dim), t * self.dim) }
+        unsafe { std::slice::from_raw_parts_mut(self.at(y_cpu_off(self.dim)), t * self.dim) }
     }
     /// deferred result slot of visit `l` under DSX_DEFER (even visits: y_cpu2, odd: y_cpu3)
     #[allow(clippy::mut_from_ref)]
@@ -127,7 +158,7 @@ impl Xch {
     }
 }
 
-/// A prefill layer's share of routed experts for the CPU worker (prefill_moe): token windows of at most MAX_TOKENS
+/// A prefill layer's share of routed experts for the CPU worker (prefill_moe): token windows of at most PREFILL_WINDOW
 /// rows, each with its experts and their [expert][t] routing weights over the window's rows; x [n][dim] in; out
 /// [n][dim] = the sum of the CPU experts' outputs.
 #[derive(Default)]
@@ -252,7 +283,9 @@ pub struct CpuWorker {
 
 /// u64 slots next to the flags: GPU publish time (ROUTE + 8), CPU store time (CPU + 8); per-layer GPU-side
 /// handoff sums at DIAG + 16 * layer
-pub const DIAG: usize = 2 << 20;
+///
+/// Past the last result slot of the largest dim (`MAX_DIM`), after the DSX_DEFER flags (`CPUD`, `XACK`) in the 128 bytes before it.
+pub const DIAG: usize = (X + (4 + MAX_AUX) * MAX_BATCH * 4 * MAX_DIM + 128).next_multiple_of(1 << 20);
 
 /// usage score decay per decode pass (DSX_DECAY, default 0.97)
 pub fn decay() -> f32 {
@@ -270,6 +303,7 @@ impl CpuWorker {
     /// the core layers once per pass)
     pub fn spawn(m: &'static Model, xch: &'static Xch, on_cpu: Vec<Vec<bool>>, top_k: usize, arena: Option<&'static crate::experts::Arena>, visits: Vec<usize>) -> CpuWorker {
         let ne = m.cfg.n_experts;
+        assert!(top_k <= MAX_PICKS, "handoff: top_k {top_k} > {MAX_PICKS} picks per token the exchange holds");
         let on_cpu: Arc<Vec<AtomicBool>> = Arc::new(on_cpu.iter().flatten().map(|&b| AtomicBool::new(b)).collect());
         let score: Arc<Vec<AtomicU32>> = Arc::new((0..on_cpu.len()).map(|_| AtomicU32::new(0)).collect());
         let (oc, sc) = (on_cpu.clone(), score.clone());
@@ -380,7 +414,7 @@ impl CpuWorker {
                     if vi != 0 {
                         split[0].fetch_add((t0 - t_done).as_nanos() as u64, Ordering::Relaxed);
                     }
-                    let nt = xch.ntok().clamp(1, MAXT);
+                    let nt = xch.ntok().clamp(1, MAX_BATCH);
                     x.resize(nt * d, 0.0);
                     y.resize(nt * d, 0.0);
                     x.copy_from_slice(xch.x(nt));
@@ -596,5 +630,123 @@ mod tests {
         let b = CpuStats { picks: 25, cpu_picks: 9, unique: 7, busy_ns: 400, idle_ns: 70 };
         assert_eq!(b.since(&a), CpuStats { picks: 15, cpu_picks: 5, unique: 4, busy_ns: 300, idle_ns: 20 });
         assert_eq!(a.since(&b), CpuStats::default());
+    }
+
+    /// 32 tokens of 6 picks over 64 experts, many shared (every token picks expert t % 5 first): sets are [expert][t],
+    /// each token's weight is kept whole and split by rank, the sets stay in the exchange's picks capacity
+    #[test]
+    fn full_batch_splits_per_row_and_loses_no_weight() {
+        let (nt, k, ne) = (MAX_BATCH, 6, 64);
+        assert!(nt * k <= SEL_CAP && k <= MAX_PICKS);
+        let mut s = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        // token t's best pick is expert t % 5 (shared by 6-7 tokens), the rest distinct and random
+        let mut sel: Vec<i32> = vec![];
+        for t in 0..nt {
+            let mut pool: Vec<i32> = (0..ne as i32).filter(|&e| e != (t % 5) as i32).collect();
+            sel.push((t % 5) as i32);
+            while sel.len() < (t + 1) * k {
+                let i = rnd() as usize % pool.len();
+                sel.push(pool.swap_remove(i));
+            }
+        }
+        let wts: Vec<f32> = (0..nt * k).map(|i| 0.01 + (i % 7) as f32 * 0.1).collect();
+        let exact = split_picks(&sel, &wts, nt, k, ne, None, |_| true);
+        assert!(exact.1.ids.is_empty());
+        let want = total(&exact.0, &exact.1, nt);
+        // every pick of every token is in the exact set once, at its expert's row
+        assert_eq!(exact.0.w.len(), exact.0.ids.len() * nt);
+        assert_eq!(want.len(), nt * k);
+        for r in 0..=k {
+            let (now, late) = split_picks(&sel, &wts, nt, k, ne, Some(r), |_| true);
+            assert_eq!(total(&now, &late, nt), want, "defer rank {r}");
+            assert_eq!(now.w.len(), now.ids.len() * nt);
+            assert_eq!(late.w.len(), late.ids.len() * nt);
+        }
+    }
+
+    /// picks capacity of the SEL / WTS regions in entries
+    const SEL_CAP: usize = (WTS - SEL) / 4;
+
+    #[test]
+    fn exchange_regions_hold_a_full_batch_and_never_overlap() {
+        // the model dims in use and the largest the layout is sized for
+        for dim in [2048usize, 4096, 5120, MAX_DIM] {
+            let slot = slot_bytes(dim);
+            assert_eq!(slot, MAX_BATCH * 4 * dim);
+            // picks regions hold MAX_BATCH tokens of MAX_PICKS, and the slots start after the control page
+            assert!(MAX_BATCH * MAX_PICKS <= SEL_CAP && MAX_BATCH * MAX_PICKS <= (X - WTS) / 4);
+            // x rows, y_cpu, every aux slot, then the two deferred CPU slots: back to back, in this order
+            assert_eq!(y_cpu_off(dim), X + slot);
+            for i in 0..MAX_AUX {
+                assert_eq!(aux_y(i, dim), X + (2 + i) * slot, "aux {i}");
+            }
+            assert_eq!(aux_y(0, dim), y_cpu_off(dim) + slot);
+            assert_eq!(y_cpu2(dim), aux_y(MAX_AUX - 1, dim) + slot);
+            assert_eq!(y_cpu3(dim), y_cpu2(dim) + slot);
+            // all of it, then the DEFER flags and the diagnostics
+            let end = y_cpu3(dim) + slot;
+            assert!(end <= CPUD && CPUD < XACK && XACK + 64 <= DIAG, "dim {dim}: end {end}, CPUD {CPUD}, DIAG {DIAG}");
+            // combine_experts takes the deferred slots' offsets as i32
+            assert!(end < i32::MAX as usize);
+        }
+        // control page: the per-GPU flag lines sit below the picks, one 64-byte line each, none on NTOK / DEFER_ON
+        let mut lines = vec![ROUTE, CPU, GPU1, NTOK].into_iter().chain((1..MAX_AUX).map(aux_flag)).collect::<Vec<_>>();
+        lines.sort();
+        assert!(lines.windows(2).all(|w| w[1] - w[0] >= 64) && *lines.last().unwrap() + 64 <= SEL);
+        assert!(DEFER_ON > NTOK && DEFER_ON + 4 <= NTOK + 64);
+        assert!(MAXT <= MAX_BATCH);
+    }
+
+    #[test]
+    fn token_tiles_cover_every_row_once_in_tiles_of_at_most_maxt() {
+        assert_eq!(token_tiles(1).collect::<Vec<_>>(), vec![(0, 1)]);
+        assert_eq!(token_tiles(MAXT).collect::<Vec<_>>(), vec![(0, MAXT)]);
+        assert_eq!(token_tiles(MAXT + 1).collect::<Vec<_>>(), vec![(0, MAXT), (MAXT, 1)]);
+        assert_eq!(token_tiles(MAX_BATCH).count(), MAX_BATCH.div_ceil(MAXT));
+        assert_eq!(token_tiles(0).count(), 0);
+        for t in 1..=MAX_BATCH {
+            let tiles: Vec<_> = token_tiles(t).collect();
+            // contiguous from row 0, no row twice, none missing, each tile 1..=MAXT, only the last may be short
+            let mut next = 0;
+            for (i, &(t0, n)) in tiles.iter().enumerate() {
+                assert_eq!(t0, next, "t {t}: tile {i} starts at {t0}");
+                assert!((1..=MAXT).contains(&n), "t {t}: tile {i} has {n} rows");
+                assert!(n == MAXT || i + 1 == tiles.len(), "t {t}: a short tile before the last");
+                next += n;
+            }
+            assert_eq!(next, t);
+        }
+    }
+
+    /// `XCH_*` in dsx.cu is the same layout as this file's constants (the kernels have no other copy of it)
+    #[test]
+    fn cuda_exchange_defines_match() {
+        let src = include_str!("kernels/dsx.cu");
+        let def = |name: &str| -> usize {
+            let pre = format!("#define {name} ");
+            let line = src.lines().find(|l| l.starts_with(&pre)).unwrap_or_else(|| panic!("dsx.cu has no `{pre}`"));
+            line[pre.len()..].split_whitespace().next().unwrap().parse().unwrap_or_else(|_| panic!("`{line}`: not a number"))
+        };
+        assert_eq!(def("XCH_MAX_BATCH"), MAX_BATCH);
+        assert_eq!(def("XCH_MAX_PICKS"), MAX_PICKS);
+        assert_eq!(def("XCH_T"), NTOK);
+        assert_eq!(def("XCH_SEL"), SEL);
+        assert_eq!(def("XCH_WTS"), WTS);
+        assert_eq!(def("XCH_X"), X);
+        // the dense kernels' accumulator width is the verify width, not the batch width
+        assert_eq!(def("MAXT"), MAXT);
+        // the macros that place the result slots do the arithmetic of slot_bytes / y_cpu_off / aux_y (tested above), whitespace aside
+        let flat: String = src.split_whitespace().collect();
+        for body in ["#defineXCH_SLOT(dim)((size_t)XCH_MAX_BATCH*4*(size_t)(dim))", "#defineXCH_Y_CPU(dim)(XCH_X+XCH_SLOT(dim))", "#defineXCH_Y_AUX(j,dim)(XCH_X+(2+(size_t)(j))*XCH_SLOT(dim))"] {
+            assert!(flat.contains(body), "dsx.cu lacks the slot macro `{body}` (whitespace removed)");
+        }
+        // and the kernels use them, not a literal offset
+        assert!(flat.contains("(xch+XCH_Y_CPU(dim))") && flat.contains("(xch+XCH_Y_AUX(j,dim))"));
     }
 }

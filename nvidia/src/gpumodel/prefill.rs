@@ -1626,10 +1626,10 @@ impl GpuModel<'_> {
         } else {
             (dev_spans, spans)
         };
-        // the CPU's experts start now, in windows of MAX_TOKENS rows, and run through the GPUs' whole layer
+        // the CPU's experts start now, in windows of PREFILL_WINDOW rows, and run through the GPUs' whole layer
         let cpu_job = !cpu_spans.is_empty();
         if cpu_job {
-            let mt = crate::cpu::moe::MAX_TOKENS;
+            let mt = crate::cpu::moe::PREFILL_WINDOW;
             let mut job = crate::handoff::PrefillJob { layer: li, n, windows: vec![], x: self.g.download::<f32>(x, n * d)?, out: vec![] };
             for t0 in (0..n).step_by(mt) {
                 let t = mt.min(n - t0);

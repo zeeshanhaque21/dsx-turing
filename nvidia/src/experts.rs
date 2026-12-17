@@ -5,6 +5,7 @@
 
 use crate::gguf::GType;
 use crate::gpu::{Arg, Buf, Event, Gpu, Kernel};
+use crate::handoff::MAX_BATCH;
 use crate::model::Model;
 use anyhow::{Result, bail};
 use std::collections::HashMap;
@@ -37,9 +38,10 @@ pub struct ExpCfg {
     pub rot: u64,
 }
 
-/// most tokens (T) and picks per token (K) of one run_device_fast call
+/// most tokens (T) of one launch set of the fast kernels (an mma fragment has 8 columns; `run_device_fast` tiles larger T)
+/// and picks per token (K)
 pub const MAXT: usize = 8;
-pub const MAXK: usize = 8;
+pub const MAXK: usize = crate::handoff::MAX_PICKS;
 /// warps per block of the fast kernels (KS in expert_fast.cuh): they split a 16-row tile's x-blocks
 /// 16-row tiles per block of the fast kernels (ROWT in expert_fast.cuh; build with DSX_ROWT=n)
 pub const ROWT: u32 = match option_env!("DSX_ROWT") {
@@ -437,6 +439,7 @@ impl GpuExperts {
         let mut s = GpuExperts {
             buf,
             tab,
+            // staging for MAXT tokens, as before: a batch engine grows it (`reserve_rows`) after the experts are placed
             sel: g.alloc_zeroed(4 * MAXT * MAXK)?,
             wts: g.alloc_zeroed(4 * MAXT * MAXK)?,
             h: f(16 * c.inter)?,
@@ -754,13 +757,47 @@ impl GpuExperts {
 
     /// Enqueue T tokens' resident picks of layer `l` on the repacked store: sel/wts [T][K] and x [T][dim] device
     /// pointers, out [T][dim] = per token the weighted sum of its resident picks (0 if none). An expert picked by
-    /// several tokens is read once. Four launches: quantize x (+ plan), gate/up, quantize h, down.
+    /// several tokens of a tile is read once. Four launches per tile: quantize x (+ plan), gate/up, quantize h, down.
+    ///
+    /// T up to `MAX_BATCH` (a batched decode step): the kernels take `MAXT` tokens (the 8 columns of an mma fragment, the
+    /// plan's per-token tables), so tokens 0..8, 8..16, ... are run as tiles one after another on the stream. A tile is
+    /// exactly the call a step of that many tokens makes, so every token's row is bit-identical to a step of 8 or fewer
+    /// (no kernel sees more than `MAXT` tokens), and the stream orders the tiles over the shared scratch. An expert picked
+    /// in several tiles is read once per tile: the price of tiling (`DSX_BATCH_PROF` shows the CPU side's reads; the GPU
+    /// side is bounded by `tiles * 8 * K` picks).
     #[allow(clippy::too_many_arguments)]
     pub fn run_device_fast(&self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64) -> Result<()> {
-        let Some(f) = self.fast.as_ref() else { bail!("expert store is not repacked (DSX_OLD_MOE)") };
-        if t == 0 || t > MAXT || k == 0 || k > MAXK {
-            bail!("run_device_fast: T = {t}, K = {k} (max {MAXT}, {MAXK})");
+        if t == 0 || t > MAX_BATCH || k == 0 || k > MAXK {
+            bail!("run_device_fast: T = {t}, K = {k} (max {MAX_BATCH}, {MAXK})");
         }
+        for (t0, n) in crate::handoff::token_tiles(t) {
+            let (pk, row) = ((t0 * k * 4) as u64, (t0 * self.dim * 4) as u64);
+            self.run_device_fast_tile(g, l, sel + pk, wts + pk, k, n, x + row, out + row)?;
+        }
+        Ok(())
+    }
+
+    /// Grow the per-call staging (`sel`, `wts`, `x`, `out`) from the `MAXT` rows `new` allocates to `rows <= MAX_BATCH`, the
+    /// most a batched step puts through this store. Not done in `new`, so an engine that never batches places its experts
+    /// exactly as before (the buffers are about 0.5 MB each at dim 5120); the batch engine reserves the VRAM for it
+    /// (`BatchScratch::reserve_bytes`). Call it with no work in flight.
+    pub fn reserve_rows(&mut self, g: &Gpu, rows: usize) -> Result<()> {
+        anyhow::ensure!((1..=MAX_BATCH).contains(&rows), "reserve_rows: {rows} rows (max {MAX_BATCH})");
+        let (picks, row) = (4 * rows * MAXK, 4 * rows * self.dim);
+        if self.sel.bytes < picks {
+            (self.sel, self.wts) = (g.alloc_zeroed(picks)?, g.alloc_zeroed(picks)?);
+        }
+        if self.x.bytes < row {
+            (self.x, self.out) = (g.alloc_zeroed(row)?, g.alloc_zeroed(row)?);
+        }
+        Ok(())
+    }
+
+    /// One tile of `run_device_fast`: 1..=MAXT tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn run_device_fast_tile(&self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64) -> Result<()> {
+        let Some(f) = self.fast.as_ref() else { bail!("expert store is not repacked (DSX_OLD_MOE)") };
+        debug_assert!((1..=MAXT).contains(&t));
         if let Some((kg, kd)) = self.t16[l] {
             return self.run_t16(g, l, sel, wts, k, t, x, out, kg, kd);
         }

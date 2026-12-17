@@ -2231,6 +2231,35 @@ pub mod tests {
         assert_eq!(&sel[9..9 + nr], &all[nr..2 * nr]);
     }
 
+    /// More selected tokens than a kernel takes (`MAX_T`: a batched decode step's expert hit by up to 32 tokens) run in tiles
+    /// of `MAX_T`: each token's outputs are the same bits as in a call of its own, for every type and instruction set, with
+    /// the tile edges at 8, 9, 16, 17 and 32 tokens and the selection out of order.
+    #[test]
+    fn tiles_beyond_max_t_are_bit_identical_to_single_calls() {
+        use GType::*;
+        let mut rng = Rng(23);
+        let (cols, nr, nt) = (2304usize, 6usize, 32usize);
+        for ty in [Q2_0, Q2K, Q3K, Iq3Xxs, Q8_0, Iq2Xxs, Iq1S, Iq2Xs, Iq2S, Ptq1_0] {
+            let rows = rand_rows(ty, nr, cols, &mut rng);
+            let x: Vec<f32> = (0..nt * cols).map(|_| rng.normal()).collect();
+            let act = QAct::new(&x, nt, cols, &[ty]);
+            for isa in simd_isas() {
+                for m in [MAX_T, MAX_T + 1, 2 * MAX_T, 2 * MAX_T + 1, nt] {
+                    // 5 is coprime to 32: m distinct tokens in a scrambled order
+                    let toks: Vec<usize> = (0..m).map(|j| (j * 5 + 3) % nt).collect();
+                    let mut got = vec![0f32; m * nr];
+                    dot_rows_isa(isa, ty, &rows, cols, &act, &toks, &mut got, nr);
+                    for (j, &t) in toks.iter().enumerate() {
+                        let mut one = vec![0f32; nr];
+                        dot_rows_isa(isa, ty, &rows, cols, &act, &[t], &mut one, nr);
+                        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<u32>>();
+                        assert_eq!(bits(&got[j * nr..(j + 1) * nr]), bits(&one), "{ty:?} {isa:?}: {m} tokens, token {t} (row {j}) differs from its single call");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn ptq1_tail_block() {
         // last block of a slice is read through the 32-byte tail copy

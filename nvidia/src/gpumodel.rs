@@ -569,7 +569,7 @@ impl<'m> GpuModel<'m> {
             logits: fz(c.vocab)?,
             lat: fz(c.head_dim)?,
             actq: fz(8 * 32768)?,
-            out0: fz(crate::handoff::MAXT * c.dim)?, // [t][dim]: verify passes run up to MAXT tokens
+            out0: fz(crate::handoff::MAXT * c.dim)?, // [t][dim]: verify passes run up to MAXT tokens (`reserve_batch_rows` grows it)
             tokp: g.alloc_zeroed(4 * 256)?,
             tokp_host: crate::gpu::HostBuf::new(1 << 20)?,
             step_host: crate::gpu::HostBuf::new((SH_H + c.hc * c.dim) * 4)?,
@@ -1232,7 +1232,7 @@ impl<'m> GpuModel<'m> {
 
     /// Router, shared expert and the main GPU's resident experts here; CPU and aux GPUs through the exchange; no host
     /// sync.
-    /// `x` [t][dim] in, `a` [t][dim] out (t <= 8). One decode token (`step`) defers under DSX_DEFER; a verify pass (t
+    /// `x` [t][dim] in, `a` [t][dim] out (t <= MAX_BATCH for a batched step, <= MAXT for a verify pass). One decode token (`step`) defers under DSX_DEFER; a verify pass (t
     /// tokens of one stream, `prefill_moe`) stays exact.
     fn moe_fast_t(&mut self, li: usize, x: u64, a: u64, t: usize) -> Result<()> {
         self.moe_fast_rows(li, x, a, t, None)
@@ -1253,11 +1253,11 @@ impl<'m> GpuModel<'m> {
         let l = &self.layers[li];
         self.ev(li, 1)?;
         self.gemv_t(&l.gate_w, x, self.tmp.ptr, t)?;
-        let idx_buf = self.tmp2.ptr; // [t][k] i32 then [t][k] f32 at +256
+        let idx_buf = self.tmp2.ptr; // [t][k] i32 then [t][k] f32 at +ROUTE_WTS_OFF
         // one token: top-k and publish in one launch (router_publish, below)
         let fused = t == 1 && !self.skip_experts && self.pregate.is_none();
         if !fused {
-            self.g.launch(self.k["router_topk"], (t as u32, 1, 1), 32, 0, &[Arg::P(self.tmp.ptr), Arg::P(l.gate_bias.ptr), Arg::P(idx_buf), Arg::P(idx_buf + 256), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li))])?;
+            self.g.launch(self.k["router_topk"], (t as u32, 1, 1), 32, 0, &[Arg::P(self.tmp.ptr), Arg::P(l.gate_bias.ptr), Arg::P(idx_buf), Arg::P(idx_buf + ROUTE_WTS_OFF), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li))])?;
         }
         // DSX_VERIFY_TAIL=1, verify passes only (t <= 8 by verify()'s contract): drop singleton CPU tail picks well below
         // their row's best, in place on the picks, before publish_route and the GPU experts read them. first_row = 1: row 0,
@@ -1272,7 +1272,7 @@ impl<'m> GpuModel<'m> {
                     0,
                     &[
                         Arg::P(idx_buf),                                  // int *idx
-                        Arg::P(idx_buf + 256),                            // float *wts
+                        Arg::P(idx_buf + ROUTE_WTS_OFF),                            // float *wts
                         Arg::I(t as i32),                                 // int t
                         Arg::I(c.top_k as i32),                           // int k
                         Arg::I(c.n_experts as i32),                       // int E
@@ -1321,17 +1321,17 @@ impl<'m> GpuModel<'m> {
             self.flag_wait(d0 + crate::handoff::XACK as u64, seq - 1)?;
         }
         if fused {
-            self.g.launch(self.k["router_publish"], (1, 1, 1), 1024, 0, &[Arg::P(self.tmp.ptr), Arg::P(self.layers[li].gate_bias.ptr), Arg::P(idx_buf), Arg::P(idx_buf + 256), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li)), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32)])?;
+            self.g.launch(self.k["router_publish"], (1, 1, 1), 1024, 0, &[Arg::P(self.tmp.ptr), Arg::P(self.layers[li].gate_bias.ptr), Arg::P(idx_buf), Arg::P(idx_buf + ROUTE_WTS_OFF), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li)), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32)])?;
         } else {
-            self.g.launch(self.k["publish_route"], (1, 1, 1), 1024, 0, &[Arg::P(idx_buf), Arg::P(idx_buf + 256), Arg::I(c.top_k as i32), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32), Arg::I(t as i32)])?;
+            self.g.launch(self.k["publish_route"], (1, 1, 1), 1024, 0, &[Arg::P(idx_buf), Arg::P(idx_buf + ROUTE_WTS_OFF), Arg::I(c.top_k as i32), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32), Arg::I(t as i32)])?;
         }
         let timed = if t == 1 && sampled { self.tev0 } else { None };
         if let Some([a, _]) = timed {
             self.g.record(a, false)?;
         }
         match self.exp0.as_ref() {
-            Some(s0) if t == 1 => s0.run_device(&self.g, li, idx_buf, idx_buf + 256, c.top_k, x, self.out0.ptr)?,
-            Some(s0) => s0.run_device_fast(&self.g, li, idx_buf, idx_buf + 256, c.top_k, t, x, self.out0.ptr)?,
+            Some(s0) if t == 1 => s0.run_device(&self.g, li, idx_buf, idx_buf + ROUTE_WTS_OFF, c.top_k, x, self.out0.ptr)?,
+            Some(s0) => s0.run_device_fast(&self.g, li, idx_buf, idx_buf + ROUTE_WTS_OFF, c.top_k, t, x, self.out0.ptr)?,
             None => self.g.memset(self.out0.ptr, t * d * 4)?,
         }
         if let Some([_, b]) = timed {
@@ -1949,7 +1949,7 @@ impl<'m> GpuModel<'m> {
         self.moe_fast_t(li, x, a, 1)
     }
 
-    /// y[t][w.rows] = W x[t] for t <= 8 rows of x (row stride w.cols)
+    /// y[t][w.rows] = W x[t] for t <= MAX_BATCH rows of x (row stride w.cols; tiles of MAXT rows each: `for_token_tiles`)
     fn gemv_t(&self, w: &DMat, x: u64, y: u64, t: usize) -> Result<()> {
         self.gemv_rows_t(w, 0, w.rows, x, y, t)
     }
@@ -2009,6 +2009,46 @@ impl<'m> GpuModel<'m> {
         self.gemv_rows_ld(w, r0, n, x, w.cols, y, n, t)
     }
 
+    /// Grow the buffers a batched step of `rows` > MAXT streams needs on top of what `with_placement` allocates for MAXT
+    /// rows: the router's result rows (`out0`), the shared expert's rows (`tmp`: 3 * rows * inter) and every GPU's expert
+    /// staging (`GpuExperts::reserve_rows`). They are not sized for 32 rows up front, so an engine that never batches (B = 1,
+    /// the verify passes) allocates, and therefore places its experts, exactly as before. The batch engine reserves the VRAM
+    /// (`BatchScratch::reserve_bytes`); `BatchScratch::new` calls this. No work may be in flight.
+    fn reserve_batch_rows(&mut self, rows: usize) -> Result<()> {
+        anyhow::ensure!((1..=crate::handoff::MAX_BATCH).contains(&rows), "reserve_batch_rows: {rows} rows");
+        if rows <= crate::handoff::MAXT {
+            return Ok(());
+        }
+        let (dim, inter) = (self.m.cfg.dim, self.m.cfg.inter);
+        self.g.bind();
+        self.out0 = self.g.alloc_zeroed(rows * dim * 4)?;
+        if 3 * rows * inter * 4 > self.tmp.bytes {
+            self.tmp = self.g.alloc_zeroed(3 * rows * inter * 4)?;
+        }
+        if let Some(e) = self.exp0.as_mut() {
+            e.reserve_rows(&self.g, rows)?;
+        }
+        for a in self.aux.iter_mut() {
+            a.exp.reserve_rows(&a.g, rows)?;
+        }
+        self.g.bind();
+        Ok(())
+    }
+
+    /// Run `f(x, y, rows)` over the `t` rows of a batched step in tiles of `MAXT`: the GEMV kernels keep `MAXT` per-token
+    /// accumulators in registers, so a call takes at most that many rows (more used to run past them without an error).
+    /// `x` and `y` are row-strided by `ldx` / `ldy` f32. Each row's dot is computed by the same kernel, with the same
+    /// summation order, whichever tile it is in (`f` must pick its kernel from the batch as a whole, not the tile), so a
+    /// row is bit-identical in a step of 9..=MAX_BATCH rows and in one of 2..=8. The tiles re-read the weights: at
+    /// MAX_BATCH 4 passes, which the CPU experts' DRAM time (hundreds of ms at B = 32) hides on the main GPU.
+    fn for_token_tiles(t: usize, x: u64, ldx: usize, y: u64, ldy: usize, mut f: impl FnMut(u64, u64, usize) -> Result<()>) -> Result<()> {
+        anyhow::ensure!((1..=crate::handoff::MAX_BATCH).contains(&t), "batched GEMV over {t} rows (1..={})", crate::handoff::MAX_BATCH);
+        for (t0, n) in crate::handoff::token_tiles(t) {
+            f(x + (t0 * ldx * 4) as u64, y + (t0 * ldy * 4) as u64, n)?;
+        }
+        Ok(())
+    }
+
     /// Q6/Q5: 8 lanes per row (64 rows/block) only when n >= 16384 (>=256 blocks on 68-SM Turing) and k <= 2048
     /// (e.g. q_b 32768x1280 or TP2 half q_b 16384x1280); smaller n like o_a (4096x4096) or o_b (5120x4096) get 4x
     /// higher occupancy with the 16-row/block 32-lane kernel (gemv_q5g4_1 / gemv_q6g4).
@@ -2019,7 +2059,15 @@ impl<'m> GpuModel<'m> {
     /// rows from which Q5_K / Q6_K planes use the 4-row-per-warp kernel (16 rows/block: >=32 blocks at n=512)
     const PLANES_R4_MIN: usize = 512;
 
+    /// `t` rows of x: more than `MAXT` run in tiles (`for_token_tiles`)
     fn gemv_rows_q6(&self, w: &DMat, r0: usize, n: usize, x: u64, y: u64, t: usize) -> Result<()> {
+        Self::for_token_tiles(t, x, w.cols, y, n, |x, y, tile| self.gemv_rows_q6_tile(w, r0, n, x, y, tile, t > 1))
+    }
+
+    /// One tile (`t <= MAXT` rows) of `gemv_rows_q6`; `multi`: the whole call has more than one row (the single-row kernels
+    /// are only for a call of one row, not for the last row of a batch)
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_rows_q6_tile(&self, w: &DMat, r0: usize, n: usize, x: u64, y: u64, t: usize, multi: bool) -> Result<()> {
         let ([lo, hi, sc, d], kn, _) = w.planes(r0);
         let k = w.cols;
         // 4 rows per warp once there are enough rows to fill the GPU (fewer blocks hurt small matrices)
@@ -2027,9 +2075,9 @@ impl<'m> GpuModel<'m> {
         let (kn, rpb) = if kn == "gemv_q6p" && Self::q6_s8(n, k) {
             ("gemv_q6s8", 64)
         } else if kn == "gemv_q5p" && Self::q6_s8(n, k) {
-            (if t == 1 { "gemv_q5s8_1" } else { "gemv_q5s8" }, 64)
+            (if !multi { "gemv_q5s8_1" } else { "gemv_q5s8" }, 64)
         } else if r4 {
-            (if kn == "gemv_q6p" { "gemv_q6g4" } else if t == 1 { "gemv_q5g4_1" } else { "gemv_q5g4" }, 16)
+            (if kn == "gemv_q6p" { "gemv_q6g4" } else if !multi { "gemv_q5g4_1" } else { "gemv_q5g4" }, 16)
         } else {
             (kn, 4)
         };
@@ -2043,9 +2091,18 @@ impl<'m> GpuModel<'m> {
         )
     }
 
-    /// y[t][ldy] (rows r0..r0+n of W) = W x[t][ldx], t <= 8
+    /// y[t][ldy] (rows r0..r0+n of W) = W x[t][ldx], t <= MAX_BATCH (more than `MAXT` rows run in tiles: `for_token_tiles`)
     #[allow(clippy::too_many_arguments)]
     fn gemv_rows_ld(&self, w: &DMat, r0: usize, n: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize) -> Result<()> {
+        Self::for_token_tiles(t, x, ldx, y, ldy, |x, y, tile| self.gemv_rows_ld_tile(w, r0, n, x, ldx, y, ldy, tile, t > 1))
+    }
+
+    /// One tile (`t <= MAXT` rows) of `gemv_rows_ld`; `multi`: the whole call has more than one row, which is what picks the
+    /// multi-token kernels (the INT8 tensor-core GEMM, `gemv_q8r4`) over the one-token ones: a one-row tile of a batch runs
+    /// what the same row runs in a batch of 8, so its bits do not depend on where the tiles fall
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_rows_ld_tile(&self, w: &DMat, r0: usize, n: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize, multi: bool) -> Result<()> {
+        debug_assert!((1..=crate::handoff::MAXT).contains(&t));
         let kname = match w.ty {
             GType::Q8_0 if w.q8r => "gemv_q8r",
             GType::Q8_0 => "gemv_q8_0",
@@ -2073,7 +2130,7 @@ impl<'m> GpuModel<'m> {
         let cols = w.cols as i32;
         // Turing sm_75: INT8 m8n8k16 tensor-core dense Q8_0 GEMM for multi-token steps (2 <= t <= 8) — up to 9.5x faster
         // than gemv_q8r on 2080 Ti (60 us flat vs 595 us at T=8). Uses actq scratch (first 512 KB for int8 xq, next for f32 xd).
-        let imma_t_ok = (2..=8).contains(&t) || (t == 1 && self.imma_q8_t1);
+        let imma_t_ok = (1..=crate::handoff::MAXT).contains(&t) && (multi || self.imma_q8_t1);
         if self.imma_q8 && w.ty == GType::Q8_0 && w.q8r && imma_t_ok && n >= 1024 && w.cols % 256 == 0 && (sp & 15) == 0 && t * w.cols <= 512 * 1024 {
             let xq_ptr = self.actq.ptr;
             let xd_ptr = self.actq.ptr + (512 * 1024) as u64;
@@ -2101,14 +2158,14 @@ impl<'m> GpuModel<'m> {
         // several tokens (verify passes, DSpark drafts): 4 rows per warp share each x load; at 1 row per warp the x reads
         // are T times the weight bytes (the 129K-row head: 3.4 ms for 5 rows). With DSpark only (`q8r4`): it changes the
         // summation order, so prefill chunks without --dspark keep main's numerics
-        let kname = if kname == "gemv_q8r" && t > 1 && n % 16 == 0 && self.q8r4 { "gemv_q8r4" } else { kname };
+        let kname = if kname == "gemv_q8r" && multi && n % 16 == 0 && self.q8r4 { "gemv_q8r4" } else { kname };
         // one token: gemv_q8r without the MAXT accumulators (bit-identical, more warps per SM)
-        let kname = if kname == "gemv_q8r" && t == 1 && self.q8r1 { "gemv_q8r1" } else { kname };
+        let kname = if kname == "gemv_q8r" && !multi && self.q8r1 { "gemv_q8r1" } else { kname };
         // one token, few rows: the split-k kernels without MAXT accumulators (bit-identical)
         let kname = match kname {
-            "gemv_bf16_sk" if t == 1 && self.sk1 => "gemv_bf16_sk1",
-            "gemv_f16_sk" if t == 1 && self.sk1 => "gemv_f16_sk1",
-            "gemv_q8r_sk" if t == 1 && self.sk1 => "gemv_q8r_sk1",
+            "gemv_bf16_sk" if !multi && self.sk1 => "gemv_bf16_sk1",
+            "gemv_f16_sk" if !multi && self.sk1 => "gemv_f16_sk1",
+            "gemv_q8r_sk" if !multi && self.sk1 => "gemv_q8r_sk1",
             k => k,
         };
         let per_block = if sk { 1 } else if matches!(kname, "gemv_q8r4" | "gemv_fp8b32" | "gemv_fp4") { 16 } else { 4 };
@@ -3143,6 +3200,10 @@ pub(crate) struct RowResidual {
     pub h: u64,
     pub prev_mix: u64,
 }
+
+/// byte offset of a layer's f32 routing weights after its i32 expert ids in the router scratch (`tmp2`): the ids of a full
+/// batch (MAX_BATCH tokens of MAX_PICKS picks) end here, so a step of up to MAX_BATCH tokens never overlaps the two
+const ROUTE_WTS_OFF: u64 = (4 * crate::handoff::MAX_BATCH * crate::handoff::MAX_PICKS) as u64;
 
 /// most 32-row tiles of the small-T attention (window 128 + top-512 = 20); dspark.rs and tp2.rs size their partials by it
 const ATTN_SPLITS: usize = 32;

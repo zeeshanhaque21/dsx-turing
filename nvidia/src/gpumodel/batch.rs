@@ -1,18 +1,20 @@
-//! Continuous-batching GPU decode path (`B <= 8` concurrent sequences) with O(1) zero-copy KV slot swaps.
+//! Continuous-batching GPU decode path (`B <= MAX_BATCH = 32` concurrent sequences) with O(1) zero-copy KV slot swaps.
 //!
 //! Each active request owns a [`KvSlot`] holding its own per-layer window rings, compressed KV cache,
 //! indexer key cache, compressor carry state, Engram token history, and position counter (~58 MB VRAM
-//! per 16K-context slot on DeepSeek-V4.1-Flash, i.e., ~0.46 GB total for 8 concurrent 16K streams).
+//! per 16K-context slot on DeepSeek-V4.1-Flash, i.e., ~0.46 GB for 8 concurrent 16K streams and ~1.8 GB for 32).
 //!
 //! * Prefill chunks (`P-steps`) and single-stream decode (`B == 1`) perform an O(1) pointer swap
 //!   ([`GpuModel::swap_slot`]) so `B == 1` gets full Hybrid Dense-TP2 at zero overhead.
-//! * Multi-stream decode (`2 <= B <= 8`) runs [`GpuModel::decode_batch_step`]:
+//! * Multi-stream decode (`2 <= B <= MAX_BATCH`) runs [`GpuModel::decode_batch_step`]:
 //!   - Batched dense GEMMs (`q_a`, `q_b`, `kv`, `o_a`, `o_b`, `engram_kv`, `head`, `gate_w`) read
-//!     dense weights ONCE for all `B` streams (using `gemv_q8_imma75` / `gemv_q5g4` / `gemv_q5s8`).
+//!     dense weights once per tile of 8 streams (`MAXT`: the kernels' accumulator width; `gemv_q8_imma75` / `gemv_q5g4` /
+//!     `gemv_q5s8`), so once for all streams up to 8 and `ceil(B / 8)` times beyond.
 //!   - Per-stream KV update, indexer, and `sparse_attn_tile75` + `sparse_attn_merge_rf` index each
 //!     stream's own `KvSlot` buffers directly (~25 us/stream/layer).
 //!   - Routed + shared MoE runs through `moe_fast_t(li, x, a, B)` across GPU0 + GPU1 + Broadwell AVX2
-//!     multi-token CPU worker (where `nt=4` costs only 1.54x of `nt=1`!).
+//!     multi-token CPU worker (where `nt=4` costs only 1.54x of `nt=1`!). The GPUs' resident experts run in tiles of 8
+//!     tokens (`GpuExperts::run_device_fast`), the CPU's in tiles of 8 per expert (`qdot::dot_rows_sel`).
 //!   - No host sync inside the pass: step inputs are staged in pinned memory and uploaded asynchronously, and the Engram
 //!     rows of all streams are gathered by a helper thread while layer 0 runs (the only sync is the logits download).
 //!
@@ -24,7 +26,7 @@ use anyhow::{Result, anyhow, ensure};
 use super::{GpuModel, RowResidual};
 use crate::gguf::GType;
 use crate::gpu::{Arg, Buf, HostBuf};
-use crate::handoff::MAXT;
+use crate::handoff::MAX_BATCH;
 use crate::model::Model;
 
 /// Per-layer persistent KV state owned by one concurrent sequence slot.
@@ -130,29 +132,32 @@ impl KvSlot {
     }
 }
 
-/// Dedicated ~8 MB scratch buffers on GPU0 for batched `B <= 8` decode steps, plus the pinned host staging that feeds them.
+/// Dedicated scratch buffers on GPU0 for batched decode steps of up to `rows <= MAX_BATCH` streams (about 1 MB a row of
+/// DeepSeek V4, half of it the logits), plus the pinned host staging that feeds them.
 pub struct BatchScratch {
-    h: Buf,       // [MAXT][hc * dim] f32
-    x: Buf,       // [MAXT][dim] f32
-    a: Buf,       // [MAXT][dim] f32
-    qr: Buf,      // [MAXT][q_lora] f32
-    q: Buf,       // [MAXT][nh * hd] f32
-    kv: Buf,      // [MAXT][hd] f32
-    o: Buf,       // [MAXT][nh * hd] f32
-    r: Buf,       // [MAXT][o_groups * o_lora] f32
-    mix_a: Buf,   // [MAXT][24] f32
-    /// [2][MAXT][24] f32: layer `li`'s ffn mixes are half `li % 2` (`mix_f(li)`), so the previous layer's, whose post weights
+    h: Buf,       // [rows][hc * dim] f32
+    x: Buf,       // [rows][dim] f32
+    a: Buf,       // [rows][dim] f32
+    qr: Buf,      // [rows][q_lora] f32
+    q: Buf,       // [rows][nh * hd] f32
+    kv: Buf,      // [rows][hd] f32
+    o: Buf,       // [rows][nh * hd] f32
+    r: Buf,       // [rows][o_groups * o_lora] f32
+    mix_a: Buf,   // [rows][24] f32
+    /// [2][rows][24] f32: layer `li`'s ffn mixes are half `li % 2` (`mix_f(li)`), so the previous layer's, whose post weights
     /// DSX_DEFER's deferred CPU experts need one layer later, are intact in the other half
     mix_f: Buf,
-    pos: Buf,     // [MAXT] i32
-    tokp: Buf,    // [MAXT][256] i32
-    eng_in: Buf,  // [MAXT][(ngram - 1) * heads * edim] f32
-    eng_kv: Buf,  // [MAXT][(hc + 1) * dim] f32
-    logits: Buf,  // [MAXT][vocab] f32
-    hc_part: Buf, // [MAXT][25][HC_SPLITS] f32: split partial dots of the hyper-connection mixes
+    pos: Buf,     // [rows] i32
+    tokp: Buf,    // [rows][256] i32
+    eng_in: Buf,  // [rows][(ngram - 1) * heads * edim] f32
+    eng_kv: Buf,  // [rows][(hc + 1) * dim] f32
+    logits: Buf,  // [rows][vocab] f32
+    hc_part: Buf, // [rows][25][HC_SPLITS] f32: split partial dots of the hyper-connection mixes
     /// pinned: the step's inputs, laid out as [`Stage`]
     stage: HostBuf,
-    /// elements of `Stage::h` (MAXT * hc * dim)
+    /// streams the buffers hold (`new`'s `rows`)
+    rows: usize,
+    /// elements of `Stage::h` (rows * hc * dim)
     n_h: usize,
     /// pinned: every Engram layer's rows for the active streams, [engram layer][stream][(ngram - 1) * heads * edim] f32
     eng_host: HostBuf,
@@ -168,8 +173,8 @@ fn batch_prof() -> bool {
 /// (a different reduction tree changes the mixes in the last float bit, and the routers amplify that into other experts)
 const HC_SPLITS: usize = 8;
 
-/// Typed views of [`BatchScratch::stage`] for one step: `h` [MAXT][hc * dim] f32, `pre` [MAXT][24] f32, `pos` [MAXT] i32,
-/// `tokp` [MAXT][256] i32 (consecutive, all 4-byte elements).
+/// Typed views of [`BatchScratch::stage`] for one step: `h` [rows][hc * dim] f32, `pre` [rows][24] f32, `pos` [rows] i32,
+/// `tokp` [rows][256] i32 (consecutive, all 4-byte elements).
 struct Stage<'a> {
     h: &'a mut [f32],
     pre: &'a mut [f32],
@@ -178,46 +183,82 @@ struct Stage<'a> {
 }
 
 impl BatchScratch {
-    pub fn new(gm: &GpuModel) -> Result<Self> {
+    /// Most streams one batched step can hold for this model: `MAX_BATCH`, or 16 with T16 experts (the CPU's T16 kernels take
+    /// at most `PREFILL_WINDOW` tokens a call; a longer call would panic the CPU worker and leave the GPU waiting on it).
+    pub fn max_rows(m: &Model) -> usize {
+        // T16 is per layer (placement only forbids mixing it with other types inside a layer), so look at every expert
+        let t16 = m.layers.iter().flat_map(|l| &l.experts).any(|e| [e.gate.ty, e.up.ty, e.down.ty].into_iter().any(|t| crate::t16::k2(t).is_some()));
+        if t16 { MAX_BATCH.min(crate::cpu::moe::PREFILL_WINDOW) } else { MAX_BATCH }
+    }
+
+    /// GPU0 VRAM to leave for a batch engine of `rows` streams besides its KV slots. For up to `MAXT` rows it is the flat
+    /// 16 MiB the engine always reserved (a step's scratch is about 8 MB at 8 rows, plus slack), so `--parallel 8` and
+    /// `bench-batch --streams 1,4,8` place their experts as before. Past `MAXT` it adds what the extra rows take: the step
+    /// buffers (`estimate_bytes`) and the main GPU's `out0` and expert staging (`GpuModel::reserve_batch_rows`).
+    pub fn reserve_bytes(m: &Model, rows: usize) -> usize {
+        let more = rows.saturating_sub(crate::handoff::MAXT);
+        (16 << 20) + Self::estimate_bytes(m, rows) - Self::estimate_bytes(m, rows.min(crate::handoff::MAXT)) + 3 * more * m.cfg.dim * 4
+    }
+
+    /// GPU0 bytes of the step buffers `new` allocates for `rows` streams (the pinned staging is host memory), so a caller
+    /// can leave room for them before the experts take the rest of the VRAM. `new` checks that this is what it allocated.
+    pub fn estimate_bytes(m: &Model, rows: usize) -> usize {
+        let c = &m.cfg;
+        let eng_per = (c.engram_ngram.saturating_sub(1)) * c.engram_heads * c.engram_dim;
+        // per row, in the field order of `new`: h x a qr q kv o r mix_a mix_f pos tokp eng_in eng_kv logits hc_part
+        let row = c.hc * c.dim + c.dim + c.dim + c.q_lora + 2 * c.n_heads * c.head_dim + c.head_dim + c.o_groups * c.o_lora + 24 + 2 * 24 + 1 + 256 + eng_per.max(1) + (c.hc + 1) * c.dim + c.vocab + 25 * HC_SPLITS;
+        rows * row * 4
+    }
+
+    /// Buffers for steps of up to `rows` streams (`1..=max_rows`): size them by the most streams the engine will run, as
+    /// `--parallel 8` or `bench-batch --streams 1,4,8` then reserve what they always did, not the 32-row maximum.
+    pub fn new(gm: &mut GpuModel, rows: usize) -> Result<Self> {
+        ensure!((1..=Self::max_rows(gm.m)).contains(&rows), "batch scratch for {rows} streams: this model takes 1..={}", Self::max_rows(gm.m));
+        // the rest of the step's buffers (`out0`, the experts' staging) for more than MAXT rows
+        gm.reserve_batch_rows(rows)?;
         let c = &gm.m.cfg;
         let g = &gm.g;
         let fz = |n: usize| g.alloc_zeroed(n.max(1) * 4);
         let eng_per = (c.engram_ngram.saturating_sub(1)) * c.engram_heads * c.engram_dim;
-        Ok(Self {
-            h: fz(MAXT * c.hc * c.dim)?,
-            x: fz(MAXT * c.dim)?,
-            a: fz(MAXT * c.dim)?,
-            qr: fz(MAXT * c.q_lora)?,
-            q: fz(MAXT * c.n_heads * c.head_dim)?,
-            kv: fz(MAXT * c.head_dim)?,
-            o: fz(MAXT * c.n_heads * c.head_dim)?,
-            r: fz(MAXT * c.o_groups * c.o_lora)?,
-            mix_a: fz(MAXT * 24)?,
-            mix_f: fz(2 * MAXT * 24)?,
-            pos: fz(MAXT)?,
-            tokp: fz(MAXT * 256)?,
-            eng_in: fz(MAXT * eng_per.max(1))?,
-            eng_kv: fz(MAXT * (c.hc + 1) * c.dim)?,
-            logits: fz(MAXT * c.vocab)?,
-            hc_part: fz(MAXT * 25 * HC_SPLITS)?,
-            stage: HostBuf::new(4 * MAXT * (c.hc * c.dim + 24 + 1 + 256))?,
-            n_h: MAXT * c.hc * c.dim,
-            eng_host: HostBuf::new(4 * MAXT * c.engram_layers.len() * eng_per.max(1))?,
-        })
+        let s = Self {
+            h: fz(rows * c.hc * c.dim)?,
+            x: fz(rows * c.dim)?,
+            a: fz(rows * c.dim)?,
+            qr: fz(rows * c.q_lora)?,
+            q: fz(rows * c.n_heads * c.head_dim)?,
+            kv: fz(rows * c.head_dim)?,
+            o: fz(rows * c.n_heads * c.head_dim)?,
+            r: fz(rows * c.o_groups * c.o_lora)?,
+            mix_a: fz(rows * 24)?,
+            mix_f: fz(2 * rows * 24)?,
+            pos: fz(rows)?,
+            tokp: fz(rows * 256)?,
+            eng_in: fz(rows * eng_per.max(1))?,
+            eng_kv: fz(rows * (c.hc + 1) * c.dim)?,
+            logits: fz(rows * c.vocab)?,
+            hc_part: fz(rows * 25 * HC_SPLITS)?,
+            stage: HostBuf::new(4 * rows * (c.hc * c.dim + 24 + 1 + 256))?,
+            rows,
+            n_h: rows * c.hc * c.dim,
+            eng_host: HostBuf::new(4 * rows * c.engram_layers.len() * eng_per.max(1))?,
+        };
+        let got: usize = [&s.h, &s.x, &s.a, &s.qr, &s.q, &s.kv, &s.o, &s.r, &s.mix_a, &s.mix_f, &s.pos, &s.tokp, &s.eng_in, &s.eng_kv, &s.logits, &s.hc_part].iter().map(|b| b.bytes).sum();
+        ensure!(got == Self::estimate_bytes(gm.m, rows), "BatchScratch::estimate_bytes ({}) is out of step with what new allocated ({got})", Self::estimate_bytes(gm.m, rows));
+        Ok(s)
     }
 
-    /// Layer `li`'s ffn mixes ([MAXT][24] f32). The attention half of layer `li` collapses its input with the previous
+    /// Layer `li`'s ffn mixes ([rows][24] f32). The attention half of layer `li` collapses its input with the previous
     /// layer's ffn mixes, `mix_f(li + 1)` (for layer 0, the initial pre-mix staged by the step); the final head norm reads
     /// `mix_f(n_layers - 1)`.
     fn mix_f(&self, li: usize) -> u64 {
-        self.mix_f.ptr + ((li % 2) * MAXT * 24 * 4) as u64
+        self.mix_f.ptr + ((li % 2) * self.rows * 24 * 4) as u64
     }
 
     /// The staging views. `decode_batch_step` holds `&mut GpuModel`, so one step at a time uses them, and the GPU's reads
     /// of this memory (async copies) are complete when the step returns (its logits download is a stream sync).
     #[allow(clippy::mut_from_ref)]
     fn stage(&self) -> Stage<'_> {
-        let (nh, np, nq, nt) = (self.n_h, MAXT * 24, MAXT, MAXT * 256);
+        let (nh, np, nq, nt) = (self.n_h, self.rows * 24, self.rows, self.rows * 256);
         unsafe {
             let h = self.stage.host_ptr() as *mut f32;
             Stage {
@@ -364,11 +405,12 @@ impl GpuModel<'_> {
         res
     }
 
-    /// Advance `active.len()` (`1 <= B <= 8`) concurrent decode sequences by one token each.
+    /// Advance `active.len()` (`1 <= B <= MAX_BATCH`) concurrent decode sequences by one token each.
     ///
     /// * When `B == 1`, delegates to the single-token `step` path via O(1) slot swap (getting full Hybrid Dense-TP2).
-    /// * When `2 <= B <= 8`, batches all dense projections, shared experts, and routed MoE (`moe_fast_t`) across all
-    ///   `B` streams so weights are read once per step.
+    /// * When `2 <= B <= MAX_BATCH`, batches all dense projections, shared experts, and routed MoE (`moe_fast_t`) across
+    ///   all `B` streams, so weights are read once per step (once per 8 streams for the dense GEMMs and the GPU experts,
+    ///   whose kernels hold at most `MAXT` = 8 rows).
     ///
     /// `DSX_DEFER=R` applies to every row: the CPU experts a row's router ranked R or lower enter that row's residual one
     /// layer later (`moe_fast_rows`), so GPU0 runs the next layer's attention, dense half and own experts while the CPU
@@ -386,7 +428,7 @@ impl GpuModel<'_> {
         tokens: &[u32],
     ) -> Result<Vec<Vec<f32>>> {
         let b = active.len();
-        ensure!(b >= 1 && b <= MAXT && tokens.len() == b, "decode_batch_step: invalid batch size {b}");
+        ensure!(b >= 1 && b <= scratch.rows && tokens.len() == b, "decode_batch_step: batch size {b} (tokens {}) outside 1..={} (the scratch's rows)", tokens.len(), scratch.rows);
         pin_issue_thread();
         if b == 1 {
             let si = active[0];
@@ -586,17 +628,20 @@ impl GpuModel<'_> {
                 if l.o_a.q6.is_some() && c.o_lora % 16 == 0 {
                     let ([lo, hi, sc, d_p], _, _) = l.o_a.planes(0);
                     let (kn, rpb) = if l.o_a.ty == GType::Q5K { ("gemv_q5g4", 16) } else { ("gemv_q6g4", 16) };
-                    self.g.launch(
-                        self.k[kn],
-                        ((oa_rows as u32).div_ceil(rpb), 1, 1),
-                        128,
-                        0,
-                        &[
-                            Arg::P(lo), Arg::P(scratch.o.ptr), Arg::P(scratch.r.ptr),
-                            Arg::I(oa_rows as i32), Arg::I(gsz as i32), Arg::I(b as i32), Arg::I((nh * hd) as i32), Arg::I(oa_rows as i32),
-                            Arg::P(hi), Arg::P(sc), Arg::P(d_p), Arg::I(c.o_lora as i32), Arg::I(gsz as i32),
-                        ],
-                    )?;
+                    // the kernel holds MAXT rows of x: more streams run in tiles of 8, each row the same dot in any tile
+                    Self::for_token_tiles(b, scratch.o.ptr, nh * hd, scratch.r.ptr, oa_rows, |x, y, tile| {
+                        self.g.launch(
+                            self.k[kn],
+                            ((oa_rows as u32).div_ceil(rpb), 1, 1),
+                            128,
+                            0,
+                            &[
+                                Arg::P(lo), Arg::P(x), Arg::P(y),
+                                Arg::I(oa_rows as i32), Arg::I(gsz as i32), Arg::I(tile as i32), Arg::I((nh * hd) as i32), Arg::I(oa_rows as i32),
+                                Arg::P(hi), Arg::P(sc), Arg::P(d_p), Arg::I(c.o_lora as i32), Arg::I(gsz as i32),
+                            ],
+                        )
+                    })?;
                 } else {
                     for gi in 0..c.o_groups {
                         self.gemv_rows_ld(
