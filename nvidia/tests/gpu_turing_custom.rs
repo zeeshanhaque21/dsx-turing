@@ -6,6 +6,7 @@
 //!   4. verify_route_mask vs exact CPU reference (singleton-tail pruning, bit-identical untouched rows, union counts)
 //!   5. iq2xxs_gemm_hmma75_{t16,t32,t64} (fused IQ2_XXS prefill GEMM on f16 tensor cores) vs an exact CPU decode and vs
 //!      dequant_f16_iq8 + cuBLAS: both weight layouts, misaligned weights, M and N tails, padded ldy, determinism, speed
+//!   6. iq1s_gemm_hmma75_{t16,t32,t64}: the same checks for the fused IQ1_S GEMM (the same test body, a different format)
 //!
 //! Run on a Turing (sm_75) GPU, e.g. the second GPU of a 2x RTX 2080 Ti box:
 //!   CUDA_VISIBLE_DEVICES=1 cargo test --release -p dsx --features cuda --test gpu_turing_custom -- --nocapture
@@ -681,12 +682,74 @@ fn repack_iq2xxs(w: &[u8]) -> Vec<u8> {
     o
 }
 
+/// random IQ1_S matrix as GGUF blocks: 50 B per 256 weights = f16 d, qs[32] (the low byte of each 8-weight group's 11-bit grid index),
+/// qh u16[8] (per 32 weights: three high index bits for each of the 4 groups, a 3-bit scale s, the sign of the +-1/8 shift); every bit
+/// pattern of qs / qh is a valid code, so they are plain random bytes. d is sized so the weights are ~0.02 (d (2 s + 1) ~ 8 d).
+fn gen_iq1s(rng: &mut Rng, rows: usize, k: usize) -> Vec<u8> {
+    let mut w = vec![0u8; rows * (k / 256) * 50];
+    for blk in w.chunks_exact_mut(50) {
+        blk[..2].copy_from_slice(&f16::from_f32(0.003 + 0.0015 * (rng.unif() + 1.0)).to_le_bytes());
+        for b in &mut blk[2..] {
+            *b = (rng.next() >> 32) as u8;
+        }
+    }
+    w
+}
+
+/// repack_expert's IQ1_S layout (ty 2019): every block's 48 body bytes (qs[32], qh u16[8]), then every block's f16 d
+fn repack_iq1s(w: &[u8]) -> Vec<u8> {
+    let nb = w.len() / 50;
+    let mut o = vec![0u8; w.len()];
+    for b in 0..nb {
+        o[b * 48..b * 48 + 48].copy_from_slice(&w[b * 50 + 2..b * 50 + 50]);
+        o[nb * 48 + b * 2..nb * 48 + b * 2 + 2].copy_from_slice(&w[b * 50..b * 50 + 2]);
+    }
+    o
+}
+
+/// a format the fused HMMA GEMM reads: its three tiles (kernel, weight rows per block, tokens per block), type ids as GGUF blocks and
+/// as repack_expert's layout, bytes per 256-weight block, and the CPU side (random matrix, repack, exact decode type)
+struct HmmaFmt {
+    name: &'static str,
+    tiles: [(&'static str, usize, usize); 3],
+    ty: i32,
+    ty_repack: i32,
+    block_bytes: usize,
+    gt: dsx::gguf::GType,
+    /// the host asks for the 64 KB shared-memory carve-out for this format's kernels
+    carveout: bool,
+    rand_matrix: fn(&mut Rng, usize, usize) -> Vec<u8>,
+    repack: fn(&[u8]) -> Vec<u8>,
+}
+const IQ2XXS: HmmaFmt = HmmaFmt {
+    name: "iq2xxs_gemm_hmma75",
+    tiles: [("iq2xxs_gemm_hmma75_t16", 32, 16), ("iq2xxs_gemm_hmma75_t32", 64, 32), ("iq2xxs_gemm_hmma75_t64", 64, 64)],
+    ty: 16,
+    ty_repack: 2016,
+    block_bytes: 66,
+    gt: dsx::gguf::GType::Iq2Xxs,
+    carveout: false,
+    rand_matrix: gen_iq2xxs,
+    repack: repack_iq2xxs,
+};
+const IQ1S: HmmaFmt = HmmaFmt {
+    name: "iq1s_gemm_hmma75",
+    tiles: [("iq1s_gemm_hmma75_t16", 32, 16), ("iq1s_gemm_hmma75_t32", 64, 32), ("iq1s_gemm_hmma75_t64", 64, 64)],
+    ty: 19,
+    ty_repack: 2019,
+    block_bytes: 50,
+    gt: dsx::gguf::GType::Iq1S,
+    carveout: true,
+    rand_matrix: gen_iq1s,
+    repack: repack_iq1s,
+};
+
 /// y[t][n] = sum_k x[t][k] W[n][k] with W decoded by the crate's own CPU dequantizer (f32 per 256, f64 across blocks)
-fn iq2xxs_ref(raw: &[u8], x: &[f16], m: usize, n: usize, k: usize) -> Vec<f64> {
-    let rb = k / 256 * 66;
+fn hmma_ref(f: &HmmaFmt, raw: &[u8], x: &[f16], m: usize, n: usize, k: usize) -> Vec<f64> {
+    let rb = k / 256 * f.block_bytes;
     let mut wf = vec![0f32; n * k];
     for r in 0..n {
-        dsx::formats::dequant_row(dsx::gguf::GType::Iq2Xxs, &raw[r * rb..(r + 1) * rb], &mut wf[r * k..(r + 1) * k]);
+        dsx::formats::dequant_row(f.gt, &raw[r * rb..(r + 1) * rb], &mut wf[r * k..(r + 1) * k]);
     }
     let xf: Vec<f32> = x.iter().map(|v| v.to_f32()).collect();
     let mut y = vec![0f64; m * n];
@@ -722,14 +785,8 @@ fn iq2xxs_ref(raw: &[u8], x: &[f16], m: usize, n: usize, k: usize) -> Vec<f64> {
 }
 
 /// the kernel and its tile (rows, tokens) for `m` tokens, as the kernel header's rule: _t16 for m <= 16, _t32 up to 64, _t64 above
-fn hmma_tile(m: usize) -> (&'static str, usize, usize) {
-    if m <= 16 {
-        ("iq2xxs_gemm_hmma75_t16", 32, 16)
-    } else if m <= 64 {
-        ("iq2xxs_gemm_hmma75_t32", 64, 32)
-    } else {
-        ("iq2xxs_gemm_hmma75_t64", 64, 64)
-    }
+fn hmma_tile(f: &HmmaFmt, m: usize) -> (&'static str, usize, usize) {
+    f.tiles[if m <= 16 { 0 } else if m <= 64 { 1 } else { 2 }]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -745,7 +802,7 @@ fn launch_hmma(g: &Gpu, kern: Kernel, tile: (&str, usize, usize), w: u64, ty: i3
 
 /// the path the fused kernel replaces: dequant_f16_iq8 into `w16`, then cuBLAS (f16 in, f32 accumulate, f32 out)
 #[allow(clippy::too_many_arguments)]
-fn iq2xxs_baseline(g: &Gpu, dq: Kernel, w: u64, ty: i32, w16: u64, x16: u64, y: u64, m: usize, n: usize, k: usize) -> anyhow::Result<()> {
+fn hmma_baseline(g: &Gpu, dq: Kernel, w: u64, ty: i32, w16: u64, x16: u64, y: u64, m: usize, n: usize, k: usize) -> anyhow::Result<()> {
     g.launch(dq, ((k / 8).div_ceil(256) as u32, n as u32, 1), 256, 0, &[Arg::I(ty), Arg::P(w), Arg::P(0), Arg::P(w16), Arg::I(n as i32), Arg::I(k as i32)])?;
     g.gemm_f16(x16, w16, y, m, k, n, n)
 }
@@ -764,14 +821,32 @@ fn nrms_f64(y: &[f32], r: &[f64]) -> (f64, f64, f64) {
 
 #[test]
 fn test_iq2xxs_gemm_hmma75_accuracy_edges_and_speed() {
+    hmma_accuracy_edges_and_speed(&IQ2XXS);
+}
+
+#[test]
+fn test_iq1s_gemm_hmma75_accuracy_edges_and_speed() {
+    hmma_accuracy_edges_and_speed(&IQ1S);
+}
+
+fn hmma_accuracy_edges_and_speed(f: &HmmaFmt) {
     let g = Gpu::new(0).unwrap();
     if g.arch != 75 {
-        println!("skipping iq2xxs_gemm_hmma75 on sm_{}", g.arch);
+        println!("skipping {} on sm_{}", f.name, g.arch);
         return;
     }
+    // the kernels as the host loads them (prefill.rs load_optional_kernels): the IQ1_S ones with the 64 KB shared-memory carve-out
+    let get_kernel = |name: &str| {
+        let kern = g.kernel(name).unwrap();
+        if f.carveout {
+            g.bind();
+            let _ = g.set_smem_carveout(kern, 100);
+        }
+        kern
+    };
     let dq = g.kernel("dequant_f16_iq8").unwrap();
     let mut rng = Rng(0x1F2E_3D4C_5B6A_7988);
-    // (tokens, rows, k, layout): 0 = GGUF blocks, 1 = repack_expert layout (ty 2016), 2 = GGUF blocks 2 bytes into the allocation
+    // (tokens, rows, k, layout): 0 = GGUF blocks, 1 = repack_expert layout (ty_repack), 2 = GGUF blocks 2 bytes into the allocation
     // (the word alignment of every block flips). Maya-S expert shapes gate / up 2304 x 5120 and down 5120 x 2304 at the typical
     // and the largest per-expert token counts, plus every tail: tokens 1 / 7 / 9 / 17 / 33 / 65 / 100 / 127 / 200 (not a multiple of
     // 8 or of any tile), rows 16 / 32 / 77 / 130 / 328 / 1000 / 2008 (not a multiple of 16 or 64), k = 256 (one block) and 2304 / 768
@@ -797,19 +872,19 @@ fn test_iq2xxs_gemm_hmma75_accuracy_edges_and_speed() {
     ];
     let mut worst = 0f64;
     for &(m, n, k, layout) in &cases {
-        let raw = gen_iq2xxs(&mut rng, n, k);
+        let raw = (f.rand_matrix)(&mut rng, n, k);
         let (ty, bytes): (i32, Vec<u8>) = match layout {
-            1 => (2016, repack_iq2xxs(&raw)),
-            2 => (16, [vec![0xA5u8; 2], raw.clone()].concat()),
-            _ => (16, raw.clone()),
+            1 => (f.ty_repack, (f.repack)(&raw)),
+            2 => (f.ty, [vec![0xA5u8; 2], raw.clone()].concat()),
+            _ => (f.ty, raw.clone()),
         };
         let dw = g.upload(&bytes).unwrap();
         let wp = dw.ptr + if layout == 2 { 2 } else { 0 };
         // the baseline kernel reads the same weights from an aligned allocation in the same layout
         let dw_base = if layout == 2 { g.upload(&raw).unwrap() } else { g.upload(&bytes).unwrap() };
         let w16 = g.alloc_zeroed(n * k * 2).unwrap();
-        let (kname, bn, bm) = hmma_tile(m);
-        let kern = g.kernel(kname).unwrap();
+        let (kname, bn, bm) = hmma_tile(f, m);
+        let kern = get_kernel(kname);
 
         for outlier in [false, true] {
             if outlier && !(m == 64 || m == 127) {
@@ -827,7 +902,7 @@ fn test_iq2xxs_gemm_hmma75_accuracy_edges_and_speed() {
             }
             let x: Vec<f16> = xf.iter().map(|&v| f16::from_f32(v)).collect();
             let dx = g.upload(&x).unwrap();
-            let refy = iq2xxs_ref(&raw, &x, m, n, k);
+            let refy = hmma_ref(f, &raw, &x, m, n, k);
 
             // y with row stride n + 8 inside a buffer of m + 3 rows, pre-filled with a sentinel: nothing outside [m][n] may be written
             let ldy = n + 8;
@@ -851,7 +926,7 @@ fn test_iq2xxs_gemm_hmma75_accuracy_edges_and_speed() {
 
             // the path it replaces, on the same weights: the two agree to the f16 rounding of the weights
             let dyb = g.alloc_zeroed(m * n * 4).unwrap();
-            iq2xxs_baseline(&g, dq, dw_base.ptr, if layout == 1 { 2016 } else { 16 }, w16.ptr, dx.ptr, dyb.ptr, m, n, k).unwrap();
+            hmma_baseline(&g, dq, dw_base.ptr, if layout == 1 { f.ty_repack } else { f.ty }, w16.ptr, dx.ptr, dyb.ptr, m, n, k).unwrap();
             g.sync().unwrap();
             let yb: Vec<f32> = read_vec(&g, dyb.ptr, m * n);
             let (nb, _, _) = nrms_f64(&y, &yb.iter().map(|&v| v as f64).collect::<Vec<_>>());
@@ -866,8 +941,8 @@ fn test_iq2xxs_gemm_hmma75_accuracy_edges_and_speed() {
 
             // every tile is right at every token count (the host picks by m, but the tails must hold for all three)
             if !outlier {
-                for (alt, abn, abm) in [("iq2xxs_gemm_hmma75_t16", 32, 16), ("iq2xxs_gemm_hmma75_t32", 64, 32), ("iq2xxs_gemm_hmma75_t64", 64, 64)] {
-                    let ka = g.kernel(alt).unwrap();
+                for (alt, abn, abm) in f.tiles {
+                    let ka = get_kernel(alt);
                     let dya = g.alloc_zeroed(m * n * 4).unwrap();
                     launch_hmma(&g, ka, (alt, abn, abm), wp, ty, dx.ptr, dya.ptr, m, n, k, n).unwrap();
                     g.sync().unwrap();
@@ -883,34 +958,35 @@ fn test_iq2xxs_gemm_hmma75_accuracy_edges_and_speed() {
             );
         }
     }
-    println!("iq2xxs_gemm_hmma75: worst nrms over {} cases {worst:.2e}", cases.len());
+    println!("{}: worst nrms over {} cases {worst:.2e}", f.name, cases.len());
 
     // speed: the expert shapes at the token counts that matter (warm clocks, the weights come from a 16-deep rotation, so cold in L2)
     let mut fused_wins = true;
     for &(m, n, k) in &[(16usize, 2304usize, 5120usize), (32, 2304, 5120), (64, 2304, 5120), (128, 2304, 5120), (32, 5120, 2304), (64, 5120, 2304), (128, 5120, 2304)] {
-        let raw = gen_iq2xxs(&mut rng, n, k);
+        let raw = (f.rand_matrix)(&mut rng, n, k);
         let bufs: Vec<Buf> = (0..16).map(|_| g.upload(&raw).unwrap()).collect();
         let x: Vec<f16> = (0..m * k).map(|_| f16::from_f32(rng.unif() * 2.0)).collect();
         let dx = g.upload(&x).unwrap();
         let w16 = g.alloc_zeroed(n * k * 2).unwrap();
         let dy = g.alloc_zeroed(m * n * 4).unwrap();
-        let (kname, bn, bm) = hmma_tile(m);
-        let kern = g.kernel(kname).unwrap();
+        let (kname, bn, bm) = hmma_tile(f, m);
+        let kern = get_kernel(kname);
         let mut i = 0usize;
         for _ in 0..40 {
-            iq2xxs_baseline(&g, dq, bufs[i % 16].ptr, 16, w16.ptr, dx.ptr, dy.ptr, m, n, k).unwrap();
+            hmma_baseline(&g, dq, bufs[i % 16].ptr, f.ty, w16.ptr, dx.ptr, dy.ptr, m, n, k).unwrap();
             i += 1;
         }
         let ms_base = time_ms(&g, 30, || {
             i += 1;
-            iq2xxs_baseline(&g, dq, bufs[i % 16].ptr, 16, w16.ptr, dx.ptr, dy.ptr, m, n, k)
+            hmma_baseline(&g, dq, bufs[i % 16].ptr, f.ty, w16.ptr, dx.ptr, dy.ptr, m, n, k)
         });
         let ms_fused = time_ms(&g, 30, || {
             i += 1;
-            launch_hmma(&g, kern, (kname, bn, bm), bufs[i % 16].ptr, 16, dx.ptr, dy.ptr, m, n, k, n)
+            launch_hmma(&g, kern, (kname, bn, bm), bufs[i % 16].ptr, f.ty, dx.ptr, dy.ptr, m, n, k, n)
         });
         println!(
-            "iq2xxs_gemm_hmma75 {n}x{k} m={m}: dequant_f16_iq8 + cuBLAS {:.1} us | fused {:.1} us ({:.2}x)  {:.1} TFLOPS {:.0} GB/s of weights",
+            "{} {n}x{k} m={m}: dequant_f16_iq8 + cuBLAS {:.1} us | fused {:.1} us ({:.2}x)  {:.1} TFLOPS {:.0} GB/s of weights",
+            f.name,
             ms_base * 1e3,
             ms_fused * 1e3,
             ms_base / ms_fused,
@@ -921,5 +997,5 @@ fn test_iq2xxs_gemm_hmma75_accuracy_edges_and_speed() {
             fused_wins = false;
         }
     }
-    assert!(fused_wins, "iq2xxs_gemm_hmma75 is slower than dequant_f16_iq8 + cuBLAS at a token count <= 64");
+    assert!(fused_wins, "{} is slower than dequant_f16_iq8 + cuBLAS at a token count <= 64", f.name);
 }

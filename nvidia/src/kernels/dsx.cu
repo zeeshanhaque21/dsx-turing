@@ -1688,13 +1688,23 @@ extern "C" __global__ void swiglu_s(const float *g, const float *u, float *h, in
 #include "turing_custom.cuh"
 
 // ---------------------------------------------------------------- cross-device expert handoff (mapped host memory)
-// xch layout (bytes): route_flag @0, cpu_flag @64, gpu1_flag @128, ntok @192, sel[8][8] i32 @256, wts[8][8] f32 @512,
-// x[T][dim] f32 @1024, y_cpu[T][dim] @1024 + 32*dim, y_aux[i][T][dim] @1024 + (64 + 32i)*dim (room for T <= 8);
-// aux flags: 128 for aux 0, 768 + 64 (i - 1) for the rest
+// xch layout (bytes): route_flag @0, cpu_flag @64, gpu1_flag @128, ntok @192, sel[32][8] i32 @1024, wts[32][8] f32 @2048,
+// x[T][dim] f32 @4096, then result slots of room for XCH_MAX_BATCH tokens each: y_cpu[T][dim] @ XCH_Y_CPU, y_aux[i][T][dim]
+// @ XCH_Y_AUX(i) (T <= 32); aux flags: 128 for aux 0, 768 + 64 (i - 1) for the rest.
+// handoff.rs has the same numbers (MAX_BATCH, SEL, WTS, X, slot_bytes): its unit test cuda_exchange_defines_match reads
+// these defines, so change both together. MAXT above is the GEMV accumulator width, not the batch width.
+#define XCH_MAX_BATCH 32
+#define XCH_MAX_PICKS 8
 #define XCH_T 192
-#define XCH_SEL 256
-#define XCH_WTS 512
-#define XCH_X 1024
+#define XCH_SEL 1024
+#define XCH_WTS 2048
+#define XCH_X 4096
+static_assert(XCH_SEL + 4 * XCH_MAX_BATCH * XCH_MAX_PICKS <= XCH_WTS && XCH_WTS + 4 * XCH_MAX_BATCH * XCH_MAX_PICKS <= XCH_X,
+              "xch: the picks regions must hold XCH_MAX_BATCH tokens of XCH_MAX_PICKS picks without overlapping");
+static_assert(XCH_MAX_BATCH >= MAXT, "xch: a verify pass (MAXT tokens) must fit the exchange");
+#define XCH_SLOT(dim) ((size_t)XCH_MAX_BATCH * 4 * (size_t)(dim))  // bytes of one [XCH_MAX_BATCH][dim] f32 slot
+#define XCH_Y_CPU(dim) (XCH_X + XCH_SLOT(dim))
+#define XCH_Y_AUX(j, dim) (XCH_X + (2 + (size_t)(j)) * XCH_SLOT(dim))
 
 // copy this layer's picks and expert inputs (T tokens, k picks each) to mapped host memory, then route_flag = seq.
 // grid 1, block 1024
@@ -1814,17 +1824,17 @@ extern "C" __global__ void spin_wait(const volatile uint32_t *flag, uint32_t seq
 }
 
 // a[t] = bf16(a[t] + out0[t] + the CPU's slots in cpu_mask + sum over aux GPUs of y_aux[i][t]) for T tokens;
-// grid ceil(T*dim/256). CPU slots: bit 0 = XCH_X + 32 dim (y_cpu), bit 1 = cpu2_off, bit 2 = cpu3_off (DSX_DEFER's
-// deferred slots for even / odd layers); aux i's slot: XCH_X + (64 + 32 i) dim (handoff::aux_y)
+// grid ceil(T*dim/256), T <= XCH_MAX_BATCH. CPU slots: bit 0 = XCH_Y_CPU (y_cpu), bit 1 = cpu2_off, bit 2 = cpu3_off
+// (DSX_DEFER's deferred slots for even / odd layers); aux i's slot: XCH_Y_AUX(i) (handoff::aux_y)
 extern "C" __global__ void combine_experts(float *a, const float *out0, const uint8_t *xch, int dim, int cpu_mask, int n_aux, int T, int cpu2_off,
                                            int cpu3_off) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= T * dim) return;
   float v = a[i] + out0[i];
-  if (cpu_mask & 1) v += ((const volatile float *)(xch + XCH_X + 32 * dim))[i];
+  if (cpu_mask & 1) v += ((const volatile float *)(xch + XCH_Y_CPU(dim)))[i];
   if (cpu_mask & 2) v += ((const volatile float *)(xch + cpu2_off))[i];
   if (cpu_mask & 4) v += ((const volatile float *)(xch + cpu3_off))[i];
-  for (int j = 0; j < n_aux; j++) v += ((const volatile float *)(xch + XCH_X + (64 + 32 * j) * dim))[i];
+  for (int j = 0; j < n_aux; j++) v += ((const volatile float *)(xch + XCH_Y_AUX(j, dim)))[i];
   a[i] = bf16r(v);
 }
 
@@ -1840,10 +1850,10 @@ extern "C" __global__ void combine_post(float *a, const float *out0, const uint8
   if (post_cur && i < 4) post_cur[i] = mixes[4 + i];
   if (i >= dim) return;
   float v = a[i] + out0[i];
-  if (cpu_mask & 1) v += ((const volatile float *)(xch + XCH_X + 32 * dim))[i];
+  if (cpu_mask & 1) v += ((const volatile float *)(xch + XCH_Y_CPU(dim)))[i];
   if (cpu_mask & 2) v += ((const volatile float *)(xch + cpu2_off))[i];
   if (cpu_mask & 4) v += ((const volatile float *)(xch + cpu3_off))[i];
-  for (int j = 0; j < n_aux; j++) v += ((const volatile float *)(xch + XCH_X + (64 + 32 * j) * dim))[i];
+  for (int j = 0; j < n_aux; j++) v += ((const volatile float *)(xch + XCH_Y_AUX(j, dim)))[i];
   if (inj_off >= 0) {
     float y = ((const float *)(xch + inj_off))[i];
 #pragma unroll

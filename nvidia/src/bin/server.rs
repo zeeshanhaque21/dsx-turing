@@ -118,7 +118,9 @@ struct Cli {
     /// core passes with --loop (the adapter trains 2-3; 1 is the stock model)
     #[arg(long, value_name = "N", default_value_t = 2)]
     loop_passes: usize,
-    /// max concurrent sequences for continuous batching (`1` = single-stream fast path, `2..=8` = batched GPU engine)
+    /// max concurrent sequences for continuous batching (`1` = single-stream fast path, `2..=32` = batched GPU engine; each
+    /// sequence keeps its own KV cache on GPU0, ~58 MB at --ctx 16384, taken from the resident experts' share). Admission
+    /// holds a step's CPU expert reads to a time budget that scales with this (DSX_ADMISSION_SLO_MS overrides it, in ms).
     #[arg(long, default_value_t = 1)]
     parallel: usize,
 }

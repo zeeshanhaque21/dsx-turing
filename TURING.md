@@ -21,6 +21,7 @@ On other architectures the kernels exist as `__trap()` stubs and the host only s
 | `expert_fast` int8 MMA (`imma8816`) | `nvidia/src/kernels/sm75.cuh`, `expert_fast.cuh` | Routed-expert GEMV on Turing's native int8 MMA |
 | `gemv_q5g4`, `gemv_q5s8` (+ `_1`, `_1_col` forms), `gemv_q6g4_1_col` | `dsx.cu` | Q5_K and Q6_K dense GEMVs for 1 and multiple tokens (upstream had the base `q5p` and `q6p` plane kernels) |
 | `iq2xxs_gemm_hmma75_t16`, `_t32`, `_t64` | `turing_custom.cuh`, `nvidia/src/gpumodel/prefill.rs` | Fused IQ2_XXS prefill expert GEMM on f16 `m16n8k8` HMMA: it reads the raw GGUF bytes, so the f16 expansion (`dequant_f16_iq8`) and cuBLAS are skipped for experts with up to 256 tokens (`DSX_PREFILL_HMMA=0` opts out) |
+| `iq1s_gemm_hmma75_t16`, `_t32`, `_t64` | `turing_custom.cuh`, `nvidia/src/gpumodel/prefill.rs` | The same fused prefill GEMM for IQ1_S experts (Maya-XS), the same tiles and `DSX_PREFILL_HMMA` guard: the 8 KB nibble codebook sits in shared memory and each pair of weights is one `PRMT`, one `HSUB2` and one `HFMA2`, `fma(g, d (2s + 1), +-d (2s + 1) / 8)`, within one f16 ulp of the dequantized value. **Not yet run on a GPU** (checked in host emulation and clang CUDA only), so treat it as unvalidated until `test_iq1s_gemm_hmma75_accuracy_edges_and_speed` passes on the box |
 | `q8a_dot` (the `gemv_q8r*` family) | `dsx.cu` | Coalesced Q8_0 dot: a warp walks 128-element segments with fully coalesced weight and activation loads (452 to 543 GB/s across shapes, about 88% of the 616 GB/s GDDR6 peak at best; on 5120 x 5120 it reads 486 GB/s against 455 GB/s for the old kernel, +7%) |
 | `argmax_f32`, `hc_add_post_rows` | `dsx.cu` | Device-side greedy argmax for decode (`step_argmax`, 8-byte readback) and a row-batched hyper-connection post-add for continuous batching |
 
@@ -36,6 +37,10 @@ On other architectures the kernels exist as `__trap()` stubs and the host only s
   `DSX_POOL_SMT=1` also runs a worker on the SMT sibling of each pool core (36 workers on the 20C/40T Xeon), and `DSX_POOL_JOIN=1` lets the calling thread run expert work when it is pinned alone outside the pool.
 - `rows_iq2_xxs_asm` in `qdot.rs`: a spill-free inline-asm IQ2_XXS kernel for Haswell and Broadwell AVX2 CPUs, 1 to 4 tokens, bit-exact against the default kernel.
   In the `cpubench` pool test (T = 1, reading from RAM) 36 threads read 36.5 GB/s, against 29.5 GB/s with the previous kernel.
+- `rows_iq1_s_asm` and `rows_iq1_s_v2` in `qdot.rs` (IQ1_S, the Maya-XS expert format): an inline-asm kernel for Haswell and Broadwell AVX2 CPUs (1 to 4 tokens) and an intrinsics kernel for 1 to 8 tokens (every other case).
+  Both decode the 8 sub-blocks of a 256-weight block at once in ymm (indices, scales, shift signs) and add the +-1/8 shift term with one `madd` per token instead of a scalar loop, so each 32 weights cost 13 decode instructions plus 5 per token in the asm block, which touches no stack (the block loop around it still reloads a few loop variables per 256 weights).
+  They are bit-identical to the reference kernel `rows_iq1_s` in the unit tests (run under x86 emulation, so no speed was measured there); `cpubench ab iq1s` is the interleaved speed A/B.
+  `DSX_IQ1S_REF=1` pins the reference kernel, `DSX_CPU_IQ1S=auto|ref|v2|asm` picks any of them.
 
 ### Hybrid Dense-TP2 (`DSX_DENSE_TP2=1`)
 
@@ -45,14 +50,29 @@ The shared expert is split by rows and columns and adds its partial straight int
 It is opt-in because it costs about 4 GB on GPU1, which pushes some experts to the CPU: on Maya-S IQ2_XXS it was 7% slower at B=1 (18.51 against 19.98 tok/s) before Milestone 2, so measure it on your own model.
 After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with the SMT pool it was 5.5% faster at B=1 (34.18 against 32.41 tok/s, see below).
 
-### Continuous batching (`dsx-server --parallel N`, N = 2 to 8)
+### Continuous batching (`dsx-server --parallel N`, N = 2 to 32)
 
 `nvidia/src/gpumodel/batch.rs` and `nvidia/src/server/batch_sched.rs`:
 
-- Each request owns a KV slot (about 58 MB per 16K-context slot) and slot swaps are O(1) pointer swaps.
-- Dense GEMMs read the weights once for all B streams.
-- Per-stream attention reads each stream's own slot buffers directly.
+- Each request owns a KV slot (about 58 MB per 16K-context slot, so about 1.8 GB for 32) and slot swaps are O(1) pointer swaps.
+  The slots are reserved on GPU0 before the experts are placed, so every slot costs resident experts.
+- Dense GEMMs read the weights once for all B streams up to B = 8, and once per tile of 8 streams beyond that.
+  The kernels hold 8 per-token accumulators in registers (`handoff::MAXT`), so a larger batch runs in tiles of 8 rows (`GpuModel::for_token_tiles`).
+  Every row is the same dot by the same kernel in any tile, so a row does not depend on where the tiles fall.
+- Per-stream attention reads each stream's own slot buffers directly, one stream after another.
 - Routed and shared MoE run across GPU0, GPU1 and the CPU pool for all rows at once.
+  The GPUs' resident experts also run in tiles of 8 tokens (`GpuExperts::run_device_fast`), the CPU's in tiles of 8 per expert (`qdot::dot_rows_sel`), so an expert that more than 8 streams picked is read once per tile.
+- The exchange with the CPU worker holds 32 tokens (`handoff::MAX_BATCH`, `XCH_MAX_BATCH` in `dsx.cu`; a unit test compares them).
+  It is 8 MiB of pinned memory (sized for dims up to 7168; 6 MB of it is used at dim 5120).
+- The buffers for more than 8 rows (the router's result rows, the shared expert's rows, each GPU's expert staging, the step scratch) are allocated only by the batch engine, and sized by its `--parallel`.
+  A single-stream engine allocates what it always did, and `--parallel` up to 8 reserves the same 16 MiB of GPU0 VRAM beyond the KV slots as before, so B = 1, 4 and 8 place their experts as before.
+- Admission (`DramBudgetConfig::for_slots`) holds a step's predicted CPU expert reads to a time budget that grows with `--parallel`, about 120 ms for up to 4 slots, 175 ms at 8, 320 ms at 16 and 490 ms at 32 on the priors.
+  `DSX_ADMISSION_SLO_MS` sets it directly, and real overload still throttles below `--parallel`.
+- Status: type-checked on a host without CUDA, with the exchange layout, tiling and admission tests run there.
+  The `qdot.rs` test that tokens beyond 8 are tiled bit-identically also ran there, on the Broadwell AVX2 kernels under qemu (speed was not measured).
+  The `moe.rs` 32-token test has not run, `dsx.cu` has not been compiled, and nothing above B = 8 has run on a GPU.
+  The B = 1, 4 and 8 paths must be re-measured for bit-exactness and latency before this merges.
+  Not done: batching the per-stream attention launches (about 200 per stream per step) and an 8-token-tile-free IMMA kernel for the dense GEMMs.
 - Engram rows are gathered by an asynchronous helper (`RowGather`) while layer 0 runs.
 - The hyper-connection mixes use 8 split partial dots (`HC_SPLITS = 8`), reduced in the single-token decode order, so row `i` of a batch is bit-identical to the single-token step of the same stream.
 

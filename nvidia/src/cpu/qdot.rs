@@ -94,6 +94,23 @@ struct Iq2Scratch {
     l: [u32; 256],
 }
 
+/// `iq1s_prep`'s output for one 256-weight IQ1_S block (128 bytes, so `rows_iq1_s_asm` addresses it with one register):
+/// everything the 8 sub-blocks of 32 weights need that is not a table lookup.
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct Iq1Blk {
+    /// codebook row of group `4 * ib + l` (ib = sub-block, l = group of 8 weights): `qs` byte | 3 bits of `qh[ib]` << 8
+    ix: [u16; 32],
+    /// `2 * s + 1` (s = the sub-block's 3-bit scale) in both 16-bit halves of dword `ib`: the `madd` factor
+    ls: [u32; 8],
+    /// `+-(2 * s + 1)` for the two 16-weight halves of each sub-block (words `2 * ib` and `2 * ib + 1`), the sign being
+    /// the sub-block's delta sign: `madd`ed with the per-16 activation sums it gives the shift term of the sub-block
+    cd: [i16; 16],
+}
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(std::mem::size_of::<Iq1Blk>() == 128);
+
 /// IQ2_XXS kernel choice: 0 = auto (`rows_iq2_xxs_asm` on Haswell/Broadwell-class Intel CPUs for 1 to 4 tokens,
 /// `rows_iq2_xxs_v2` for the token counts it is measurably faster at, the default kernel otherwise), 1 = always the default,
 /// 2 = always `rows_iq2_xxs_v2`, 3 = `rows_iq2_xxs_asm` for 1 to 4 tokens (the default kernel beyond).
@@ -199,6 +216,86 @@ pub fn set_iq2xxs_kernel(v2: Option<bool>) {
         Some(false) => Iq2xxsKernel::Old,
         Some(true) => Iq2xxsKernel::V2,
     });
+}
+
+/// IQ1_S kernel choice: 0 = auto (`rows_iq1_s_asm` on Haswell/Broadwell-class Intel CPUs for 1 to 4 tokens,
+/// `rows_iq1_s_v2` otherwise), 1 = always the reference kernel `rows_iq1_s`, 2 = always `rows_iq1_s_v2`,
+/// 3 = `rows_iq1_s_asm` for 1 to 4 tokens (`rows_iq1_s_v2` beyond).
+/// `DSX_IQ1S_REF=1` pins the reference kernel (A/B speed and parity runs); `DSX_CPU_IQ1S=auto|ref|v2|asm` picks any of them.
+#[cfg(target_arch = "x86_64")]
+fn iq1s_mode() -> &'static std::sync::atomic::AtomicU8 {
+    static MODE: std::sync::OnceLock<std::sync::atomic::AtomicU8> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| {
+        let var = |k: &str| std::env::var(k).ok();
+        std::sync::atomic::AtomicU8::new(iq1s_mode_from_env(var("DSX_IQ1S_REF").as_deref(), var("DSX_CPU_IQ1S").as_deref()))
+    })
+}
+
+/// The `iq1s_mode` value for the values of `DSX_IQ1S_REF` (anything but unset, empty or 0 pins the reference kernel and wins
+/// over the rest) and `DSX_CPU_IQ1S`.
+#[cfg(target_arch = "x86_64")]
+fn iq1s_mode_from_env(pin: Option<&str>, kernel: Option<&str>) -> u8 {
+    if pin.is_some_and(|v| !matches!(v, "" | "0")) {
+        return 1;
+    }
+    match kernel {
+        Some("ref") | Some("old") => 1,
+        Some("v2") => 2,
+        Some("asm") => 3,
+        _ => 0,
+    }
+}
+
+/// The IQ1_S kernel a call runs.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Iq1sPick {
+    Reference,
+    V2,
+    Asm,
+}
+
+/// The IQ1_S kernel for `t` tokens under `mode` (see `iq1s_mode`). The asm kernel holds its token sums in 4 ymm registers,
+/// so it is for 1 to 4 tokens; in auto mode only on the cores it was written for (`haswell_broadwell`).
+#[cfg(target_arch = "x86_64")]
+fn iq1s_pick(mode: u8, isa: Isa, t: usize) -> Iq1sPick {
+    match mode {
+        1 => Iq1sPick::Reference,
+        3 if t <= 4 => Iq1sPick::Asm,
+        0 if t <= 4 && isa == Isa::Avx2 && haswell_broadwell() => Iq1sPick::Asm,
+        _ => Iq1sPick::V2,
+    }
+}
+
+/// The IQ1_S kernels, for `set_iq1s_mode`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Iq1sKernel {
+    /// `rows_iq1_s_asm` for 1 to 4 tokens on Haswell/Broadwell, `rows_iq1_s_v2` otherwise (the default; not yet timed,
+    /// `cpubench ab iq1s` is the A/B against `Reference`)
+    Auto,
+    /// `rows_iq1_s`, the reference kernel (`DSX_IQ1S_REF=1`)
+    Reference,
+    /// `rows_iq1_s_v2` for every token count
+    V2,
+    /// `rows_iq1_s_asm` for 1 to 4 tokens, `rows_iq1_s_v2` beyond
+    Asm,
+}
+
+/// Force an IQ1_S kernel (or `Auto`) for the calls that follow, for A/B runs inside one process. Not for use while
+/// another thread is inside `dot_rows`: it would just switch kernels mid-run.
+pub fn set_iq1s_mode(k: Iq1sKernel) {
+    #[cfg(target_arch = "x86_64")]
+    iq1s_mode().store(
+        match k {
+            Iq1sKernel::Auto => 0,
+            Iq1sKernel::Reference => 1,
+            Iq1sKernel::V2 => 2,
+            Iq1sKernel::Asm => 3,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = k;
 }
 
 /// True on x86_64 CPUs with fast hardware BMI2 `pdep` (Intel Haswell/Broadwell+ and AMD Zen 3+).
@@ -577,7 +674,11 @@ fn dot_rows_isa(isa: Isa, ty: GType, rows: &[u8], cols: usize, act: &QAct, toks:
             GType::Iq2Xxs if iq2xxs_asm(isa, tc.len()) => go!(rows_iq2_xxs_asm),
             GType::Iq2Xxs if iq2xxs_v2(tc.len()) => go!(rows_iq2_xxs_v2),
             GType::Iq2Xxs => go!(rows_iq2_xxs),
-            GType::Iq1S => go!(rows_iq1_s),
+            GType::Iq1S => match iq1s_pick(iq1s_mode().load(std::sync::atomic::Ordering::Relaxed), isa, tc.len()) {
+                Iq1sPick::Asm => go!(rows_iq1_s_asm),
+                Iq1sPick::V2 => go!(rows_iq1_s_v2),
+                Iq1sPick::Reference => go!(rows_iq1_s),
+            },
             GType::Iq2Xs => go!(rows_iq2_xs),
             GType::Iq2S => go!(rows_iq2_s),
             _ => panic!("{ty:?}: no CPU kernel"),
@@ -713,6 +814,59 @@ macro_rules! iq2x_ep {
             "vbroadcastss ymm0, dword ptr [{sc} + 4*", $j, "]\n",
             "vfmadd231ps ymm", $a, ", ymm", $t, ", ymm0\n",
         )
+    };
+}
+
+/// Inline-asm building blocks of `rows_iq1_s_asm`, on the register plan of the `iq2x_*` ones (which supply the token step
+/// `iq2x_tok!`, the 8-group block `iq2x_block!` and the epilogue `iq2x_ep!`). One 32-weight sub-block is decoded into
+/// ymm0 (|w|, the u8 operand of `vpmaddubsw`), ymm1 (w in {-1, 0, 1}, whose sign `vpsignb` applies to the activations: four
+/// `vpbroadcastq` rows from the 16 KB grid, merged by three `vpblendd`, none of them a shuffle-port uop; `rows_iq1_s` gets
+/// its vector from four `vmovq`, two `vpunpcklqdq` and a `vinserti128`, three shuffle-port uops) and ymm2 (the
+/// `2 * s + 1` `madd` factor, one broadcast from `Iq1Blk::ls`). The codebook indices come from `Iq1Blk::ix` (`iq1s_prep`),
+/// so the decode is 13 instructions with no index extraction, and the +-1/8 shift term (a scalar loop per token in the
+/// reference kernel) is not in the asm at all: the caller adds it per block with `iq1s_dsum`.
+#[cfg(target_arch = "x86_64")]
+macro_rules! iq1s_dec {
+    ($g:literal) => {
+        concat!(
+            "movzx {i0:e}, word ptr [{sb} + 8*", $g, "]\n",
+            "movzx {i1:e}, word ptr [{sb} + 8*", $g, " + 2]\n",
+            "vpbroadcastq ymm0, qword ptr [{grid} + {i0:r}*8]\n",
+            "vpbroadcastq ymm1, qword ptr [{grid} + {i1:r}*8]\n",
+            "movzx {i0:e}, word ptr [{sb} + 8*", $g, " + 4]\n",
+            "movzx {i1:e}, word ptr [{sb} + 8*", $g, " + 6]\n",
+            "vpbroadcastq ymm2, qword ptr [{grid} + {i0:r}*8]\n",
+            "vpbroadcastq ymm3, qword ptr [{grid} + {i1:r}*8]\n",
+            "vpblendd ymm0, ymm0, ymm1, 0xCC\n",
+            "vpblendd ymm2, ymm2, ymm3, 0xCC\n",
+            "vpblendd ymm1, ymm0, ymm2, 0xF0\n",
+            "vpabsb ymm0, ymm1\n",
+            "vpbroadcastd ymm2, dword ptr [{sb} + 64 + 4*", $g, "]\n",
+        )
+    };
+}
+#[cfg(target_arch = "x86_64")]
+macro_rules! iq1s_g1 {
+    ($g:literal) => {
+        concat!(iq1s_dec!($g), iq2x_tok!(5, 0, $g))
+    };
+}
+#[cfg(target_arch = "x86_64")]
+macro_rules! iq1s_g2 {
+    ($g:literal) => {
+        concat!(iq1s_dec!($g), iq2x_tok!(5, 0, $g), iq2x_tok!(6, 1, $g))
+    };
+}
+#[cfg(target_arch = "x86_64")]
+macro_rules! iq1s_g3 {
+    ($g:literal) => {
+        concat!(iq1s_dec!($g), iq2x_tok!(5, 0, $g), iq2x_tok!(6, 1, $g), iq2x_tok!(7, 2, $g))
+    };
+}
+#[cfg(target_arch = "x86_64")]
+macro_rules! iq1s_g4 {
+    ($g:literal) => {
+        concat!(iq1s_dec!($g), iq2x_tok!(5, 0, $g), iq2x_tok!(6, 1, $g), iq2x_tok!(7, 2, $g), iq2x_tok!(8, 3, $g))
     };
 }
 
@@ -1629,6 +1783,249 @@ macro_rules! isa_kernels {
                 }
             }
 
+            /// IQ1_S prep for `nb` consecutive 50-byte blocks of one row (layout in `Iq1Blk`): per block the 32 codebook
+            /// row indices, the `2 * s + 1` `madd` factors and the signed shift factors of all 8 sub-blocks at once in ymm,
+            /// where `rows_iq1_s` extracts them one scalar at a time per sub-block. A `qh` word holds the high 3 bits of
+            /// the sub-block's four indices (bits 0..11), its scale s (bits 12..14) and the sign of its +-1/8 shift (bit
+            /// 15). The index high bits go to bits 8..10 of each lane by `vpshufb` (a word to its four groups), `vpmullw`
+            /// (left shifts by 8, 5 and 2 for groups 0 to 2) and `vpmulhuw` (right shift by 1 for group 3: bits 9..11 to
+            /// 8..10), then `& 0x700`, then `| qs`.
+            #[inline]
+            #[target_feature(enable = $feat)]
+            unsafe fn iq1s_prep(p: *const u8, nb: usize, o: *mut Iq1Blk) {
+                let sh0 = _mm256_setr_epi8(0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3, 4, 5, 4, 5, 4, 5, 4, 5, 6, 7, 6, 7, 6, 7, 6, 7);
+                let sh1 = _mm256_setr_epi8(
+                    8, 9, 8, 9, 8, 9, 8, 9, 10, 11, 10, 11, 10, 11, 10, 11, 12, 13, 12, 13, 12, 13, 12, 13, 14, 15, 14, 15, 14, 15, 14, 15,
+                );
+                let mullo = _mm256_setr_epi16(256, 32, 4, 0, 256, 32, 4, 0, 256, 32, 4, 0, 256, 32, 4, 0);
+                let mulhi = _mm256_setr_epi16(0, 0, 0, i16::MIN, 0, 0, 0, i16::MIN, 0, 0, 0, i16::MIN, 0, 0, 0, i16::MIN);
+                let m700 = _mm256_set1_epi16(0x0700);
+                let (c7, c1) = (_mm_set1_epi16(7), _mm_set1_epi16(1));
+                for i in 0..nb {
+                    unsafe {
+                        let b = p.add(50 * i);
+                        let blk = o.add(i);
+                        let qh = _mm_loadu_si128(b.add(34) as *const __m128i);
+                        let qq = _mm256_broadcastsi128_si256(qh);
+                        let hi = |sh: __m256i| {
+                            let h = _mm256_shuffle_epi8(qq, sh);
+                            _mm256_and_si256(_mm256_or_si256(_mm256_mullo_epi16(h, mullo), _mm256_mulhi_epu16(h, mulhi)), m700)
+                        };
+                        let q0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(b.add(2) as *const __m128i));
+                        let q1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(b.add(18) as *const __m128i));
+                        let ix = (&raw mut (*blk).ix) as *mut __m256i;
+                        _mm256_store_si256(ix, _mm256_or_si256(q0, hi(sh0)));
+                        _mm256_store_si256(ix.add(1), _mm256_or_si256(q1, hi(sh1)));
+                        // 2 s + 1, and the same with the sign of bit 15 applied ((x ^ m) - m with m = all ones where it is set)
+                        let l1 = _mm_add_epi16(_mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qh, 12), c7), 1), c1);
+                        let neg = _mm_srai_epi16(qh, 15);
+                        let cs = _mm_sub_epi16(_mm_xor_si128(l1, neg), neg);
+                        // one word per sub-block to a dword holding it twice
+                        let (l1d, csd) = (_mm256_cvtepu16_epi32(l1), _mm256_cvtepu16_epi32(cs));
+                        _mm256_store_si256((&raw mut (*blk).ls) as *mut __m256i, _mm256_or_si256(l1d, _mm256_slli_epi32(l1d, 16)));
+                        _mm256_store_si256((&raw mut (*blk).cd) as *mut __m256i, _mm256_or_si256(csd, _mm256_slli_epi32(csd, 16)));
+                    }
+                }
+            }
+
+            /// The shift terms of one 256-weight block for the tokens 0..T: i32 lane j (0 for j >= T) is the sum over the 8
+            /// sub-blocks of `cd` x (token j's two per-16 activation sums), which is exactly `rows_iq1_s`'s scalar
+            /// `dsum[j]`: integer arithmetic, so the order of the sums cannot matter. One `madd` per token, then the
+            /// lanes of up to four tokens are folded together by two rounds of `hadd`.
+            #[inline]
+            #[target_feature(enable = $feat)]
+            unsafe fn iq1s_dsum<const T: usize>(tp: &[Tok; MAX_T], blk: usize, cd: __m256i) -> __m256i {
+                let m = |j: usize| {
+                    if j < T { unsafe { _mm256_madd_epi16(_mm256_loadu_si256(tp[j].s.add(16 * blk) as *const __m256i), cd) } } else { _mm256_setzero_si256() }
+                };
+                // tokens a..a+3: after the two rounds dword j of the low lane is token a + j's sum of its lanes 0..3 and the
+                // high lane's is lanes 4..7
+                let fold = |a: usize| {
+                    let h = _mm256_hadd_epi32(_mm256_hadd_epi32(m(a), m(a + 1)), _mm256_hadd_epi32(m(a + 2), m(a + 3)));
+                    _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1))
+                };
+                _mm256_set_m128i(if T > 4 { fold(4) } else { _mm_setzero_si128() }, fold(0))
+            }
+
+            /// `accd + (dd * 0.125) * float(ds)` per lane: the reference kernel's `accd[j] += dd * 0.125 * dsum[j] as f32`
+            /// (the same multiplications in the same order, no fused multiply-add), for the shift terms of all tokens.
+            #[inline]
+            #[target_feature(enable = $feat)]
+            unsafe fn iq1s_shift(accd: __m256, dd: __m256, ds: __m256i) -> __m256 {
+                _mm256_add_ps(accd, _mm256_mul_ps(_mm256_mul_ps(dd, _mm256_set1_ps(0.125)), _mm256_cvtepi32_ps(ds)))
+            }
+
+            /// IQ1_S, the multi-token kernel for 1 to 8 tokens: the same arithmetic as `rows_iq1_s` (bit-identical results;
+            /// test `iq1s_kernels_bit_identical_to_reference`) with the per-sub-block work that does not depend on the
+            /// token moved out of the token loop:
+            ///  - indices, scales and shift signs of a chunk of blocks come from `iq1s_prep`, 8 sub-blocks at once, where
+            ///    the reference kernel recomputes them with scalar shifts per sub-block;
+            ///  - the codebook rows of a sub-block are decoded once for all tokens (written as four broadcasts and three
+            ///    blends; LLVM lowers them to four `vmovq`, two `vpunpcklqdq` and a `vinserti128`, as the reference kernel's
+            ///    `_mm_set_epi64x` pairs come out too: `rows_iq1_s_asm` is the one that pins the shuffle-free form);
+            ///  - the +-1/8 shift of a block is one `madd` per token against `Iq1Blk::cd` and one `hadd` fold for all tokens
+            ///    (`iq1s_dsum`), where the reference kernel runs a scalar multiply-add chain per token and sub-block.
+            /// The sub-block loop has an opaque trip count: unrolled, LLVM hoists the decodes of the whole block ahead of the
+            /// math and spills them (see `rows_iq2_xxs_v2`).
+            #[target_feature(enable = $feat)]
+            pub(super) unsafe fn rows_iq1_s_v2<const T: usize>(w: &[u8], nr: usize, cols: usize, tp: &[Tok; MAX_T], out: *mut f32, os: usize) {
+                const NBC: usize = 16; // blocks prepared at once (4096 columns; longer rows go in chunks)
+                let grid = crate::iqgrid::IQ1S_GRID.as_ptr();
+                let (rb, nb) = (cols / 256 * 50, cols / 256);
+                let mut scr = std::mem::MaybeUninit::<[Iq1Blk; NBC]>::uninit();
+                let sp = scr.as_mut_ptr() as *mut Iq1Blk;
+                for r in 0..nr {
+                    let row = unsafe { w.as_ptr().add(r * rb) };
+                    let mut acc = [_mm256_setzero_ps(); T];
+                    let mut accd = _mm256_setzero_ps();
+                    let mut c0 = 0;
+                    while c0 < nb {
+                        let nbc = (nb - c0).min(NBC);
+                        unsafe { iq1s_prep(row.add(50 * c0), nbc, sp) };
+                        for i in 0..nbc {
+                            unsafe {
+                                let blk = c0 + i;
+                                let bp = sp.add(i);
+                                let (ix, ls) = ((&raw const (*bp).ix) as *const u16, (&raw const (*bp).ls) as *const u32);
+                                let xp: [*const i8; T] = std::array::from_fn(|j| tp[j].x.add(256 * blk));
+                                let mut tot = [_mm256_setzero_si256(); T];
+                                for g in 0..std::hint::black_box(8usize) {
+                                    let e = |l: usize| _mm256_set1_epi64x(*grid.add(*ix.add(4 * g + l) as usize) as i64);
+                                    let wv = _mm256_blend_epi32(_mm256_blend_epi32(e(0), e(1), 0xCC), _mm256_blend_epi32(e(2), e(3), 0xCC), 0xF0);
+                                    let aw = _mm256_abs_epi8(wv);
+                                    let lsv = _mm256_set1_epi32(*ls.add(g) as i32);
+                                    for j in 0..T {
+                                        let x = _mm256_sign_epi8(ld(xp[j].add(32 * g)), wv);
+                                        tot[j] = _mm256_add_epi32(tot[j], _mm256_madd_epi16(_mm256_maddubs_epi16(aw, x), lsv));
+                                    }
+                                }
+                                let dw = f16_ld(row.add(50 * blk));
+                                let mut sc = [0f32; 8];
+                                for j in 0..T {
+                                    sc[j] = dw * *tp[j].d.add(blk);
+                                    acc[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tot[j]), _mm256_set1_ps(sc[j]), acc[j]);
+                                }
+                                let dd = _mm256_setr_ps(sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], sc[6], sc[7]);
+                                accd = iq1s_shift(accd, dd, iq1s_dsum::<T>(tp, blk, _mm256_load_si256((&raw const (*bp).cd) as *const __m256i)));
+                            }
+                        }
+                        c0 += nbc;
+                    }
+                    let mut sd = [0f32; 8];
+                    unsafe { _mm256_storeu_ps(sd.as_mut_ptr(), accd) };
+                    for j in 0..T {
+                        unsafe { *out.add(j * os + r) = hsum(acc[j]) + sd[j] };
+                    }
+                }
+            }
+
+            /// IQ1_S for Haswell/Broadwell-class AVX2 CPUs (plain AVX2, no VNNI), 1 to 4 tokens: the arithmetic of
+            /// `rows_iq1_s_v2` (and so of `rows_iq1_s`, bit for bit) with the 256-weight main loop as one inline-asm block
+            /// per token count, every register named, so the compiler cannot reorder, hoist or spill anything in it. The
+            /// registers are fixed: ymm0..3 temporaries, ymm5..8 the token sums of the block, ymm12..15 the float
+            /// accumulators (plain locals bound to them by the operands), and 9 general registers at most. Per sub-block of
+            /// 32 weights `iq1s_dec!` is 13 instructions, each token adds 5 (`iq2x_tok!`); the epilogue per block and token is
+            /// the reference kernel's `float(sum) * (d * dx)` fused into the accumulator. The +-1/8 shift term, which has
+            /// no per-sub-block work in the asm, is added per block outside it (`iq1s_dsum`, `iq1s_shift`).
+            /// More than 4 tokens would not fit the token sums in the registers; those calls (only reachable by forcing the
+            /// mode) run `rows_iq1_s_v2`.
+            #[target_feature(enable = $feat)]
+            pub(super) unsafe fn rows_iq1_s_asm<const T: usize>(w: &[u8], nr: usize, cols: usize, tp: &[Tok; MAX_T], out: *mut f32, os: usize) {
+                if T > 4 {
+                    return unsafe { rows_iq1_s_v2::<T>(w, nr, cols, tp, out, os) };
+                }
+                const NBC: usize = 16; // blocks prepared at once (4096 columns; longer rows go in chunks)
+                let grid = crate::iqgrid::IQ1S_GRID.as_ptr();
+                let (rb, nb) = (cols / 256 * 50, cols / 256);
+                let mut scr = std::mem::MaybeUninit::<[Iq1Blk; NBC]>::uninit();
+                let sp = scr.as_mut_ptr() as *mut Iq1Blk;
+                for r in 0..nr {
+                    let row = unsafe { w.as_ptr().add(r * rb) };
+                    // plain locals, bound to ymm12..15 by the asm operands: nothing for the compiler to move through the stack
+                    let (mut a0, mut a1, mut a2, mut a3) = (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
+                    let mut accd = _mm256_setzero_ps();
+                    let mut c0 = 0;
+                    while c0 < nb {
+                        let nbc = (nb - c0).min(NBC);
+                        unsafe { iq1s_prep(row.add(50 * c0), nbc, sp) };
+                        for i in 0..nbc {
+                            unsafe {
+                                let blk = c0 + i;
+                                let sb = sp.add(i);
+                                let dw = f16_ld(row.add(50 * blk));
+                                let mut sc = [0f32; 4];
+                                let mut xs = [std::ptr::null::<i8>(); 4];
+                                for j in 0..T {
+                                    sc[j] = dw * *tp[j].d.add(blk);
+                                    xs[j] = tp[j].x.add(256 * blk);
+                                }
+                                let scp = sc.as_ptr();
+                                match T {
+                                    1 => {
+                                        asm!("vpxor ymm5, ymm5, ymm5\n", iq2x_block!(iq1s_g1), iq2x_ep!(5, 12, 0),
+                                            sb = in(reg) sb, grid = in(reg) grid, sc = in(reg) scp, x0 = in(reg) xs[0],
+                                            i0 = out(reg) _, i1 = out(reg) _,
+                                            inout("ymm12") a0,
+                                            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm5") _,
+                                            options(nostack, readonly));
+                                    }
+                                    2 => {
+                                        asm!("vpxor ymm5, ymm5, ymm5\n", "vpxor ymm6, ymm6, ymm6\n",
+                                            iq2x_block!(iq1s_g2), iq2x_ep!(5, 12, 0), iq2x_ep!(6, 13, 1),
+                                            sb = in(reg) sb, grid = in(reg) grid, sc = in(reg) scp,
+                                            x0 = in(reg) xs[0], x1 = in(reg) xs[1],
+                                            i0 = out(reg) _, i1 = out(reg) _,
+                                            inout("ymm12") a0, inout("ymm13") a1,
+                                            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm5") _, out("ymm6") _,
+                                            options(nostack, readonly));
+                                    }
+                                    3 => {
+                                        asm!("vpxor ymm5, ymm5, ymm5\n", "vpxor ymm6, ymm6, ymm6\n", "vpxor ymm7, ymm7, ymm7\n",
+                                            iq2x_block!(iq1s_g3), iq2x_ep!(5, 12, 0), iq2x_ep!(6, 13, 1), iq2x_ep!(7, 14, 2),
+                                            sb = in(reg) sb, grid = in(reg) grid, sc = in(reg) scp,
+                                            x0 = in(reg) xs[0], x1 = in(reg) xs[1], x2 = in(reg) xs[2],
+                                            i0 = out(reg) _, i1 = out(reg) _,
+                                            inout("ymm12") a0, inout("ymm13") a1, inout("ymm14") a2,
+                                            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
+                                            options(nostack, readonly));
+                                    }
+                                    _ => {
+                                        asm!("vpxor ymm5, ymm5, ymm5\n", "vpxor ymm6, ymm6, ymm6\n", "vpxor ymm7, ymm7, ymm7\n", "vpxor ymm8, ymm8, ymm8\n",
+                                            iq2x_block!(iq1s_g4), iq2x_ep!(5, 12, 0), iq2x_ep!(6, 13, 1), iq2x_ep!(7, 14, 2), iq2x_ep!(8, 15, 3),
+                                            sb = in(reg) sb, grid = in(reg) grid, sc = in(reg) scp,
+                                            x0 = in(reg) xs[0], x1 = in(reg) xs[1], x2 = in(reg) xs[2], x3 = in(reg) xs[3],
+                                            i0 = out(reg) _, i1 = out(reg) _,
+                                            inout("ymm12") a0, inout("ymm13") a1, inout("ymm14") a2, inout("ymm15") a3,
+                                            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm5") _, out("ymm6") _, out("ymm7") _, out("ymm8") _,
+                                            options(nostack, readonly));
+                                    }
+                                }
+                                // The scales are read back from memory: the asm clobbers 8 of the 16 ymm registers, the four
+                                // accumulators and `accd` live across it, and holding the scales there too would spill one.
+                                let s = |j: usize| std::ptr::read_volatile(scp.add(j));
+                                let dd = _mm256_setr_ps(s(0), s(1), s(2), s(3), 0.0, 0.0, 0.0, 0.0);
+                                accd = iq1s_shift(accd, dd, iq1s_dsum::<T>(tp, blk, _mm256_load_si256((&raw const (*sb).cd) as *const __m256i)));
+                            }
+                        }
+                        c0 += nbc;
+                    }
+                    let mut sd = [0f32; 8];
+                    unsafe {
+                        _mm256_storeu_ps(sd.as_mut_ptr(), accd);
+                        *out.add(r) = hsum(a0) + sd[0];
+                        if T > 1 {
+                            *out.add(os + r) = hsum(a1) + sd[1];
+                        }
+                        if T > 2 {
+                            *out.add(2 * os + r) = hsum(a2) + sd[2];
+                        }
+                        if T > 3 {
+                            *out.add(3 * os + r) = hsum(a3) + sd[3];
+                        }
+                    }
+                }
+            }
+
             /// IQ2_XS: 4 KB L1d grid + 1 KB L1d sign-byte mask table (eliminating 6 vector sign-expansion ops/sub-block)
             /// and 2-row register-blocked inner loop.
             #[target_feature(enable = $feat)]
@@ -2169,6 +2566,168 @@ pub mod tests {
         }
     }
 
+    /// Rows that run the whole IQ1_S code space through some sub-block: each of the 2048 codebook rows with each of the 16
+    /// (scale, shift sign) pairs, 512 sub-blocks per pair (so 1024 blocks cover everything once).
+    fn iq1s_exhaustive_rows(cols: usize, nr: usize, rng: &mut Rng) -> Vec<u8> {
+        let mut rows = rand_rows(GType::Iq1S, nr, cols, rng);
+        let mut sub = 0usize;
+        for blk in rows.chunks_exact_mut(50) {
+            for ib in 0..8 {
+                let pair = (sub / 512) % 16;
+                let mut qh = ((pair % 8) << 12 | (pair / 8) << 15) as u16;
+                for l in 0..4 {
+                    let idx = (4 * sub + l) % 2048;
+                    blk[2 + 4 * ib + l] = (idx & 255) as u8;
+                    qh |= ((idx >> 8) as u16) << (3 * l);
+                }
+                blk[34 + 2 * ib..36 + 2 * ib].copy_from_slice(&qh.to_le_bytes());
+                sub += 1;
+            }
+        }
+        rows
+    }
+
+    /// `iq1s_pick` is a pure function of (mode, ISA, token count): the pinned reference mode, the forced modes, and that
+    /// the asm kernel is never auto-picked for more than 4 tokens or off the plain AVX2 ISA.
+    #[test]
+    fn iq1s_kernel_choice() {
+        for t in 1..=MAX_T {
+            assert_eq!(iq1s_pick(1, Isa::Avx2, t), Iq1sPick::Reference);
+            assert_eq!(iq1s_pick(1, Isa::Vnni, t), Iq1sPick::Reference);
+            assert_eq!(iq1s_pick(2, Isa::Avx2, t), Iq1sPick::V2);
+            assert_eq!(iq1s_pick(3, Isa::Avx2, t), if t <= 4 { Iq1sPick::Asm } else { Iq1sPick::V2 });
+            assert_eq!(iq1s_pick(0, Isa::Vnni, t), Iq1sPick::V2);
+            assert_eq!(iq1s_pick(0, Isa::Vnni512, t), Iq1sPick::V2);
+            if t > 4 {
+                assert_eq!(iq1s_pick(0, Isa::Avx2, t), Iq1sPick::V2);
+            }
+        }
+    }
+
+    /// `iq1s_mode_from_env`: unset or unknown values give auto, the pin wins over the kernel name.
+    #[test]
+    fn iq1s_env_modes() {
+        assert_eq!(iq1s_mode_from_env(None, None), 0);
+        assert_eq!(iq1s_mode_from_env(Some("1"), None), 1);
+        assert_eq!(iq1s_mode_from_env(Some("0"), None), 0);
+        assert_eq!(iq1s_mode_from_env(Some(""), Some("asm")), 3);
+        assert_eq!(iq1s_mode_from_env(Some("1"), Some("asm")), 1);
+        for (name, mode) in [("auto", 0), ("ref", 1), ("old", 1), ("v2", 2), ("asm", 3), ("junk", 0)] {
+            assert_eq!(iq1s_mode_from_env(None, Some(name)), mode, "{name}");
+        }
+    }
+
+    /// The IQ1_S kernels `rows_iq1_s_v2` and `rows_iq1_s_asm` must reproduce the reference `rows_iq1_s` bit for bit (the
+    /// integer sums are the same, the float steps are the same operations in the same order): random rows, saturated and
+    /// zero codes, negative d, extreme activations, an all-zero token, every T, odd and even row counts, rows shorter than,
+    /// equal to and past one prep chunk (16 blocks), an output stride that is not the row count (the padding must stay
+    /// untouched), and in mode 0 the whole code space (the (2560, 104) case runs every codebook row with every scale and
+    /// shift sign once).
+    #[test]
+    fn iq1s_kernels_bit_identical_to_reference() {
+        let mut rng = Rng(0x1d15_0a1f_5eed_c0de);
+        for isa in simd_isas() {
+            for mode in 0..6 {
+                for &(cols, nr) in &[(2048usize, 8usize), (2560, 7), (768, 5), (1536, 6), (256, 1), (4096, 3), (4352, 2), (9472, 3), (2560, 104)] {
+                    let os = if cols == 1536 { nr + 3 } else { nr };
+                    let mut rows = if mode == 0 { iq1s_exhaustive_rows(cols, nr, &mut rng) } else { rand_rows(GType::Iq1S, nr, cols, &mut rng) };
+                    for blk in rows.chunks_exact_mut(50) {
+                        match mode {
+                            2 => blk[2..].fill(0xff),
+                            3 => blk[2..].fill(0),
+                            4 => blk[1] |= 0x80, // negative d
+                            5 => blk[34..].fill(0xff), // scale 7 and the negative shift everywhere
+                            _ => {}
+                        }
+                    }
+                    for t in 1..=MAX_T {
+                        let mut x: Vec<f32> = (0..t * cols).map(|_| rng.normal()).collect();
+                        match mode {
+                            2 => x.iter_mut().enumerate().for_each(|(i, v)| *v = [1.0, -1.0, 0.0][i % 3]),
+                            5 => x.iter_mut().enumerate().for_each(|(i, v)| *v = if i % 2 == 0 { 1e3 } else { -1e3 }), // q = +-127 everywhere
+                            _ => {}
+                        }
+                        if t > 1 {
+                            x[..cols].fill(0.0); // one all-zero token: d = 0
+                        }
+                        let act = QAct::new(&x, t, cols, &[GType::Iq1S]);
+                        let mut tp = [Tok { x: std::ptr::null(), o: std::ptr::null(), s: std::ptr::null(), d: std::ptr::null() }; MAX_T];
+                        for (j, p) in tp.iter_mut().enumerate().take(t) {
+                            *p = act.tok(j, GType::Iq1S);
+                        }
+                        let (mut a, mut b, mut c) = (vec![0f32; t * os], vec![0f32; t * os], vec![0f32; t * os]);
+                        macro_rules! all3 {
+                            ($m:ident, $n:literal) => { unsafe {
+                                $m::rows_iq1_s::<$n>(&rows, nr, cols, &tp, a.as_mut_ptr(), os);
+                                $m::rows_iq1_s_v2::<$n>(&rows, nr, cols, &tp, b.as_mut_ptr(), os);
+                                $m::rows_iq1_s_asm::<$n>(&rows, nr, cols, &tp, c.as_mut_ptr(), os);
+                            } };
+                        }
+                        macro_rules! by_t {
+                            ($m:ident) => { match t { 1 => all3!($m, 1), 2 => all3!($m, 2), 3 => all3!($m, 3), 4 => all3!($m, 4),
+                                5 => all3!($m, 5), 6 => all3!($m, 6), 7 => all3!($m, 7), _ => all3!($m, 8) } };
+                        }
+                        // the AVX2 kernels are built twice (with and without BMI2): `dot_rows` runs the BMI2 one where it is fast
+                        for bmi2 in [false, true] {
+                            if bmi2 && !(isa == Isa::Avx2 && fast_bmi2()) {
+                                continue;
+                            }
+                            match isa { Isa::Vnni => by_t!(vnni), Isa::Vnni512 => by_t!(vnni512), _ if bmi2 => by_t!(avx2_bmi2), _ => by_t!(avx2) }
+                            // the whole buffer: the stride padding is zero in all three unless a kernel wrote where it should not
+                            for i in 0..t * os {
+                                assert_eq!(a[i].to_bits(), b[i].to_bits(), "v2 {isa:?} bmi2 {bmi2} mode {mode} cols {cols} nr {nr} os {os} T {t} i {i}: {} vs {}", a[i], b[i]);
+                                assert_eq!(a[i].to_bits(), c[i].to_bits(), "asm {isa:?} bmi2 {bmi2} mode {mode} cols {cols} nr {nr} os {os} T {t} i {i}: {} vs {}", a[i], c[i]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every (codebook row, scale, shift sign) combination once, 1024 blocks, against the exact int8 scalar reference
+    /// (which dequantizes through `formats::dequant_row`, so it also checks the grid, scale and sign conventions of all
+    /// three kernels against the format reader).
+    #[test]
+    fn iq1s_exhaustive_codes_match_scalar() {
+        let mut rng = Rng(0x5eed_1a57_0f1e_1d5);
+        let (cols, nr) = (2560usize, 104usize);
+        let rows = iq1s_exhaustive_rows(cols, nr, &mut rng);
+        for t in [1usize, 2, 4, 5, 8] {
+            let x: Vec<f32> = (0..t * cols).map(|_| rng.normal()).collect();
+            let act = QAct::new(&x, t, cols, &[GType::Iq1S]);
+            let toks: Vec<usize> = (0..t).collect();
+            let mut sc = vec![0f32; t * nr];
+            dot_rows_scalar(GType::Iq1S, &rows, cols, &act, &toks, &mut sc, nr);
+            for isa in simd_isas() {
+                for mode in 1..=3u8 {
+                    // the dispatcher honours the mode argument only through the global, so build the call by hand
+                    let mut tp = [Tok { x: std::ptr::null(), o: std::ptr::null(), s: std::ptr::null(), d: std::ptr::null() }; MAX_T];
+                    for (j, p) in tp.iter_mut().enumerate().take(t) {
+                        *p = act.tok(j, GType::Iq1S);
+                    }
+                    let mut o = vec![0f32; t * nr];
+                    macro_rules! one {
+                        ($m:ident, $f:ident, $n:literal) => { unsafe { $m::$f::<$n>(&rows, nr, cols, &tp, o.as_mut_ptr(), nr) } };
+                    }
+                    macro_rules! by_t {
+                        ($m:ident, $f:ident) => { match t { 1 => one!($m, $f, 1), 2 => one!($m, $f, 2), 4 => one!($m, $f, 4), 5 => one!($m, $f, 5), _ => one!($m, $f, 8) } };
+                    }
+                    macro_rules! by_isa {
+                        ($f:ident) => { match isa { Isa::Vnni => by_t!(vnni, $f), Isa::Vnni512 => by_t!(vnni512, $f), _ => by_t!(avx2, $f) } };
+                    }
+                    match mode {
+                        1 => by_isa!(rows_iq1_s),
+                        2 => by_isa!(rows_iq1_s_v2),
+                        _ => by_isa!(rows_iq1_s_asm),
+                    }
+                    let e = rel(&o, &sc);
+                    assert!(e < 1e-6, "{isa:?} kernel {mode} T {t}: {e}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn quantize_simd_matches_scalar() {
         let mut rng = Rng(3);
@@ -2229,6 +2788,35 @@ pub mod tests {
         dot_rows_sel(ty, &rows, cols, &act, &[3, 1], &mut sel, 9);
         assert_eq!(&sel[..nr], &all[3 * nr..4 * nr]);
         assert_eq!(&sel[9..9 + nr], &all[nr..2 * nr]);
+    }
+
+    /// More selected tokens than a kernel takes (`MAX_T`: a batched decode step's expert hit by up to 32 tokens) run in tiles
+    /// of `MAX_T`: each token's outputs are the same bits as in a call of its own, for every type and instruction set, with
+    /// the tile edges at 8, 9, 16, 17 and 32 tokens and the selection out of order.
+    #[test]
+    fn tiles_beyond_max_t_are_bit_identical_to_single_calls() {
+        use GType::*;
+        let mut rng = Rng(23);
+        let (cols, nr, nt) = (2304usize, 6usize, 32usize);
+        for ty in [Q2_0, Q2K, Q3K, Iq3Xxs, Q8_0, Iq2Xxs, Iq1S, Iq2Xs, Iq2S, Ptq1_0] {
+            let rows = rand_rows(ty, nr, cols, &mut rng);
+            let x: Vec<f32> = (0..nt * cols).map(|_| rng.normal()).collect();
+            let act = QAct::new(&x, nt, cols, &[ty]);
+            for isa in simd_isas() {
+                for m in [MAX_T, MAX_T + 1, 2 * MAX_T, 2 * MAX_T + 1, nt] {
+                    // 5 is coprime to 32: m distinct tokens in a scrambled order
+                    let toks: Vec<usize> = (0..m).map(|j| (j * 5 + 3) % nt).collect();
+                    let mut got = vec![0f32; m * nr];
+                    dot_rows_isa(isa, ty, &rows, cols, &act, &toks, &mut got, nr);
+                    for (j, &t) in toks.iter().enumerate() {
+                        let mut one = vec![0f32; nr];
+                        dot_rows_isa(isa, ty, &rows, cols, &act, &[t], &mut one, nr);
+                        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<u32>>();
+                        assert_eq!(bits(&got[j * nr..(j + 1) * nr]), bits(&one), "{ty:?} {isa:?}: {m} tokens, token {t} (row {j}) differs from its single call");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

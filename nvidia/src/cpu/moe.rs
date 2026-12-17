@@ -10,8 +10,12 @@ use crate::numerics::silu;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
 
 pub const SWIGLU_LIMIT: f32 = 10.0;
-/// tokens per call (verify batch)
-pub const MAX_TOKENS: usize = 16;
+/// tokens per `CpuMoe::forward` call: a batched decode step (`handoff::MAX_BATCH`). The row kernels take `qdot::MAX_T` tokens at
+/// a time and `dot_rows_sel` tiles a larger call, so an expert that more tokens picked is still one pass over its weights
+/// (the tiles reread the row slab from L2, not DRAM) and every token's dot is the same as in a call of one.
+pub const MAX_TOKENS: usize = 32;
+/// tokens per prefill window (`prefill_moe`) and per T16 call (the t16k kernels' limit); a T16 `forward` takes at most this
+pub const PREFILL_WINDOW: usize = 16;
 const RU: usize = 64; // gate/up rows per work unit (4 units per 256-block of h)
 // down rows per work unit: dim / RD units go to the pool's workers (dim 5120: 160 units of 32 rows). With 64 rows there
 // were 80 units, which 18 workers share in 5 rounds, the last with 8 of them busy (an 11% tail); 160 units are 9 rounds,
@@ -198,6 +202,7 @@ impl CpuMoe {
         if ex.is_empty() {
             return;
         }
+        assert!(t <= PREFILL_WINDOW || crate::t16::k2(ex[0].gu).is_none(), "T16 experts take at most {PREFILL_WINDOW} tokens per call, got {t}");
         let inter = ex[0].inter(dim);
         assert!(inter % QK == 0 && dim % RD == 0);
         let ne = ex.len();
@@ -264,13 +269,13 @@ impl CpuMoe {
         }
         let toks: Vec<Vec<usize>> = (0..ne).map(|e| (0..t).filter(|&j| w[e * t + j] != 0.0).collect()).collect();
         let s = &mut self.t16;
-        let slots = ne * MAX_TOKENS;
+        let slots = ne * PREFILL_WINDOW;
         for v in [&mut s.ag, &mut s.au, &mut s.ad] {
             v.resize_with(slots, Default::default);
         }
         for (e, tk) in toks.iter().enumerate() {
             for j in 0..tk.len() {
-                let i = e * MAX_TOKENS + j;
+                let i = e * PREFILL_WINDOW + j;
                 for (a, k) in [(&mut s.ag[i], dim), (&mut s.au[i], dim), (&mut s.ad[i], inter)] {
                     a.x4.resize(k / 2, 0);
                     a.x8.resize(k / 2, 0);
@@ -327,7 +332,7 @@ impl CpuMoe {
                 }
                 let ((e, j), gr) = (units[i / groups], i % groups);
                 let (k2, xr) = (crate::t16::k2(ex[e].gu).unwrap(), &x[toks[e][j] * dim..(toks[e][j] + 1) * dim]);
-                let si = e * MAX_TOKENS + j;
+                let si = e * PREFILL_WINDOW + j;
                 prep_group(xr, scales(ex[e].gate, k2, dim, inter).0, gr, &mut *ag.0.add(si));
                 prep_group(xr, scales(ex[e].up, k2, dim, inter).0, gr, &mut *au.0.add(si));
             }
@@ -348,10 +353,10 @@ impl CpuMoe {
                 let (k2, k2d) = (crate::t16::k2(ex[e].gu).unwrap(), crate::t16::k2(ex[e].dn).unwrap());
                 // all of the expert's tokens per call: each tile decoded once per up to 8 tokens
                 let nt = tk.len();
-                let si = |j: usize| e * MAX_TOKENS + j.min(nt - 1);
+                let si = |j: usize| e * PREFILL_WINDOW + j.min(nt - 1);
                 for (acts, outs, mat) in [(ag, gb, ex[e].gate), (au, ub, ex[e].up)] {
-                    let a: [&super::t16k::Act; MAX_TOKENS] = std::array::from_fn(|j| &*acts.0.add(si(j)));
-                    let mut o: [&mut [f32]; MAX_TOKENS] =
+                    let a: [&super::t16k::Act; PREFILL_WINDOW] = std::array::from_fn(|j| &*acts.0.add(si(j)));
+                    let mut o: [&mut [f32]; PREFILL_WINDOW] =
                         std::array::from_fn(|j| if j < nt { &mut (&mut *outs.0.add(si(j)))[16 * c0..] } else { Default::default() });
                     gemv_multi(mat, k2, dim, inter, &a[..nt], c0, c0 + wc, &mut o[..nt]);
                 }
@@ -360,7 +365,7 @@ impl CpuMoe {
                 if cnt[e * nb + b].fetch_add(wc as u32, AcqRel) == 16 - wc as u32 {
                     let (svg, svu) = (scales(ex[e].gate, k2, dim, inter).1, scales(ex[e].up, k2, dim, inter).1);
                     for (j, &tok) in tk.iter().enumerate() {
-                        let si = e * MAX_TOKENS + j;
+                        let si = e * PREFILL_WINDOW + j;
                         let (g, u, h) = (&mut *gb.0.add(si), &mut *ub.0.add(si), &mut *hb.0.add(si));
                         for o in [256 * b, 256 * b + 128] {
                             post_block(&mut g[o..], svg, o);
@@ -384,7 +389,7 @@ impl CpuMoe {
             // input groups (h blocks) in order as they become ready, so it overlaps the end of gate / up; every gate / up
             // unit is claimed before any down unit, so a down unit only waits on blocks in progress
             let rdy = |e: usize, b: usize| ready[e * nb + b].load(Acquire) == 1;
-            let mut ys = [[0f32; 128]; MAX_TOKENS];
+            let mut ys = [[0f32; 128]; PREFILL_WINDOW];
             loop {
                 let i = next[2].0.fetch_add(1, Relaxed);
                 if i >= dim / 128 {
@@ -397,9 +402,9 @@ impl CpuMoe {
                     if nt == 0 {
                         continue;
                     }
-                    let a: [&super::t16k::Act; MAX_TOKENS] = std::array::from_fn(|j| &*ad.0.add(e * MAX_TOKENS + j.min(nt - 1)));
+                    let a: [&super::t16k::Act; PREFILL_WINDOW] = std::array::from_fn(|j| &*ad.0.add(e * PREFILL_WINDOW + j.min(nt - 1)));
                     {
-                        let mut o: [&mut [f32]; MAX_TOKENS] = std::array::from_fn(|_| Default::default());
+                        let mut o: [&mut [f32]; PREFILL_WINDOW] = std::array::from_fn(|_| Default::default());
                         for (oj, y) in o.iter_mut().zip(ys.iter_mut()).take(nt) {
                             *oj = &mut y[..];
                         }
@@ -752,7 +757,7 @@ mod tests {
         let exs = experts(&mut rng);
         let ew: Vec<ExpertW> = exs.iter().map(|e| e.w()).collect();
         let mut moe = CpuMoe::new(Pool::new(&[0, 1, 2, 3, 4, 5], Duration::from_millis(1)));
-        for t in [1usize, 4, 11] {
+        for t in [1usize, 4, 11, MAX_TOKENS] {
             let x: Vec<f32> = (0..t * DIM).map(|_| rng.normal()).collect();
             // sparse routing: some tokens skip some experts
             let w: Vec<f32> = (0..ew.len() * t)
@@ -779,6 +784,35 @@ mod tests {
                 moe.forward(&ew, DIM, &x, t, &w, &mut got);
                 let err = rel(&got, &want);
                 assert!(err < 1e-5, "T {t}: pooled vs single {err}");
+            }
+        }
+    }
+
+    /// A batched decode step's call (up to `MAX_TOKENS` rows, which `dot_rows_sel` runs in tiles of `qdot::MAX_T` per expert):
+    /// row j is bit-identical to token j alone, with an expert every token picked (4 tiles at 32 rows), experts a few
+    /// tokens picked, and tile edges at 8, 9, 16 and 17 rows.
+    #[test]
+    fn batch_rows_are_bit_identical_to_single_token_calls() {
+        let mut rng = Rng(11);
+        let exs = experts(&mut rng);
+        let ew: Vec<ExpertW> = exs.iter().map(|e| e.w()).collect();
+        let mut moe = CpuMoe::new(Pool::new(&[0, 1, 2, 3, 4, 5], Duration::from_millis(1)));
+        for t in [8usize, 9, 16, 17, MAX_TOKENS] {
+            let x: Vec<f32> = (0..t * DIM).map(|_| rng.normal()).collect();
+            // expert 0: every token; expert e > 0: the tokens j with (j + e) % 3 == 0, a third of them
+            let w: Vec<f32> = (0..ew.len() * t)
+                .map(|i| {
+                    let (e, j) = (i / t, i % t);
+                    if e == 0 || (j + e) % 3 == 0 { 0.1 + rng.f32() } else { 0.0 }
+                })
+                .collect();
+            let mut got = vec![0f32; t * DIM];
+            moe.forward(&ew, DIM, &x, t, &w, &mut got);
+            for j in 0..t {
+                let wj: Vec<f32> = (0..ew.len()).map(|e| w[e * t + j]).collect();
+                let mut one = vec![0f32; DIM];
+                moe.forward(&ew, DIM, &x[j * DIM..(j + 1) * DIM], 1, &wj, &mut one);
+                assert!(one.iter().zip(&got[j * DIM..(j + 1) * DIM]).all(|(a, b)| a.to_bits() == b.to_bits()), "t {t}: row {j} differs from its one-token call");
             }
         }
     }

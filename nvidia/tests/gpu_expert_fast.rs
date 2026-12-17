@@ -322,3 +322,56 @@ fn moe_fast_iq_matches_cpu() {
         assert!(ee < 1e-3, "moe_*_fast semantics with IQ types");
     }
 }
+
+/// A batched decode step's tokens (up to `MAX_BATCH`) go through `run_device_fast` in tiles of 8: row j is the same bits as
+/// token j run alone, with an expert every token picked (it is in every tile) and the tile edges at 8, 9, 16, 17 and 32 tokens.
+#[test]
+fn moe_fast_batch_rows_are_bit_identical_to_single_token() {
+    let max_batch = dsx::handoff::MAX_BATCH;
+    let g = Gpu::new(0).unwrap();
+    let mut seed = 0x7b3d_91c5_0e24_a6f1u64;
+    let c = ExpCfg { n_layers: 2, n_experts: 14, inter: 2304, dim: 5120, lim: 10.0, rot: 0 };
+    let kinds = [(GType::Iq1S, GType::Q2K), (GType::Iq2S, GType::Iq3Xxs), (GType::Iq2Xxs, GType::Iq2S), (GType::Iq2Xs, GType::Iq2Xs), (GType::Q2_0, GType::Q3K)];
+    let mats: Vec<(GType, GType, Vec<u8>, Vec<u8>, Vec<u8>)> = (0..14)
+        .map(|e| {
+            let (gu, dn) = kinds[e % kinds.len()];
+            (gu, dn, random_rows(gu, c.inter, c.dim, &mut seed), random_rows(gu, c.inter, c.dim, &mut seed), random_rows(dn, c.dim, c.inter, &mut seed))
+        })
+        .collect();
+    let items: Vec<((usize, usize), RawExpert)> =
+        mats.iter().enumerate().map(|(e, m)| ((1, e), RawExpert { gate: &m.2, up: &m.3, down: &m.4, gu: m.0, dn: m.1 })).collect();
+    let mut store = GpuExperts::build(&g, c, &items, true).unwrap();
+    // the staging buffers start at 8 rows (a single-stream engine never needs more); the batch engine grows them
+    store.reserve_rows(&g, max_batch).unwrap();
+    let k = 6;
+    for t in [8usize, 9, 16, 17, max_batch] {
+        // expert 0 is every token's first pick; the others differ per token
+        let mut sel = vec![0i32; t * k];
+        for tt in 0..t {
+            let mut picked = vec![0i32];
+            while picked.len() < k {
+                let e = 1 + (rng(&mut seed) % 13) as i32;
+                if !picked.contains(&e) {
+                    picked.push(e);
+                }
+            }
+            sel[tt * k..(tt + 1) * k].copy_from_slice(&picked);
+        }
+        let wts: Vec<f32> = (0..t * k).map(|_| 0.05 + (rng(&mut seed) % 100) as f32 * 0.003).collect();
+        let x: Vec<f32> = random_x(t * c.dim, 1.0, &mut seed);
+        g.htod_sync(store.sel.ptr, &sel).unwrap();
+        g.htod_sync(store.wts.ptr, &wts).unwrap();
+        g.htod_sync(store.x.ptr, &x).unwrap();
+        store.run_device_fast(&g, 1, store.sel.ptr, store.wts.ptr, k, t, store.x.ptr, store.out.ptr).unwrap();
+        let batch: Vec<f32> = g.download(store.out.ptr, t * c.dim).unwrap();
+        for tt in 0..t {
+            g.htod_sync(store.sel.ptr, &sel[tt * k..(tt + 1) * k]).unwrap();
+            g.htod_sync(store.wts.ptr, &wts[tt * k..(tt + 1) * k]).unwrap();
+            g.htod_sync(store.x.ptr, &x[tt * c.dim..(tt + 1) * c.dim]).unwrap();
+            store.run_device_fast(&g, 1, store.sel.ptr, store.wts.ptr, k, 1, store.x.ptr, store.out.ptr).unwrap();
+            let one: Vec<f32> = g.download(store.out.ptr, c.dim).unwrap();
+            let same = one.iter().zip(&batch[tt * c.dim..(tt + 1) * c.dim]).all(|(a, b)| a.to_bits() == b.to_bits());
+            assert!(same, "T={t}: row {tt} differs from the same token run alone");
+        }
+    }
+}
