@@ -21,6 +21,7 @@ On other architectures the kernels exist as `__trap()` stubs and the host only s
 | `expert_fast` int8 MMA (`imma8816`) | `nvidia/src/kernels/sm75.cuh`, `expert_fast.cuh` | Routed-expert GEMV on Turing's native int8 MMA |
 | `gemv_q5g4`, `gemv_q5s8` (+ `_1`, `_1_col` forms), `gemv_q6g4_1_col` | `dsx.cu` | Q5_K and Q6_K dense GEMVs for 1 and multiple tokens (upstream had the base `q5p` and `q6p` plane kernels) |
 | `iq2xxs_gemm_hmma75_t16`, `_t32`, `_t64` | `turing_custom.cuh`, `nvidia/src/gpumodel/prefill.rs` | Fused IQ2_XXS prefill expert GEMM on f16 `m16n8k8` HMMA: it reads the raw GGUF bytes, so the f16 expansion (`dequant_f16_iq8`) and cuBLAS are skipped for experts with up to 256 tokens (`DSX_PREFILL_HMMA=0` opts out) |
+| `iq1s_gemm_hmma75_t16`, `_t32`, `_t64` | `turing_custom.cuh`, `nvidia/src/gpumodel/prefill.rs` | The same fused prefill GEMM for IQ1_S experts (Maya-XS), the same tiles and `DSX_PREFILL_HMMA` guard: the 8 KB nibble codebook sits in shared memory and each pair of weights is one `PRMT`, one `HSUB2` and one `HFMA2`, `fma(g, d (2s + 1), +-d (2s + 1) / 8)`, within one f16 ulp of the dequantized value. **Not yet run on a GPU** (checked in host emulation and clang CUDA only), so treat it as unvalidated until `test_iq1s_gemm_hmma75_accuracy_edges_and_speed` passes on the box |
 | `q8a_dot` (the `gemv_q8r*` family) | `dsx.cu` | Coalesced Q8_0 dot: a warp walks 128-element segments with fully coalesced weight and activation loads (452 to 543 GB/s across shapes, about 88% of the 616 GB/s GDDR6 peak at best; on 5120 x 5120 it reads 486 GB/s against 455 GB/s for the old kernel, +7%) |
 | `argmax_f32`, `hc_add_post_rows` | `dsx.cu` | Device-side greedy argmax for decode (`step_argmax`, 8-byte readback) and a row-batched hyper-connection post-add for continuous batching |
 
@@ -36,6 +37,10 @@ On other architectures the kernels exist as `__trap()` stubs and the host only s
   `DSX_POOL_SMT=1` also runs a worker on the SMT sibling of each pool core (36 workers on the 20C/40T Xeon), and `DSX_POOL_JOIN=1` lets the calling thread run expert work when it is pinned alone outside the pool.
 - `rows_iq2_xxs_asm` in `qdot.rs`: a spill-free inline-asm IQ2_XXS kernel for Haswell and Broadwell AVX2 CPUs, 1 to 4 tokens, bit-exact against the default kernel.
   In the `cpubench` pool test (T = 1, reading from RAM) 36 threads read 36.5 GB/s, against 29.5 GB/s with the previous kernel.
+- `rows_iq1_s_asm` and `rows_iq1_s_v2` in `qdot.rs` (IQ1_S, the Maya-XS expert format): an inline-asm kernel for Haswell and Broadwell AVX2 CPUs (1 to 4 tokens) and an intrinsics kernel for 1 to 8 tokens (every other case).
+  Both decode the 8 sub-blocks of a 256-weight block at once in ymm (indices, scales, shift signs) and add the +-1/8 shift term with one `madd` per token instead of a scalar loop, so each 32 weights cost 13 decode instructions plus 5 per token in the asm block, which touches no stack (the block loop around it still reloads a few loop variables per 256 weights).
+  They are bit-identical to the reference kernel `rows_iq1_s` in the unit tests (run under x86 emulation, so no speed was measured there); `cpubench ab iq1s` is the interleaved speed A/B.
+  `DSX_IQ1S_REF=1` pins the reference kernel, `DSX_CPU_IQ1S=auto|ref|v2|asm` picks any of them.
 
 ### Hybrid Dense-TP2 (`DSX_DENSE_TP2=1`)
 
