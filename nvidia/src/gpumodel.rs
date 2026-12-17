@@ -247,6 +247,11 @@ pub struct GpuModel<'m> {
     /// Turing sm_75: m8n8k16 INT8 tensor-core Q8_0 GEMM for 2 <= T <= 8 (DSX_IMMA_Q8=0 disables; DSX_IMMA_Q8_T1=1 also enables T=1)
     imma_q8: bool,
     imma_q8_t1: bool,
+    /// Turing sm_75: the batched decode step's Q6-plane GEMVs of at least this many rows are one fused f16 tensor-core GEMM
+    /// (`gemv_q6k_hmma`; `q6k_hmma_min_m`: DSX_Q6K_HMMA / DSX_Q6K_HMMA_MIN_M), usize::MAX = never
+    q6k_min_m: usize,
+    /// DSX_Q6K_HMMA_BN=16|32|64: rows per block of that GEMM, instead of the host's pick by row count
+    q6k_bn: Option<usize>,
     post_attn_done: bool,
     post_ffn_done: bool,
     warned_nan: bool,
@@ -486,7 +491,40 @@ pub const KERNELS: &[&str] = &[
     "gemv_q5g4", "gemv_q5g4_1", "gemv_q5s8", "gemv_q5s8_1",
     "gemv_q8r1_col", "gemv_q6g4_1_col", "gemv_q5g4_1_col", "tp2_publish", "tp2_fetch", "add_inplace_vol",
     "hc_add_post_rows", "argmax_f32",
+    "q6k_act_f16_75", "q6k_gemm_hmma75_m16_r64", "q6k_gemm_hmma75_m16_r32", "q6k_gemm_hmma75_m16_r16", "q6k_gemm_hmma75_m32_r64", "q6k_gemm_hmma75_m32_r32", "q6k_gemm_hmma75_m32_r16",
 ];
+
+/// bytes of `actq`, the dense GEMVs' activation scratch (the INT8 path's int8 rows in its first 512 KB and f32 scales after them, the fused
+/// Q6 GEMM's f16 rows and f32 scales: `q6k_x16_bytes`)
+const ACTQ_BYTES: usize = 8 * 32768 * 4;
+
+/// the most tokens the fused Q6 GEMM takes (4 token tiles of 8 in `q6k_gemm_hmma75_m32_*`): more rows run on the old kernels
+const Q6K_MAX_T: usize = 32;
+
+/// the widest activation row a Q6-plane GEMV reads (q_a / kv / head: dim, q_b: q_lora, o_a: n_heads * head_dim, o_b: o_groups * o_lora, sh_down: inter)
+fn q6k_xcols(c: &crate::model::Config) -> usize {
+    c.dim.max(c.q_lora).max(c.n_heads * c.head_dim).max(c.o_groups * c.o_lora).max(c.inter)
+}
+
+/// `actq` bytes the fused Q6 GEMM needs for a batched step of `rows` streams: the f16 rows and the f32 scales after them (`q6k_act_f16_75`)
+pub(crate) fn q6k_x16_bytes(c: &crate::model::Config, rows: usize) -> usize {
+    rows * (2 * q6k_xcols(c) + 4)
+}
+
+/// Batched-step rows from which a Q6-plane GEMV runs as one fused f16 tensor-core GEMM (`q6k_gemm_hmma75_*`) instead of tiles of `MAXT` rows of
+/// `gemv_q6g4` / `gemv_q6s8` (usize::MAX = never). DSX_Q6K_HMMA=0 (or off / false) turns it off; unset 4; =1 from 2 rows; DSX_Q6K_HMMA_MIN_M=n from n rows
+/// (a row of a step is bit-identical in any step of at least that many rows; below it the old kernels run, and B = 1 always does).
+fn q6k_hmma_min_m() -> usize {
+    static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        let n = std::env::var("DSX_Q6K_HMMA_MIN_M").ok().and_then(|v| v.parse::<usize>().ok());
+        match std::env::var("DSX_Q6K_HMMA").as_deref() {
+            Ok("0" | "off" | "false") => usize::MAX,
+            Ok("1") => n.unwrap_or(2),
+            _ => n.unwrap_or(4),
+        }
+    })
+}
 
 fn f32buf(g: &Gpu, v: &[f32]) -> Result<Buf> {
     g.upload(v)
@@ -525,6 +563,10 @@ impl<'m> GpuModel<'m> {
         if g.arch == 75 {
             g.bind();
             let _ = g.set_smem_carveout(k["sparse_attn_tile75"], 100);
+            // 3 blocks of up to 19.5 KB static smem per SM need the 64 KB carve-out (ptxas: 0 spills at 72..140 registers)
+            for n in ["q6k_gemm_hmma75_m16_r64", "q6k_gemm_hmma75_m16_r32", "q6k_gemm_hmma75_m16_r16", "q6k_gemm_hmma75_m32_r64", "q6k_gemm_hmma75_m32_r32", "q6k_gemm_hmma75_m32_r16"] {
+                let _ = g.set_smem_carveout(k[n], 100);
+            }
         }
         prefill::load_optional_kernels(&g, &mut k)?;
         let c = &m.cfg;
@@ -675,7 +717,7 @@ impl<'m> GpuModel<'m> {
             comp_idx: g.alloc_zeroed(4 * c.idx_topk)?,
             logits: fz(c.vocab)?,
             lat: fz(c.head_dim)?,
-            actq: fz(8 * 32768)?,
+            actq: g.alloc_zeroed(ACTQ_BYTES)?,
             out0: fz(crate::handoff::MAXT * c.dim)?, // [t][dim]: verify passes run up to MAXT tokens (`reserve_batch_rows` grows it)
             tokp: g.alloc_zeroed(4 * 256)?,
             tokp_host: crate::gpu::HostBuf::new(1 << 20)?,
@@ -716,6 +758,8 @@ impl<'m> GpuModel<'m> {
             attn_tile75: g.arch == 75 && std::env::var("DSX_ATTN_TILE75").map_or(true, |v| v != "0"),
             imma_q8: g.arch == 75 && std::env::var("DSX_IMMA_Q8").map_or(true, |v| v != "0"),
             imma_q8_t1: g.arch == 75 && std::env::var("DSX_IMMA_Q8_T1").is_ok_and(|v| v == "1"),
+            q6k_min_m: if g.arch == 75 { q6k_hmma_min_m() } else { usize::MAX },
+            q6k_bn: std::env::var("DSX_Q6K_HMMA_BN").ok().and_then(|v| v.parse().ok()).filter(|b| [16, 32, 64].contains(b)),
             post_attn_done: false,
             post_ffn_done: false,
             warned_nan: false,
@@ -1522,15 +1566,15 @@ impl<'m> GpuModel<'m> {
                 let ((gw, gs, _), (uw, us, _)) = (l.sh_gate.ptrs(0), l.sh_up.ptrs(0));
                 self.g.launch(self.k["gemv_q8r_gu"], ((inter as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(gw), Arg::P(gs), Arg::P(uw), Arg::P(us), Arg::P(x), Arg::P(hm), Arg::I(inter as i32), Arg::I(l.sh_gate.cols as i32), Arg::F(c.swiglu_limit)])?;
             } else {
-                self.gemv_t(&l.sh_gate, x, g_ptr, t)?;
-                self.gemv_t(&l.sh_up, x, u_ptr, t)?;
+                self.gemv_t_step(&l.sh_gate, x, g_ptr, t, rows.is_some())?;
+                self.gemv_t_step(&l.sh_up, x, u_ptr, t, rows.is_some())?;
                 if let Some(lo) = &lora {
                     self.lora_add(&lo.w1, x, d, false, g_ptr, inter, t, looped::Z_W1, lo.scale)?;
                     self.lora_add(&lo.w3, x, d, false, u_ptr, inter, t, looped::Z_W3, lo.scale)?;
                 }
                 self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
             }
-            self.gemv_t(&self.layers[li].sh_down, hm, a, t)?;
+            self.gemv_t_step(&self.layers[li].sh_down, hm, a, t, rows.is_some())?;
             if let Some(lo) = &lora {
                 self.lora_add(&lo.w2, hm, inter, false, a, d, t, looped::Z_W2, lo.scale)?;
             }
@@ -2121,6 +2165,59 @@ impl<'m> GpuModel<'m> {
         self.gemv_rows_t(w, 0, w.rows, x, y, t)
     }
 
+    /// `gemv_t_b` when `batched` (the rows of a batched decode step), else `gemv_t` (B = 1, verify passes)
+    fn gemv_t_step(&self, w: &DMat, x: u64, y: u64, t: usize, batched: bool) -> Result<()> {
+        if batched { self.gemv_t_b(w, x, y, t) } else { self.gemv_t(w, x, y, t) }
+    }
+
+    /// `gemv_t` for the rows of a batched decode step: a Q6-plane matrix runs as one fused f16 tensor-core GEMM when `gemv_q6k_hmma`
+    /// takes it, anything else (and every B = 1 or verify call, which keep `gemv_t`) as before
+    fn gemv_t_b(&self, w: &DMat, x: u64, y: u64, t: usize) -> Result<()> {
+        if w.q6.is_some() && w.ty != GType::Q5K && self.gemv_q6k_hmma(&w.planes(0).0, w.rows, w.cols, x, w.cols, y, w.rows, t, w.rows, 0)? {
+            return Ok(());
+        }
+        self.gemv_t(w, x, y, t)
+    }
+
+    /// y[t][ldy] = the Q6 planes `p` = [lo, hi, sc, d] (`rows` x `k`) times x[t][ldx] f32, the `t` rows of a batched decode step, as one fused
+    /// f16 tensor-core GEMM (`q6k_gemm_hmma75_*`, turing_custom.cuh): every weight is read once for all `t` rows, where `gemv_q6g4` /
+    /// `gemv_q6s8` read the matrix once per tile of MAXT rows. Row r reads x + (r / rpg) * xgs (o_a's groups; a plain GEMV: rpg = rows,
+    /// xgs = 0). Returns false, having launched nothing, when it does not apply (not sm_75 or switched off, fewer than `q6k_min_m` rows, a
+    /// shape or scratch the kernel does not take): the caller runs the old kernels. A row's bits are the same in any batch of at least
+    /// `q6k_min_m` rows (the K order depends on the matrix, not on `t`), and differ from the old kernels' by the f16 rounding of x
+    /// (nrms ~3e-4 per GEMM in host emulation; `test_q6k_gemm_hmma75_accuracy_and_edges` measures it on the GPU).
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_q6k_hmma(&self, p: &[u64; 4], rows: usize, k: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize, rpg: usize, xgs: usize) -> Result<bool> {
+        if t < self.q6k_min_m || t > Q6K_MAX_T || rows == 0 || k % 256 != 0 || ldx % 8 != 0 || xgs % 8 != 0 || t * (2 * ldx + 4) > self.actq.bytes {
+            return Ok(false);
+        }
+        // rows per block: one x slice per block (rpg % bn == 0, or a single group), and enough blocks to fill the SMs
+        let auto = if rows >= 8192 { 64 } else if rows >= 2048 { 32 } else { 16 };
+        let Some(bn) = [self.q6k_bn.unwrap_or(auto), 32, 16].into_iter().find(|&b| rpg >= rows || rpg % b == 0) else { return Ok(false) };
+        let kn = match (t <= 16, bn) {
+            (true, 64) => "q6k_gemm_hmma75_m16_r64",
+            (true, 32) => "q6k_gemm_hmma75_m16_r32",
+            (true, _) => "q6k_gemm_hmma75_m16_r16",
+            (false, 64) => "q6k_gemm_hmma75_m32_r64",
+            (false, 32) => "q6k_gemm_hmma75_m32_r32",
+            (false, _) => "q6k_gemm_hmma75_m32_r16",
+        };
+        let [lo, hi, sc, d] = *p;
+        let x16 = self.actq.ptr; // [t][ldx] f16 rows, then the t f32 inverse scales
+        self.g.launch(self.k["q6k_act_f16_75"], (t as u32, 1, 1), 256, 0, &[Arg::P(x), Arg::P(x16), Arg::I(ldx as i32)])?;
+        self.g.launch(
+            self.k[kn],
+            ((rows as u32).div_ceil(bn as u32), 1, 1),
+            128,
+            0,
+            &[
+                Arg::P(lo), Arg::P(x16), Arg::P(x16 + (t * ldx * 2) as u64), Arg::P(y), Arg::I(rows as i32), Arg::I(k as i32), Arg::I(t as i32), Arg::I(ldx as i32), Arg::I(ldy as i32),
+                Arg::P(hi), Arg::P(sc), Arg::P(d), Arg::I(rpg as i32), Arg::I(xgs as i32),
+            ],
+        )?;
+        Ok(true)
+    }
+
     /// seconds the CPU expert worker has spent computing (0 without a worker)
     pub fn cpu_busy_s(&self) -> f64 {
         self.worker.as_ref().map_or(0.0, |w| w.busy_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9)
@@ -2189,6 +2286,13 @@ impl<'m> GpuModel<'m> {
         let (dim, inter) = (self.m.cfg.dim, self.m.cfg.inter);
         self.g.bind();
         self.out0 = self.g.alloc_zeroed(rows * dim * 4)?;
+        // the fused Q6 GEMM's f16 activation rows (`gemv_q6k_hmma`) when the widest activation row of a step of `rows` streams does not fit
+        // `actq` (Maya: 32768 wide, from 16 rows); only when that GEMM can run, so DSX_Q6K_HMMA=0 allocates what it always did.
+        // BatchScratch::reserve_bytes counts the growth.
+        let x16 = q6k_x16_bytes(&self.m.cfg, rows);
+        if self.q6k_min_m <= rows && x16 > self.actq.bytes {
+            self.actq = self.g.alloc_zeroed(x16)?;
+        }
         if 3 * rows * inter * 4 > self.tmp.bytes {
             self.tmp = self.g.alloc_zeroed(3 * rows * inter * 4)?;
         }

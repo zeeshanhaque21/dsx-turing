@@ -7,6 +7,8 @@
 //!   5. iq2xxs_gemm_hmma75_{t16,t32,t64} (fused IQ2_XXS prefill GEMM on f16 tensor cores) vs an exact CPU decode and vs
 //!      dequant_f16_iq8 + cuBLAS: both weight layouts, misaligned weights, M and N tails, padded ldy, determinism, speed
 //!   6. iq1s_gemm_hmma75_{t16,t32,t64}: the same checks for the fused IQ1_S GEMM (the same test body, a different format)
+//!   7. q6k_gemm_hmma75_{m16,m32}_{r64,r32,r16} + q6k_act_f16_75 (fused Q6-plane GEMM of the batched decode step) vs an exact CPU decode and vs
+//!      gemv_q6g4 / gemv_q6s8 in tiles of 8 tokens: the model's matrix shapes, M = 1 .. 32, outlier / huge / tiny activations, odd N, speed
 //!
 //! Run on a Turing (sm_75) GPU, e.g. the second GPU of a 2x RTX 2080 Ti box:
 //!   CUDA_VISIBLE_DEVICES=1 cargo test --release -p dsx --features cuda --test gpu_turing_custom -- --nocapture
@@ -998,4 +1000,380 @@ fn hmma_accuracy_edges_and_speed(f: &HmmaFmt) {
         }
     }
     assert!(fused_wins, "{} is slower than dequant_f16_iq8 + cuBLAS at a token count <= 64", f.name);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// 7. q6k_gemm_hmma75_{m16,m32}_{r64,r32,r16} + q6k_act_f16_75: the fused Q6-plane GEMM of the batched decode step (turing_custom.cuh) on the real
+//    model's matrix shapes, against an exact CPU decode (f64) and against gemv_q6g4 / gemv_q6s8 in tiles of 8 tokens (the kernels it replaces)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// random Q6 planes: every byte pattern is a valid code stream (lo nibbles k / 2 bytes, hi 2-bit codes k / 4, int8 sub-scales k / 16, f16 d k / 256)
+struct Q6Host {
+    lo: Vec<u8>,
+    hi: Vec<u8>,
+    sc: Vec<i8>,
+    d: Vec<u16>,
+}
+struct Q6Dev {
+    lo: Buf,
+    hi: Buf,
+    sc: Buf,
+    d: Buf,
+}
+
+fn rand_bytes(rng: &mut Rng, n: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(n + 8);
+    while v.len() < n {
+        v.extend_from_slice(&rng.next().to_le_bytes());
+    }
+    v.truncate(n);
+    v
+}
+
+fn q6_planes(rng: &mut Rng, rows: usize, k: usize) -> Q6Host {
+    Q6Host {
+        lo: rand_bytes(rng, rows * k / 2),
+        hi: rand_bytes(rng, rows * k / 4),
+        sc: rand_bytes(rng, rows * k / 16).into_iter().map(|b| b as i8).collect(), // the full int8 range, -128 included
+        // either sign: llama.cpp's Q6_K d is usually negative (its scales are chosen as -128 / max)
+        d: (0..rows * k / 256)
+            .map(|_| {
+                let v = 1e-3 * (1.0 + rng.unif().abs() * 9.0);
+                f16::from_f32(if rng.next() & 1 == 1 { -v } else { v }).to_bits()
+            })
+            .collect(),
+    }
+}
+
+/// the rows per block `GpuModel::gemv_q6k_hmma` picks: 64 from 8192 rows, 32 from 2048, else 16; the next smaller one that divides a group of a grouped matrix
+fn q6k_host_bn(rows: usize, rpg: usize) -> usize {
+    let auto = if rows >= 8192 { 64 } else if rows >= 2048 { 32 } else { 16 };
+    [auto, 32, 16].into_iter().find(|&b| rpg >= rows || rpg % b == 0).unwrap()
+}
+
+/// x [t][ldx] f32. mode 0 gaussian-like, 1 outlier channels (1.5e4 on four columns of every token), 2 magnitude spread over tokens (1e-3 .. 1e3),
+/// 3 token 1 scaled by 1e30 and token 2 by 1e-30 (what a plain f16 conversion would overflow / flush)
+fn q6_x(rng: &mut Rng, t: usize, ldx: usize, mode: u32) -> Vec<f32> {
+    let mut x: Vec<f32> = (0..t * ldx).map(|_| (rng.unif() + rng.unif() + rng.unif()) * 0.6).collect();
+    for tt in 0..t {
+        let row = &mut x[tt * ldx..(tt + 1) * ldx];
+        match mode {
+            1 => {
+                for c in [3usize, 77, 130, ldx / 2] {
+                    row[c] *= 1.5e4;
+                }
+            }
+            2 => {
+                let s = 10f32.powi((tt % 7) as i32 - 3);
+                row.iter_mut().for_each(|v| *v *= s);
+            }
+            3 if tt == 1 => row.iter_mut().for_each(|v| *v *= 1e30),
+            3 if tt == 2 => row.iter_mut().for_each(|v| *v *= 1e-30),
+            _ => {}
+        }
+    }
+    x
+}
+
+/// first and last rows and a stride through the rest: the rows whose exact dots the CPU computes
+fn sample_rows(rows: usize) -> Vec<usize> {
+    let mut v: Vec<usize> = (0..4.min(rows)).chain(rows.saturating_sub(4)..rows).chain((0..rows).step_by((rows / 64).max(1))).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// exact dots (f64, weights decoded by the crate's own q6::dequant) of the sampled rows: [t][sel]
+#[allow(clippy::too_many_arguments)]
+fn q6_ref(p: &Q6Host, k: usize, sel: &[usize], x: &[f32], t: usize, ldx: usize, rpg: usize, xgs: usize) -> Vec<f64> {
+    let mut out = vec![0f64; t * sel.len()];
+    for (ri, &r) in sel.iter().enumerate() {
+        let w: Vec<f64> = (0..k).map(|c| dsx::q6::dequant(&p.lo, &p.hi, &p.sc, &p.d, r * k + c) as f64).collect();
+        let xo = (r / rpg) * xgs;
+        for tt in 0..t {
+            out[tt * sel.len() + ri] = (0..k).map(|c| w[c] * x[tt * ldx + xo + c] as f64).sum();
+        }
+    }
+    out
+}
+
+/// worst token's nrms of `got` ([t][rows]) against `rf` ([t][sel]) over the sampled rows, and the largest |error| in units of that token's rms
+fn q6_err(got: &[f32], rows: usize, sel: &[usize], rf: &[f64], t: usize) -> (f64, f64) {
+    let (mut wn, mut wm) = (0f64, 0f64);
+    for tt in 0..t {
+        let (mut num, mut den, mut mx) = (0f64, 0f64, 0f64);
+        for (ri, &r) in sel.iter().enumerate() {
+            let e = got[tt * rows + r] as f64 - rf[tt * sel.len() + ri];
+            num += e * e;
+            den += rf[tt * sel.len() + ri].powi(2);
+            mx = mx.max(e.abs());
+        }
+        let rms = (den / sel.len() as f64).sqrt();
+        wn = wn.max((num / den.max(1e-300)).sqrt());
+        wm = wm.max(mx / rms.max(1e-300));
+    }
+    (wn, wm)
+}
+
+/// worst token's nrms of `a` against `b` over every row (both [t][rows])
+fn q6_diff(a: &[f32], b: &[f32], rows: usize, t: usize) -> f64 {
+    (0..t)
+        .map(|tt| {
+            let (mut num, mut den) = (0f64, 0f64);
+            for r in 0..rows {
+                num += (a[tt * rows + r] as f64 - b[tt * rows + r] as f64).powi(2);
+                den += (b[tt * rows + r] as f64).powi(2);
+            }
+            (num / den.max(1e-300)).sqrt()
+        })
+        .fold(0f64, f64::max)
+}
+
+/// the kernels, resolved once (Gpu::kernel is a driver lookup): the activation pre-pass, the six GEMM variants, and the two old ones
+struct Q6K {
+    act: Kernel,
+    gemm: Vec<(usize, usize, Kernel)>, // (token tile 16 | 32, rows per block, kernel)
+    g4: Kernel,
+    s8: Kernel,
+}
+impl Q6K {
+    fn new(g: &Gpu) -> Self {
+        g.bind();
+        let mut gemm = Vec::new();
+        for (m, mt) in [("m16", 16usize), ("m32", 32)] {
+            for bn in [64usize, 32, 16] {
+                let kern = g.kernel(&format!("q6k_gemm_hmma75_{m}_r{bn}")).unwrap();
+                let _ = g.set_smem_carveout(kern, 100); // as the host loads them (gpumodel.rs)
+                gemm.push((mt, bn, kern));
+            }
+        }
+        Q6K { act: g.kernel("q6k_act_f16_75").unwrap(), gemm, g4: g.kernel("gemv_q6g4").unwrap(), s8: g.kernel("gemv_q6s8").unwrap() }
+    }
+
+    /// the activation pre-pass and the GEMM for `t` tokens (x [t][ldx] f32 at `x`, y [t][rows] at `y`, `x16` scratch of t * (2 ldx + 4) bytes)
+    #[allow(clippy::too_many_arguments)]
+    fn hmma(&self, g: &Gpu, p: &Q6Dev, x: u64, x16: u64, y: u64, rows: usize, k: usize, t: usize, ldx: usize, rpg: usize, xgs: usize, bn: usize) -> anyhow::Result<()> {
+        let kern = self.gemm.iter().find(|e| e.0 == if t <= 16 { 16 } else { 32 } && e.1 == bn).unwrap().2;
+        g.launch(self.act, (t as u32, 1, 1), 256, 0, &[Arg::P(x), Arg::P(x16), Arg::I(ldx as i32)])?;
+        g.launch(
+            kern,
+            (rows.div_ceil(bn) as u32, 1, 1),
+            128,
+            0,
+            &[
+                Arg::P(p.lo.ptr), Arg::P(x16), Arg::P(x16 + (t * ldx * 2) as u64), Arg::P(y), Arg::I(rows as i32), Arg::I(k as i32), Arg::I(t as i32), Arg::I(ldx as i32), Arg::I(rows as i32),
+                Arg::P(p.hi.ptr), Arg::P(p.sc.ptr), Arg::P(p.d.ptr), Arg::I(rpg as i32), Arg::I(xgs as i32),
+            ],
+        )
+    }
+
+    /// what gemv_rows_q6_tile / the batch's o_a launch run today: gemv_q6s8 (n >= 16384, k <= 2048) or gemv_q6g4, one launch per tile of 8 tokens
+    #[allow(clippy::too_many_arguments)]
+    fn old(&self, g: &Gpu, p: &Q6Dev, x: u64, y: u64, rows: usize, k: usize, t: usize, ldx: usize, rpg: usize, xgs: usize) -> anyhow::Result<()> {
+        // gemv_rows_q6_tile's rule (GpuModel::q6_s8): n >= 16384, k <= 2048, (k / 32) % 8 == 0
+        let (kern, rpb) = if rpg >= rows && rows >= 16384 && k <= 2048 && (k / 32) % 8 == 0 { (self.s8, 64) } else { (self.g4, 16) };
+        for t0 in (0..t).step_by(8) {
+            let n = (t - t0).min(8);
+            g.launch(
+                kern,
+                (rows.div_ceil(rpb) as u32, 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(p.lo.ptr), Arg::P(x + (t0 * ldx * 4) as u64), Arg::P(y + (t0 * rows * 4) as u64), Arg::I(rows as i32), Arg::I(k as i32), Arg::I(n as i32), Arg::I(ldx as i32), Arg::I(rows as i32),
+                    Arg::P(p.hi.ptr), Arg::P(p.sc.ptr), Arg::P(p.d.ptr), Arg::I(rpg as i32), Arg::I(xgs as i32),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// a matrix of the model: `groups` groups of `rpg` rows, each reading its own k-wide slice of x (o_a: 8 x 1024 rows x k 4096); a plain GEMV is groups = 1
+struct Q6Shape {
+    name: &'static str,
+    groups: usize,
+    rpg: usize,
+    k: usize,
+}
+impl Q6Shape {
+    fn rows(&self) -> usize {
+        self.groups * self.rpg
+    }
+    fn ldx(&self) -> usize {
+        self.groups * self.k
+    }
+    fn xgs(&self) -> usize {
+        if self.groups > 1 { self.k } else { 0 }
+    }
+}
+/// the dense Q6 matrices of a decode step (Maya): per layer kv, q_a, q_b (gemv_q6s8), o_a, o_b, the shared expert's gate / up / down; the head once
+const Q6_SHAPES: [Q6Shape; 8] = [
+    Q6Shape { name: "kv", groups: 1, rpg: 512, k: 5120 },
+    Q6Shape { name: "q_a", groups: 1, rpg: 1280, k: 5120 },
+    Q6Shape { name: "q_b (s8)", groups: 1, rpg: 32768, k: 1280 },
+    Q6Shape { name: "o_a (8 groups)", groups: 8, rpg: 1024, k: 4096 },
+    Q6Shape { name: "o_b", groups: 1, rpg: 5120, k: 8192 },
+    Q6Shape { name: "sh_gate / sh_up", groups: 1, rpg: 2304, k: 5120 },
+    Q6Shape { name: "sh_down", groups: 1, rpg: 5120, k: 2304 },
+    Q6Shape { name: "odd rows (1000)", groups: 1, rpg: 1000, k: 1280 },
+];
+
+#[test]
+fn test_q6k_gemm_hmma75_accuracy_and_edges() {
+    let g = Gpu::new(0).unwrap();
+    if g.arch != 75 {
+        println!("skipping q6k_gemm_hmma75 on sm_{}", g.arch);
+        return;
+    }
+    let kn = Q6K::new(&g);
+    let mut rng = Rng(0x51ED_C0DE_6A09_E667);
+    let mut worst = (0f64, 0f64, 0f64);
+    for sh in &Q6_SHAPES {
+        let (rows, k, ldx, xgs, rpg) = (sh.rows(), sh.k, sh.ldx(), sh.xgs(), sh.rpg);
+        let hp = q6_planes(&mut rng, rows, k);
+        let dp = Q6Dev { lo: g.upload(&hp.lo).unwrap(), hi: g.upload(&hp.hi).unwrap(), sc: g.upload(&hp.sc).unwrap(), d: g.upload(&hp.d).unwrap() };
+        let sel = sample_rows(rows);
+        let x16 = g.alloc(32 * (2 * ldx + 4)).unwrap();
+        // block sizes the host may pick for this shape: the group must be a whole number of blocks (or the one group of a plain GEMV)
+        let bns: Vec<usize> = [64usize, 32, 16].into_iter().filter(|b| sh.groups == 1 || rpg % b == 0).collect();
+        for mode in 0..4u32 {
+            let hx = q6_x(&mut rng, 32, ldx, mode);
+            let dx = g.upload(&hx).unwrap();
+            let rf = q6_ref(&hp, k, &sel, &hx, 32, ldx, rpg, xgs);
+            let dy_old = g.alloc_zeroed(32 * rows * 4).unwrap();
+            kn.old(&g, &dp, dx.ptr, dy_old.ptr, rows, k, 32, ldx, rpg, xgs).unwrap();
+            let y_old: Vec<f32> = g.download(dy_old.ptr, 32 * rows).unwrap();
+            let (on, _) = q6_err(&y_old, rows, &sel, &rf, 32);
+            assert!(on < 1e-4, "{} mode {mode}: the old kernel itself is {on:.2e} from the exact decode", sh.name);
+            for &bn in &bns {
+                let mut y16: Vec<f32> = Vec::new();
+                for &m in &[1usize, 2, 4, 8, 9, 16, 17, 31, 32] {
+                    // y is padded with a sentinel after the t * rows outputs: nothing may be written past them, and every output is overwritten
+                    let dy = g.alloc(((m * rows + 1024) * 4).max(4)).unwrap();
+                    g.htod(dy.ptr, &vec![f32::from_bits(0x7fc0_0001); m * rows + 1024]).unwrap();
+                    kn.hmma(&g, &dp, dx.ptr, x16.ptr, dy.ptr, rows, k, m, ldx, rpg, xgs, bn).unwrap();
+                    let all: Vec<f32> = g.download(dy.ptr, m * rows + 1024).unwrap();
+                    let y = &all[..m * rows];
+                    assert!(y.iter().all(|v| v.is_finite()), "{} mode {mode} m {m} r{bn}: an output was not written", sh.name);
+                    assert!(all[m * rows..].iter().all(|v| v.to_bits() == 0x7fc0_0001), "{} mode {mode} m {m} r{bn}: wrote past the last token", sh.name);
+                    // the exact dots of the first m tokens (the CPU reference holds 32; token t's dot does not depend on the others)
+                    let rfm: Vec<f64> = rf[..m * sel.len()].to_vec();
+                    let (nr, mx) = q6_err(y, rows, &sel, &rfm, m);
+                    let nold = q6_diff(y, &y_old[..m * rows], rows, m);
+                    println!("q6k {:16} mode {mode} m {m:2} r{bn:2}: nrms vs exact {nr:.2e}, worst {mx:.2e} rms, vs old kernel {nold:.2e}", sh.name);
+                    assert!(nr < 1e-3 && mx < 8e-3, "{} mode {mode} m {m} r{bn}: nrms {nr:.2e} worst {mx:.2e} vs the exact decode", sh.name);
+                    assert!(nold < 1.2e-3, "{} mode {mode} m {m} r{bn}: nrms {nold:.2e} vs gemv_q6g4 / gemv_q6s8", sh.name);
+                    worst = (worst.0.max(nr), worst.1.max(mx), worst.2.max(nold));
+                    if m == 16 {
+                        y16 = y.to_vec();
+                    }
+                    if m == 32 {
+                        // deterministic, and a token's row is the same bits in a step of 16 (the m16 kernel) as in one of 32 (m32)
+                        // (this and the same-token check below are what DSX_BENCH_SAME relies on)
+                        kn.hmma(&g, &dp, dx.ptr, x16.ptr, dy.ptr, rows, k, m, ldx, rpg, xgs, bn).unwrap();
+                        let again: Vec<f32> = g.download(dy.ptr, m * rows).unwrap();
+                        assert!(again.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits()), "{} mode {mode} r{bn}: two runs differ", sh.name);
+                        assert!(y16.iter().zip(&y[..16 * rows]).all(|(a, b)| a.to_bits() == b.to_bits()), "{} mode {mode} r{bn}: m16 and m32 differ for the same tokens", sh.name);
+                    }
+                }
+            }
+        }
+    }
+    println!("q6k_gemm_hmma75: worst nrms vs exact {:.2e}, worst error {:.2e} of the token rms, worst nrms vs the old kernels {:.2e}", worst.0, worst.1, worst.2);
+}
+
+/// DSX_BENCH_SAME: one token in every column of the step gives the same bits in every column, in every token tile and kernel variant, and the
+/// same bits whatever the number of streams (from 2: the kernel itself has no minimum; the host's minimum is 4)
+#[test]
+fn test_q6k_gemm_hmma75_identical_tokens_identical_bits() {
+    let g = Gpu::new(0).unwrap();
+    if g.arch != 75 {
+        println!("skipping q6k_gemm_hmma75 same-token check on sm_{}", g.arch);
+        return;
+    }
+    let kn = Q6K::new(&g);
+    let mut rng = Rng(0xB5AD_4ECE_DA1C_E2A9);
+    for sh in &Q6_SHAPES {
+        let (rows, k, ldx, xgs, rpg) = (sh.rows(), sh.k, sh.ldx(), sh.xgs(), sh.rpg);
+        let hp = q6_planes(&mut rng, rows, k);
+        let dp = Q6Dev { lo: g.upload(&hp.lo).unwrap(), hi: g.upload(&hp.hi).unwrap(), sc: g.upload(&hp.sc).unwrap(), d: g.upload(&hp.d).unwrap() };
+        let one = q6_x(&mut rng, 1, ldx, 1);
+        let dx = g.upload(&(0..32).flat_map(|_| one.iter().copied()).collect::<Vec<f32>>()).unwrap();
+        let x16 = g.alloc(32 * (2 * ldx + 4)).unwrap();
+        let dy = g.alloc_zeroed(32 * rows * 4).unwrap();
+        for bn in [64usize, 32, 16].into_iter().filter(|b| sh.groups == 1 || rpg % b == 0) {
+            let mut first: Option<Vec<f32>> = None;
+            for m in [2usize, 4, 9, 16, 17, 32] {
+                kn.hmma(&g, &dp, dx.ptr, x16.ptr, dy.ptr, rows, k, m, ldx, rpg, xgs, bn).unwrap();
+                let y: Vec<f32> = g.download(dy.ptr, m * rows).unwrap();
+                for t in 1..m {
+                    assert!(y[t * rows..(t + 1) * rows].iter().zip(&y[..rows]).all(|(a, b)| a.to_bits() == b.to_bits()), "{} r{bn} m {m}: token {t} differs from token 0", sh.name);
+                }
+                match &first {
+                    None => first = Some(y[..rows].to_vec()),
+                    Some(f) => assert!(f.iter().zip(&y[..rows]).all(|(a, b)| a.to_bits() == b.to_bits()), "{} r{bn}: the row differs between {} and {m} streams", sh.name, 2),
+                }
+            }
+        }
+    }
+}
+
+/// the dense Q6 GEMVs of a decode step as the batch engine runs them today (tiles of 8 tokens) against the fused GEMM with the rows per block the
+/// host picks: per shape at 4 / 8 / 16 / 32 streams, and the sum over a step (43 layers of kv, q_a, q_b, o_a, o_b, sh_gate, sh_up, sh_down, plus the head).
+/// Every rows-per-block variant is timed and printed (the tuning table for DSX_Q6K_HMMA_BN). Asserts that the fused GEMM beats the tiles from 8 streams
+/// up on every matrix of 8 MB or more and on the per-step totals; B = 4 is only printed.
+#[test]
+fn test_q6k_gemm_hmma75_speed_vs_gemv_tiles() {
+    let g = Gpu::new(0).unwrap();
+    if g.arch != 75 {
+        println!("skipping q6k_gemm_hmma75 speed on sm_{}", g.arch);
+        return;
+    }
+    let kn = Q6K::new(&g);
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let head = Q6Shape { name: "head (once)", groups: 1, rpg: 129280, k: 5120 };
+    let mut shapes: Vec<(&Q6Shape, f64)> = Q6_SHAPES.iter().take(7).map(|s| (s, if s.name.starts_with("sh_gate") { 2.0 } else { 1.0 })).collect();
+    shapes.push((&head, 1.0 / 43.0));
+    let bs = [4usize, 8, 16, 32];
+    let mut tot = [[0f64; 4]; 2]; // [old tiles, fused with the host's rows per block][B = 4, 8, 16, 32] ms per step
+    println!("{:16} {:>7} {:>9} {:>9} {:>8} {:>22}  (per call; GB/s of weights; fused = the rows per block the host picks)", "shape", "streams", "tiles", "fused", "speedup", "best rows per block");
+    for (sh, per_layer) in shapes {
+        let (rows, k, ldx, xgs, rpg) = (sh.rows(), sh.k, sh.ldx(), sh.xgs(), sh.rpg);
+        let hp = q6_planes(&mut rng, rows, k);
+        let dp = Q6Dev { lo: g.upload(&hp.lo).unwrap(), hi: g.upload(&hp.hi).unwrap(), sc: g.upload(&hp.sc).unwrap(), d: g.upload(&hp.d).unwrap() };
+        let bytes = rows as f64 * k as f64 * 0.8203;
+        let dx = g.upload(&q6_x(&mut rng, 32, ldx, 0)).unwrap();
+        let x16 = g.alloc(32 * (2 * ldx + 4)).unwrap();
+        let dy = g.alloc_zeroed(32 * rows * 4).unwrap();
+        let host_bn = q6k_host_bn(rows, rpg);
+        for (bi, &b) in bs.iter().enumerate() {
+            let ms_old = time_ms(&g, 10, || kn.old(&g, &dp, dx.ptr, dy.ptr, rows, k, b, ldx, rpg, xgs));
+            let (mut best, mut host) = ((f64::MAX, 0usize), f64::MAX);
+            for bn in [64usize, 32, 16].into_iter().filter(|bn| sh.groups == 1 || rpg % bn == 0) {
+                let ms = time_ms(&g, 10, || kn.hmma(&g, &dp, dx.ptr, x16.ptr, dy.ptr, rows, k, b, ldx, rpg, xgs, bn));
+                println!("    {:16} B {b:2} r{bn:2}: {:8.1} us ({:4.0} GB/s)", sh.name, ms * 1e3, bytes / ms / 1e6);
+                if ms < best.0 {
+                    best = (ms, bn);
+                }
+                if bn == host_bn {
+                    host = ms;
+                }
+            }
+            println!("{:16} {b:7} {:7.1}us {:7.1}us {:7.2}x   r{} ({:.0} GB/s vs {:.0}; host picks r{host_bn})", sh.name, ms_old * 1e3, host * 1e3, ms_old / host, best.1, bytes / host / 1e6, bytes / ms_old / 1e6);
+            tot[0][bi] += ms_old * per_layer * 43.0;
+            tot[1][bi] += host * per_layer * 43.0;
+            // B = 4 is printed, not asserted: the old kernel reads the matrix once there too, so whether the fused GEMM wins is what this run measures.
+            // Small matrices (a launch or two of latency) are printed only; the per-step totals below are asserted.
+            if b >= 8 && bytes >= 8e6 {
+                assert!(host < ms_old, "{} at {b} streams: the fused GEMM ({:.1} us, r{host_bn}) is not faster than the tiles of gemv_q6g4 / gemv_q6s8 ({:.1} us)", sh.name, host * 1e3, ms_old * 1e3);
+            }
+        }
+    }
+    for (bi, b) in bs.iter().enumerate() {
+        println!("dense Q6 GEMVs per decode step at {b:2} streams: tiles of gemv_q6g4 / s8 {:7.1} ms, fused HMMA {:6.1} ms (saves {:.1} ms)", tot[0][bi], tot[1][bi], tot[0][bi] - tot[1][bi]);
+        if *b >= 8 {
+            assert!(tot[1][bi] < tot[0][bi], "at {b} streams the fused GEMMs of a step ({:.1} ms) are not faster than the tiles ({:.1} ms)", tot[1][bi], tot[0][bi]);
+        }
+    }
 }
