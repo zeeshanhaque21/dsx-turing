@@ -486,6 +486,7 @@ pub const KERNELS: &[&str] = &[
     "gemv_q5g4", "gemv_q5g4_1", "gemv_q5s8", "gemv_q5s8_1",
     "gemv_q8r1_col", "gemv_q6g4_1_col", "gemv_q5g4_1_col", "tp2_publish", "tp2_fetch", "add_inplace_vol",
     "hc_add_post_rows", "argmax_f32",
+    "kv_norm_rope_store_batch", "sparse_attn_tile75_batch", "sparse_attn_merge_rf_batch",
 ];
 
 fn f32buf(g: &Gpu, v: &[f32]) -> Result<Buf> {
@@ -525,6 +526,7 @@ impl<'m> GpuModel<'m> {
         if g.arch == 75 {
             g.bind();
             let _ = g.set_smem_carveout(k["sparse_attn_tile75"], 100);
+            let _ = g.set_smem_carveout(k["sparse_attn_tile75_batch"], 100);
         }
         prefill::load_optional_kernels(&g, &mut k)?;
         let c = &m.cfg;

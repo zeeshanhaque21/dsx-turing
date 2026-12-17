@@ -53,9 +53,32 @@ pub const KS: u32 = match option_env!("DSX_KS") {
     None => 2,
 };
 
+/// DSX_MOE_BATCH32=0 (read once): run more than `MAXT` tokens as tiles of 8 again (each tile reads its experts), the
+/// path before `moe_gu_fast32`. Default: one pass over up to `MAX_BATCH` tokens, an expert read once for all of them.
+pub(crate) fn moe_batch32() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DSX_MOE_BATCH32").map_or(true, |v| v != "0"))
+}
+
+/// ints of a plan entry of `moe_plan32` / `moe_gu_fast32` (MOE32_PLAN_W in batch32_kernels.cuh): expert, 0, and the pick
+/// index of each of the `MAX_BATCH` tokens
+const PLAN_W32: usize = 2 + MAX_BATCH;
+
+/// cuMemAlloc takes whole pages: above 1 MiB a multiple of 2 MiB, above 512 KiB 1 MiB (see the memory-budget notes of
+/// `KvSlot::estimate_bytes`), so a reserve is summed per buffer
+fn alloc_rounded(bytes: usize) -> usize {
+    match bytes {
+        b if b > 1 << 20 => b.div_ceil(2 << 20) * (2 << 20),
+        b if b > 512 << 10 => 1 << 20,
+        b => b,
+    }
+}
+
 /// scratch of the fast path: x and h quantized (quant_act layout), h in f32, the call's plan, and moe_down_fast's
 /// per-entry partial sums and row-tile counters
 struct Fast {
+    /// tokens `xq`..`plan` hold: `MAXT`, or what `reserve_rows` grew them to for the one-pass kernels (`moe_gu_fast32`)
+    rows: usize,
     xq: Buf,
     xd: Buf,
     xs: Buf,
@@ -374,7 +397,7 @@ impl GpuExperts {
         }
         let tab = g.upload(&tab)?;
         let mut k = HashMap::new();
-        for n in ["gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "gemv_q8_0", "swiglu_s", "add_inplace", "moe_gu", "moe_down", "quant_act", "moe_gu_fast", "moe_down_fast"] {
+        for n in ["gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "gemv_q8_0", "swiglu_s", "add_inplace", "moe_gu", "moe_down", "quant_act", "moe_gu_fast", "moe_down_fast", "moe_plan32", "moe_gu_fast32", "moe_down_fast32"] {
             k.insert(n, g.kernel(n)?);
         }
         let mut t16 = vec![None; c.n_layers];
@@ -421,6 +444,7 @@ impl GpuExperts {
         let fast = if fast {
             let (nx, nh) = (MAXT * c.dim, MAXT * MAXK * c.inter);
             Some(Fast {
+                rows: MAXT,
                 xq: g.alloc_zeroed(nx)?,
                 xd: f(nx / 256)?,
                 xs: g.alloc_zeroed(nx / 64 * 2)?,
@@ -759,16 +783,30 @@ impl GpuExperts {
     /// pointers, out [T][dim] = per token the weighted sum of its resident picks (0 if none). An expert picked by
     /// several tokens of a tile is read once. Four launches per tile: quantize x (+ plan), gate/up, quantize h, down.
     ///
-    /// T up to `MAX_BATCH` (a batched decode step): the kernels take `MAXT` tokens (the 8 columns of an mma fragment, the
-    /// plan's per-token tables), so tokens 0..8, 8..16, ... are run as tiles one after another on the stream. A tile is
-    /// exactly the call a step of that many tokens makes, so every token's row is bit-identical to a step of 8 or fewer
-    /// (no kernel sees more than `MAXT` tokens), and the stream orders the tiles over the shared scratch. An expert picked
-    /// in several tiles is read once per tile: the price of tiling (`DSX_BATCH_PROF` shows the CPU side's reads; the GPU
-    /// side is bounded by `tiles * 8 * K` picks).
+    /// T up to `MAX_BATCH` (a batched decode step): the mma kernels take `MAXT` tokens (the 8 columns of an mma fragment),
+    /// so more than that run in one pass of `moe_gu_fast32` / `moe_down_fast32`: they walk the plan's four groups of 8
+    /// tokens inside one block per (expert, row tile). An expert picked by several groups is decoded once per group on
+    /// the same 16-row slab of weights, back to back, where tiles are separate launches that each read it from DRAM; the
+    /// repeat reads come from L1/L2 only as far as the slab stays resident (not measured: `ncu` dram__bytes_read of
+    /// the two paths decides it). The call is 5 launches instead of 4 per tile. Each group is the 8-token kernel's tile
+    /// (same `tile_dot`, same per-token accumulation order), so every token's row is bit-identical to a call of 8 or fewer.
+    /// `DSX_MOE_BATCH32=0` (and T16 layers, which have their own kernels) run tiles of `MAXT` tokens one after another on
+    /// the stream instead: an expert picked in several tiles is read once per tile (`DSX_BATCH_PROF` shows the CPU side's
+    /// reads; the GPU side is bounded by `tiles * 8 * K` picks).
     #[allow(clippy::too_many_arguments)]
     pub fn run_device_fast(&self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64) -> Result<()> {
+        self.run_device_fast_mode(g, l, sel, wts, k, t, x, out, moe_batch32())
+    }
+
+    /// `run_device_fast` with the pass chosen by the caller (the tests and A/B runs; the env switch is read once per
+    /// process): `one_pass` runs more than `MAXT` tokens through the 32-token kernels when this store can, else in tiles.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_device_fast_mode(&self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64, one_pass: bool) -> Result<()> {
         if t == 0 || t > MAX_BATCH || k == 0 || k > MAXK {
             bail!("run_device_fast: T = {t}, K = {k} (max {MAX_BATCH}, {MAXK})");
+        }
+        if one_pass && self.one_pass_ready(l, t) {
+            return self.run_device_fast32(g, l, sel, wts, k, t, x, out);
         }
         for (t0, n) in crate::handoff::token_tiles(t) {
             let (pk, row) = ((t0 * k * 4) as u64, (t0 * self.dim * 4) as u64);
@@ -790,7 +828,86 @@ impl GpuExperts {
         if self.x.bytes < row {
             (self.x, self.out) = (g.alloc_zeroed(row)?, g.alloc_zeroed(row)?);
         }
+        // The one-pass kernels' scratch (`moe_batch32`; with DSX_MOE_BATCH32=0 nothing is allocated, so the placement is the
+        // old one). All or nothing: when the VRAM budget is too tight for it (an aux GPU packed to the brim) the 8-token
+        // buffers stay, `one_pass_ready` says no, and calls above `MAXT` tokens run in tiles.
+        let (dim, inter) = (self.dim, self.inter);
+        if let Some(f) = self.fast.as_mut().filter(|f| moe_batch32() && f.rows < rows) {
+            let (nx, nh) = (rows * dim, rows * MAXK * inter);
+            let fz = |n: usize| g.alloc_zeroed(n * 4);
+            // part [MAXT * MAXK * 8][dim] already holds the rows * MAXK partials of moe_down_fast32, cnt is per row tile
+            let grow = || -> Result<_> {
+                Ok((g.alloc_zeroed(nx)?, fz(nx / 256)?, g.alloc_zeroed(nx / 64 * 2)?, fz(nh)?, g.alloc_zeroed(nh)?, fz(nh / 256)?, g.alloc_zeroed(nh / 64 * 2)?, fz(1 + rows * MAXK * PLAN_W32)?))
+            };
+            match grow() {
+                Ok((xq, xd, xs, h, hq, hd, hs, plan)) => {
+                    (f.xq, f.xd, f.xs, f.h, f.hq, f.hd, f.hs, f.plan, f.rows) = (xq, xd, xs, h, hq, hd, hs, plan, rows);
+                }
+                Err(e) => eprintln!("GPU{}: the one-pass expert kernels' scratch for {rows} rows was not allocated ({e:#}); batches above {MAXT} rows run their experts in tiles of {MAXT}", g.ordinal),
+            }
+        }
         Ok(())
+    }
+
+    /// Whether `run_device_fast_mode(.., one_pass = true)` over `t` tokens of layer `l` takes the one-pass kernels: more than
+    /// `MAXT` tokens, a repacked non-T16 layer, and scratch grown by `reserve_rows` (not with DSX_MOE_BATCH32=0).
+    pub fn one_pass_ready(&self, l: usize, t: usize) -> bool {
+        t > MAXT && self.t16[l].is_none() && self.fast.as_ref().is_some_and(|f| f.rows >= t)
+    }
+
+    /// GPU bytes `reserve_rows(rows)` allocates for the fast scratch of one store (`rows` > MAXT: `x`/`out` staging excluded),
+    /// summed per buffer with cuMemAlloc's page rounding, net of the `MAXT`-row buffers it frees; 0 for `rows` <= MAXT and
+    /// with DSX_MOE_BATCH32=0 (nothing is allocated then).
+    pub fn fast_rows_bytes(dim: usize, inter: usize, rows: usize) -> usize {
+        if rows <= MAXT || !moe_batch32() {
+            return 0;
+        }
+        let bufs = |r: usize, plan: usize| {
+            let (nx, nh) = (r * dim, r * MAXK * inter);
+            [nx, nx / 256 * 4, nx / 64 * 2, nh * 4, nh, nh / 256 * 4, nh / 64 * 2, plan * 4].into_iter().map(alloc_rounded).sum::<usize>()
+        };
+        bufs(rows, 1 + rows * MAXK * PLAN_W32).saturating_sub(bufs(MAXT, 1 + MAXT * MAXK * 10))
+    }
+
+    /// `run_device_fast` for `MAXT` < t <= `MAX_BATCH` tokens: quantize x, build the plan over all tokens, gate/up and down
+    /// in one pass each (5 launches). `reserve_rows` has grown the scratch to at least `t` rows.
+    #[allow(clippy::too_many_arguments)]
+    fn run_device_fast32(&self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64) -> Result<()> {
+        let Some(f) = self.fast.as_ref() else { bail!("expert store is not repacked (DSX_OLD_MOE)") };
+        debug_assert!(t > MAXT && t <= f.rows && t * k <= 256);
+        let (dim, inter) = (self.dim, self.inter);
+        let (tab, e) = (Arg::P(self.tab.ptr), Arg::I(self.n_experts as i32));
+        let rot = ((self.rot >> l) & 1) as i32;
+        // x quantized for all t tokens; the plan comes from moe_plan32 (quant_act's own is for 8 tokens: sel = 0 skips it)
+        g.launch(
+            self.k["quant_act"],
+            ((dim / 256) as u32, t as u32, 1),
+            256,
+            0,
+            &[Arg::P(x), Arg::I(dim as i32), Arg::P(f.xq.ptr), Arg::P(f.xd.ptr), Arg::P(f.xs.ptr), Arg::P(0), tab, Arg::I(l as i32), e, Arg::I(k as i32), Arg::I(t as i32), Arg::P(f.plan.ptr), Arg::I(rot)],
+        )?;
+        g.launch(self.k["moe_plan32"], (1, 1, 1), 256, 0, &[Arg::P(sel), tab, Arg::I(l as i32), e, Arg::I(k as i32), Arg::I(t as i32), Arg::P(f.plan.ptr)])?;
+        g.launch(
+            self.k["moe_gu_fast32"],
+            ((inter as u32).div_ceil(16 * ROWT), (t * k) as u32, 1),
+            32 * KS,
+            self.smem,
+            &[tab, Arg::I(l as i32), e, Arg::P(f.plan.ptr), Arg::P(wts), Arg::I(k as i32), Arg::I(t as i32), Arg::P(self.buf.ptr), Arg::P(f.xq.ptr), Arg::P(f.xd.ptr), Arg::P(f.xs.ptr), Arg::P(f.h.ptr), Arg::I(inter as i32), Arg::I(dim as i32), Arg::F(self.lim)],
+        )?;
+        g.launch(
+            self.k["quant_act"],
+            ((inter / 256) as u32, (t * k) as u32, 1),
+            256,
+            0,
+            &[Arg::P(f.h.ptr), Arg::I(inter as i32), Arg::P(f.hq.ptr), Arg::P(f.hd.ptr), Arg::P(f.hs.ptr), Arg::P(0), tab, Arg::I(0), e, Arg::I(0), Arg::I(0), Arg::P(0), Arg::I(rot)],
+        )?;
+        g.launch(
+            self.k["moe_down_fast32"],
+            ((dim as u32).div_ceil(16 * ROWT), (t * k) as u32, 1),
+            32 * KS,
+            self.smem,
+            &[tab, Arg::I(l as i32), e, Arg::P(f.plan.ptr), Arg::I(k as i32), Arg::I(t as i32), Arg::P(self.buf.ptr), Arg::P(f.hq.ptr), Arg::P(f.hd.ptr), Arg::P(f.hs.ptr), Arg::P(out), Arg::I(inter as i32), Arg::I(dim as i32), Arg::P(f.part.ptr), Arg::P(f.cnt.ptr)],
+        )
     }
 
     /// One tile of `run_device_fast`: 1..=MAXT tokens.
@@ -1149,5 +1266,47 @@ mod t16_split_tests {
         for bad in ["4", "0,3", "11,3", "4,10", "a,b", "4,3,2"] {
             assert!(t16_split(86, Some(bad)).is_err(), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod batch32_tests {
+    use super::{GpuExperts, MAXK, MAXT, PLAN_W32, alloc_rounded, moe_batch32};
+    use crate::handoff::MAX_BATCH;
+
+    /// the one-pass kernels' token count and plan width are the constants of batch32_kernels.cuh
+    #[test]
+    fn cuda_moe32_defines_match() {
+        let cu = include_str!("kernels/batch32_kernels.cuh");
+        let define = |name: &str| -> String { cu.lines().find_map(|l| l.strip_prefix(&format!("#define {name} "))).map(|v| v.split("//").next().unwrap().trim().to_string()).unwrap_or_else(|| panic!("no #define {name}")) };
+        assert_eq!(define("MOE32_T").parse::<usize>().unwrap(), MAX_BATCH);
+        assert_eq!(define("MOE32_PLAN_W"), "(2 + MOE32_T)");
+        assert_eq!(PLAN_W32, 2 + MAX_BATCH);
+        // moe_plan32 gives one thread to each of the T * K picks
+        assert!(MAX_BATCH * MAXK <= 256);
+    }
+
+    #[test]
+    fn allocation_rounding_follows_cumemalloc_pages() {
+        assert_eq!(alloc_rounded(100 << 10), 100 << 10);
+        assert_eq!(alloc_rounded(600 << 10), 1 << 20);
+        assert_eq!(alloc_rounded((1 << 20) + 1), 2 << 20);
+        assert_eq!(alloc_rounded(5 << 20), 6 << 20);
+    }
+
+    #[test]
+    fn fast_scratch_growth_is_zero_up_to_maxt_and_grows_with_rows() {
+        let (dim, inter) = (5120, 2048);
+        assert_eq!(GpuExperts::fast_rows_bytes(dim, inter, 1), 0);
+        assert_eq!(GpuExperts::fast_rows_bytes(dim, inter, MAXT), 0);
+        if !moe_batch32() {
+            // DSX_MOE_BATCH32=0 allocates nothing
+            assert_eq!(GpuExperts::fast_rows_bytes(dim, inter, 32), 0);
+            return;
+        }
+        let (b16, b32) = (GpuExperts::fast_rows_bytes(dim, inter, 16), GpuExperts::fast_rows_bytes(dim, inter, 32));
+        assert!(0 < b16 && b16 < b32, "{b16} {b32}");
+        // 32 rows of h (f32) + its int8 copy dominate: a few MB, never a slot's worth
+        assert!(b32 < 16 << 20, "{b32}");
     }
 }

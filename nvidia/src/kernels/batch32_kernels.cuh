@@ -1,0 +1,358 @@
+// Batched decode kernels for up to 32 concurrent streams (gpumodel/batch.rs, GpuExperts::run_device_fast). Included by
+// dsx.cu after expert_fast.cuh and turing_custom.cuh, whose tiles, helpers and AP75_* constants they reuse unchanged.
+//
+// 1. Attention: one launch per layer and chunk of streams in place of three launches per stream. Every stream of a batched
+//    step owns its KV window ring, compressed cache and top-k indices, so the per-stream pointers come from a descriptor
+//    array (BatchAttn) staged by the host. The kernels run the arithmetic of the single-stream kernels, stream for stream:
+//    kv_norm_rope_store_body / sparse_attn_merge_rf_body (dsx.cu) are shared, sparse_attn_tile75_batch is a copy of
+//    sparse_attn_tile75 (turing_custom.cuh) with the per-stream reads below. Keep the two in lockstep: the GPU test
+//    batch_attention_matches_single_stream_launches compares them bit for bit.
+// 2. Routed experts, T <= 32 tokens in one pass: moe_plan32 + moe_gu_fast32 + moe_down_fast32 are the plan builder of
+//    quant_act and the moe_gu_fast / moe_down_fast of expert_fast.cuh widened from 8 token columns to 32 (4 groups of 8
+//    columns). One block per (expert, 16-row tile) runs the groups of 8 tokens that picked the expert back to back, in
+//    5 launches a layer instead of 4 per tile of 8 tokens. Its tile functions (tile_dot) and each token's accumulation
+//    order are the ones of the 8-token kernels, so every token's row is bit-identical to the 8-token tiling. What it does
+//    NOT promise: a single DRAM read of an expert picked by several groups. Each group streams the block's weight slab
+//    again, from L2 only while it stays resident among the other resident blocks (a slab is 40-55 KB of gate/up weights,
+//    the L2 of a 2080 Ti 5.5 MB), so measure dram__bytes_read against the tiles before crediting a bandwidth win. A real
+//    single read applies each weight fragment to all groups inside the tile functions (one accumulator set per group).
+
+#pragma once
+
+// ---------------------------------------------------------------- attention, one launch for a chunk of streams
+
+// What one stream of a batched decode step needs of its KV slot for one layer. Mirrors `AttnDesc` in gpumodel/batch.rs
+// (40 bytes: three pointers, four ints).
+struct BatchAttn {
+  const __nv_bfloat16 *win;   // window ring [W][hd] bf16 of this layer
+  const __nv_bfloat16 *comp;  // compressed cache of the layer that holds it (0 when K == 0)
+  const int *comp_idx;        // the stream's top-k compressed row indices
+  int K;                      // compressed rows attended (the stream's topk_k, 0 for an uncompressed layer)
+  int S;                      // attention splits of this stream (GpuModel::attn_splits(W + K))
+  int pos;                    // the stream's position of this token
+  int pad;
+};
+static_assert(sizeof(BatchAttn) == 40, "BatchAttn is mirrored by AttnDesc in batch.rs");
+
+// kv_norm_rope_store of every stream of a chunk: x = kv rows [nb][n], the window slot of stream s is d[s].win[pos % W].
+// Grid (nb), block 1024 (n <= 1024).
+extern "C" __global__ void kv_norm_rope_store_batch(float *x, const float *w, int n, float eps, const float *freqs, int rd,
+                                                    const BatchAttn *d, int W) {
+  const BatchAttn a = d[blockIdx.x];
+  kv_norm_rope_store_body(x + (size_t)blockIdx.x * n, w, n, eps, freqs, rd, a.pos, (__nv_bfloat16 *)a.win + (size_t)(a.pos % W) * n);
+}
+
+// sparse_attn_tile75 for every stream of a chunk: one query row per stream (T = 1 each), q [nb][H][hd], the window's
+// valid-row table win_idx [nb][win_idx_ld] of stream s at win_idx + s * win_idx_ld (the staging's 256-int rows), the
+// compressed rows and indices from d[s]. Stream s writes its split partials to part + s * part_ld, laid out as the
+// single-stream kernel's T = 1 part [z][h][hd + 2] with S = d[s].S splits, which sparse_attn_merge_rf_batch reads.
+// Grid (nb, H / 16, max S of the chunk), block 256: a stream with fewer splits than the grid's z extent returns at once.
+extern "C" __global__ void __launch_bounds__(256, 3)
+sparse_attn_tile75_batch(const float *q, const int *win_idx, int win_idx_ld, int W, float *part, int part_ld, const BatchAttn *dsc,
+                         int H, int hd, float scale) {
+  __shared__ __align__(16) __nv_bfloat16 R[AP75_R][AP75_LD];
+  __shared__ __align__(16) float P[AP75_H][AP75_R];
+  __shared__ float Sc[AP75_H];  // factor the accumulators take when a pass raises a head's running max
+  __shared__ int ok[AP75_R];
+  const int t = blockIdx.x, h0 = blockIdx.y * AP75_H, z = blockIdx.z, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+  const BatchAttn a = dsc[t];
+  const int S = a.S, K = a.K;
+  if (z >= S) return;  // uniform over the block, before any barrier
+  const __nv_bfloat16 *win = a.win, *comp = a.comp;
+  const int *comp_idx = a.comp_idx, *wi = win_idx + (size_t)t * win_idx_ld;
+  float *pt = part + (size_t)t * part_ld;
+  const int nrows = W + K;
+  int per = (nrows + S - 1) / S;
+  per = max((per + AP75_R - 1) / AP75_R, 1) * AP75_R;
+  const int npass = per / AP75_R, rr = lane & 15, hf = lane >> 4;
+  // scores: warp w = heads 2w, 2w + 1; lane = (row rr, half hf of the 512 dims)
+  const float *qa = q + ((size_t)t * H + h0 + 2 * w) * hd + hf * 256, *qb = qa + hd;
+  float ma_run = -1e30f, mb_run = -1e30f, la_run = 0.f, lb_run = 0.f;
+  // PV: thread = dims 2 * tid, 2 * tid + 1 for all 16 heads
+  float acc[AP75_H][2];
+#pragma unroll
+  for (int h = 0; h < AP75_H; h++) acc[h][0] = acc[h][1] = 0.f;
+
+  for (int pass = 0; pass < npass; pass++) {
+    const int base = z * per + pass * AP75_R;
+    if (base >= nrows) break;  // uniform: the rest of this split is empty
+    for (int c = tid; c < AP75_R * 64; c += 256) {  // 16 rows x 64 chunks of 16 B
+      const int r = c >> 6, p16 = c & 63, i = base + r;
+      const int idx = i >= nrows ? -1 : (i < W ? wi[i] : comp_idx[i - W]);
+      uint4 v = make_uint4(0, 0, 0, 0);
+      if (idx >= 0) v = *(const uint4 *)((i < W ? win : comp) + (size_t)idx * hd + p16 * 8);
+      *(uint4 *)&R[r][p16 * 8] = v;
+      if (p16 == 0) ok[r] = idx >= 0;
+    }
+    __syncthreads();
+    {
+      float sa = 0.f, sb = 0.f;
+#pragma unroll 4
+      for (int d = 0; d < 256; d += 8) {
+        const uint4 rv = *(const uint4 *)&R[rr][hf * 256 + d];
+        const __nv_bfloat162 *r2 = (const __nv_bfloat162 *)&rv;
+        const float4 a0 = __ldg((const float4 *)(qa + d)), a1 = __ldg((const float4 *)(qa + d + 4));
+        const float4 b0 = __ldg((const float4 *)(qb + d)), b1 = __ldg((const float4 *)(qb + d + 4));
+        const float2 x0 = __bfloat1622float2(r2[0]), x1 = __bfloat1622float2(r2[1]), x2 = __bfloat1622float2(r2[2]), x3 = __bfloat1622float2(r2[3]);
+        sa += a0.x * x0.x + a0.y * x0.y + a0.z * x1.x + a0.w * x1.y + a1.x * x2.x + a1.y * x2.y + a1.z * x3.x + a1.w * x3.y;
+        sb += b0.x * x0.x + b0.y * x0.y + b0.z * x1.x + b0.w * x1.y + b1.x * x2.x + b1.y * x2.y + b1.z * x3.x + b1.w * x3.y;
+      }
+      sa += __shfl_xor_sync(0xffffffff, sa, 16);  // the two dim halves of a row
+      sb += __shfl_xor_sync(0xffffffff, sb, 16);
+      const bool v = ok[rr];
+      sa = v ? sa * scale : -1e30f;
+      sb = v ? sb * scale : -1e30f;
+      const float na = fmaxf(ma_run, hmax16(sa)), nb = fmaxf(mb_run, hmax16(sb));
+      const float fa = expf(ma_run - na), fb = expf(mb_run - nb);
+      const float pa = v ? expf(sa - na) : 0.f, pb = v ? expf(sb - nb) : 0.f;
+      la_run = la_run * fa + hsum16(pa);
+      lb_run = lb_run * fb + hsum16(pb);
+      ma_run = na;
+      mb_run = nb;
+      if (hf == 0) {
+        P[2 * w][rr] = pa;
+        P[2 * w + 1][rr] = pb;
+      }
+      if (lane == 0) {
+        Sc[2 * w] = fa;
+        Sc[2 * w + 1] = fb;
+      }
+    }
+    __syncthreads();
+    if (pass) {
+#pragma unroll
+      for (int h = 0; h < AP75_H; h++) {
+        const float f = Sc[h];
+        acc[h][0] *= f;
+        acc[h][1] *= f;
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < AP75_R; r += 4) {
+      const float2 x0 = __bfloat1622float2(*(const __nv_bfloat162 *)&R[r][2 * tid]);
+      const float2 x1 = __bfloat1622float2(*(const __nv_bfloat162 *)&R[r + 1][2 * tid]);
+      const float2 x2 = __bfloat1622float2(*(const __nv_bfloat162 *)&R[r + 2][2 * tid]);
+      const float2 x3 = __bfloat1622float2(*(const __nv_bfloat162 *)&R[r + 3][2 * tid]);
+#pragma unroll
+      for (int h = 0; h < AP75_H; h++) {
+        const float4 p = *(const float4 *)&P[h][r];
+        acc[h][0] += p.x * x0.x;
+        acc[h][1] += p.x * x0.y;
+        acc[h][0] += p.y * x1.x;
+        acc[h][1] += p.y * x1.y;
+        acc[h][0] += p.z * x2.x;
+        acc[h][1] += p.z * x2.y;
+        acc[h][0] += p.w * x3.x;
+        acc[h][1] += p.w * x3.y;
+      }
+    }
+    __syncthreads();  // R, P and Sc are rewritten by the next pass
+  }
+#pragma unroll
+  for (int h = 0; h < AP75_H; h++) {
+    float *ph = pt + ((size_t)z * H + h0 + h) * (hd + 2);
+    *(float2 *)(ph + 2 * tid) = make_float2(acc[h][0], acc[h][1]);
+  }
+  if (lane == 0) {
+    float *pa = pt + ((size_t)z * H + h0 + 2 * w) * (hd + 2), *pb = pa + (hd + 2);
+    pa[hd] = ma_run;
+    pa[hd + 1] = la_run;
+    pb[hd] = mb_run;
+    pb[hd + 1] = lb_run;
+  }
+}
+
+// sparse_attn_merge_rf of every stream of a chunk: stream s merges its S = d[s].S splits at part + s * part_ld into the
+// head rows o + s * H * hd, RoPE'd at d[s].pos. Grid (nb, H), block hd / 2.
+extern "C" __global__ void sparse_attn_merge_rf_batch(const float *part, int part_ld, const float *sinks, float *o, int H, int hd,
+                                                      const float *freqs, int rd, const BatchAttn *d) {
+  const BatchAttn a = d[blockIdx.x];
+  sparse_attn_merge_rf_body(part + (size_t)blockIdx.x * part_ld, a.S, sinks, o + (size_t)blockIdx.x * H * hd, H, hd, freqs, rd, a.pos);
+}
+
+// ---------------------------------------------------------------- routed experts, up to 32 tokens in one pass
+
+#define MOE32_T 32                  // tokens of one call: four groups of the 8 mma columns
+#define MOE32_PLAN_W (2 + MOE32_T)  // plan entry: expert, 0, pick index per token (-1 = not picked)
+
+// The plan of moe_gu_fast32 / moe_down_fast32, built as quant_act builds it for 8 tokens: the distinct resident experts
+// among sel [T][K] in first-occurrence order, each with every token's pick index; plan[0] = count, entry u at
+// plan + 1 + u * MOE32_PLAN_W. T <= 32, K <= 8 (T * K <= 256 slots, one per thread). Grid 1, block 256.
+extern "C" __global__ void moe_plan32(const int *sel, const ExpSlot *tab, int layer, int E, int K, int T, int *plan) {
+  __shared__ int first[256];
+  const int tid = threadIdx.x, n = T * K;
+  int e = -1, f = 0;
+  if (tid < n) {
+    e = sel[tid];
+    // e < 0: slot dropped by verify_route_mask; e >= E: corrupt route. Neither is resident, but tab must not be indexed.
+    if (e >= 0 && e < E) {
+      f = tab[layer * E + e].gate != ~0ull;
+      for (int j = 0; j < tid; j++) f &= sel[j] != e;
+    }
+  }
+  first[tid] = f;
+  __syncthreads();
+  if (f) {
+    int u = 0;
+    for (int j = 0; j < tid; j++) u += first[j];
+    int *ent = plan + 1 + u * MOE32_PLAN_W;
+    ent[0] = e;
+    ent[1] = 0;
+    for (int t = 0; t < MOE32_T; t++) {
+      int jt = -1;
+      if (t < T)
+        for (int j = 0; j < K; j++)
+          if (sel[t * K + j] == e) jt = j;
+      ent[2 + t] = jt;
+    }
+  }
+  if (tid == 0) {
+    int c = 0;
+    for (int j = 0; j < n; j++) c += first[j];
+    plan[0] = c;
+  }
+}
+
+// Whether token group g8..g8 + 7 of a plan entry has a pick of its expert (uniform over the block).
+__device__ __forceinline__ bool moe32_group_picked(const int *ej) {
+  int any = 0;
+#pragma unroll
+  for (int i = 0; i < 8; i++) any |= ej[i] >= 0;
+  return any != 0;
+}
+
+// moe_gu_fast_k for T <= 32: h [T][K][inter] = bf16(silu(min(gate x_t, lim)) * clamp(up x_t, -lim, lim) * w). A block owns a
+// plan entry (expert) and a 16-row tile and runs the groups of 8 tokens that picked the expert one after another through
+// the same tile_dot (the later groups re-read the block's weight slab: from L1/L2 if it is still there, see the header),
+// and each token's dot is the 8-token kernel's. grid (ceil(inter / (16 ROWT)), T * K), block 32 * KS.
+template <bool DP>
+__device__ __forceinline__ void moe_gu_fast32_k(const ExpSlot *tab, int layer, int E, const int *plan, const float *wts, int K, int T,
+                                                const uint8_t *store, const int8_t *xq, const float *xd, const short *xs, float *h,
+                                                int inter, int dim, float lim) {
+  if ((int)blockIdx.y >= plan[0]) return;
+  const int *ent = plan + 1 + blockIdx.y * MOE32_PLAN_W;
+  const int lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3;
+  const ExpSlot s = tab[layer * E + ent[0]];
+  const uint8_t *m[2] = {store + s.gate, store + s.up};
+  bool fill = true;  // the IQ codebook tables are filled by the first tile_dot of the block and stay in shared memory
+  for (int tt = 0; tt < ROWT; tt++) {
+    const int r0 = (blockIdx.x * ROWT + tt) * 16;
+    if (r0 >= inter) break;
+    for (int g8 = 0; g8 < T; g8 += 8) {
+      const int *ej = ent + 2 + g8;
+      if (!moe32_group_picked(ej)) continue;
+      const int j0 = ej[2 * q], j1 = ej[2 * q + 1];
+      Lane L{q, ej[g] >= 0 ? g8 + g : -1, j0 >= 0 ? g8 + 2 * q : -1, j1 >= 0 ? g8 + 2 * q + 1 : -1, (int)threadIdx.x >> 5};
+      float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+      tile_dot<2, DP>(s.gu, m, inter, dim, min(r0 + g, inter - 1), min(r0 + g + 8, inter - 1), XQ{xq, xd, xs}, L, acc, fill);
+      fill = false;
+      if (ks_sum<2>(acc))
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+          const int r = r0 + g + (i >> 1) * 8, t = g8 + 2 * q + (i & 1), jt = (i & 1) ? j1 : j0;
+          if (jt >= 0 && r < inter) {
+            const float gv = fminf(acc[0][i], lim), uv = fminf(fmaxf(acc[1][i], -lim), lim);
+            h[((size_t)t * K + jt) * inter + r] = bf16r(gv / (1.f + expf(-gv)) * uv * wts[t * K + jt]);
+          }
+        }
+      __syncthreads();  // ks_sum's shared sums are rewritten by the next group
+    }
+  }
+}
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+extern "C" __global__ void __launch_bounds__(32 * KS) moe_gu_fast32(const ExpSlot *tab, int layer, int E, const int *plan, const float *wts,
+                                                                    int K, int T, const uint8_t *store, const int8_t *xq, const float *xd,
+                                                                    const short *xs, float *h, int inter, int dim, float lim) {
+  moe_gu_fast32_k<false>(tab, layer, E, plan, wts, K, T, store, xq, xd, xs, h, inter, dim, lim);
+}
+#else
+extern "C" __global__ void __launch_bounds__(32 * KS) moe_gu_fast32(const ExpSlot *tab, int layer, int E, const int *plan, const float *wts,
+                                                                    int K, int T, const uint8_t *store, const int8_t *xq, const float *xd,
+                                                                    const short *xs, float *h, int inter, int dim, float lim) {
+  moe_gu_fast32_k<true>(tab, layer, E, plan, wts, K, T, store, xq, xd, xs, h, inter, dim, lim);  // SM70, SM75: dp4a / m8n8k16
+}
+#endif
+
+// moe_down_fast_k for T <= 32: out [T][dim] = sum over each token's resident picks of down . h, hx = quant_act of
+// h [T * K][inter]. As the gate/up kernel, a block owns an entry and a row tile and runs its token groups; it writes the
+// partial sum of pick (t, j) to part[(t * K + j) * dim + r] (T * K <= 256 rows of dim: the 8-token kernel's [64][8][dim]
+// buffer holds them), and the last block of a row tile to finish adds them per token in pick order j = 0 .. K - 1, the
+// order a one-token call has, so a token's sum does not depend on the experts the other tokens picked.
+// cnt [ceil(dim / 16)] zeroed once, reset by the last block. grid (ceil(dim / (16 ROWT)), T * K), block 32 * KS.
+template <bool DP>
+__device__ __forceinline__ void moe_down_fast32_k(const ExpSlot *tab, int layer, int E, const int *plan, int K, int T, const uint8_t *store,
+                                                  const int8_t *hq, const float *hd, const short *hs, float *out, int inter, int dim,
+                                                  float *part, int *cnt) {
+  __shared__ int last;
+  __shared__ unsigned char present[MOE32_T * 8];  // pick (t, j) is resident here: [t * 8 + j]
+  const int n = plan[0], u = blockIdx.y;
+  const int lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3;
+  if (n > 0 && u >= n) return;
+  bool fill = true;
+  for (int tt = 0; tt < ROWT; tt++) {
+    const int ti = blockIdx.x * ROWT + tt, rt = ti * 16;
+    if (rt >= dim) break;
+    if (n == 0) {  // nothing resident: zeros
+      if (u == 0)
+        for (int i = threadIdx.x; i < 16 * T; i += 32 * KS)
+          if (rt + (i & 15) < dim) out[(size_t)(i >> 4) * dim + rt + (i & 15)] = 0.f;
+      continue;
+    }
+    const int *ent = plan + 1 + u * MOE32_PLAN_W;
+    const ExpSlot s = tab[layer * E + ent[0]];
+    const uint8_t *m[1] = {store + s.down};
+    for (int g8 = 0; g8 < T; g8 += 8) {
+      const int *ej = ent + 2 + g8;
+      if (!moe32_group_picked(ej)) continue;
+      const int j0 = ej[2 * q], j1 = ej[2 * q + 1], jg = ej[g];
+      Lane L{q, jg >= 0 ? (g8 + g) * K + jg : -1, j0 >= 0 ? (g8 + 2 * q) * K + j0 : -1, j1 >= 0 ? (g8 + 2 * q + 1) * K + j1 : -1, (int)threadIdx.x >> 5};
+      float acc[1][4] = {{0.f, 0.f, 0.f, 0.f}};
+      tile_dot<1, DP>(s.dn, m, dim, inter, min(rt + g, dim - 1), min(rt + g + 8, dim - 1), XQ{hq, hd, hs}, L, acc, fill);
+      fill = false;
+      if (ks_sum<1>(acc))
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+          const int r = rt + g + (i >> 1) * 8, t = g8 + 2 * q + (i & 1), jt = (i & 1) ? j1 : j0;
+          if (jt >= 0 && r < dim) part[((size_t)t * K + jt) * dim + r] = acc[0][i];
+        }
+      __syncthreads();  // ks_sum's shared sums are rewritten by the next group
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(cnt + ti, 1) == n - 1;
+    __syncthreads();
+    if (last) {
+      __threadfence();
+      for (int i = threadIdx.x; i < MOE32_T * 8; i += 32 * KS) present[i] = 0;
+      __syncthreads();
+      for (int i = threadIdx.x; i < n * T; i += 32 * KS) {
+        const int e = i / T, t = i % T, j = plan[1 + e * MOE32_PLAN_W + 2 + t];
+        if (j >= 0) present[t * 8 + j] = 1;
+      }
+      __syncthreads();
+      for (int i = threadIdx.x; i < 16 * T; i += 32 * KS) {
+        const int r = rt + (i & 15), t = i >> 4;
+        if (r >= dim) continue;
+        float v = 0.f;
+        for (int j = 0; j < K; j++)
+          if (present[t * 8 + j]) v += __ldcg(part + ((size_t)t * K + j) * dim + r);
+        out[(size_t)t * dim + r] = v;
+      }
+      if (threadIdx.x == 0) cnt[ti] = 0;
+    }
+    if (ROWT > 1) __syncthreads();  // `last`, `present` and ks_sum's shared sums are rewritten by the next tile
+  }
+}
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+extern "C" __global__ void __launch_bounds__(32 * KS) moe_down_fast32(const ExpSlot *tab, int layer, int E, const int *plan, int K, int T,
+                                                                      const uint8_t *store, const int8_t *hq, const float *hd,
+                                                                      const short *hs, float *out, int inter, int dim, float *part, int *cnt) {
+  moe_down_fast32_k<false>(tab, layer, E, plan, K, T, store, hq, hd, hs, out, inter, dim, part, cnt);
+}
+#else
+extern "C" __global__ void __launch_bounds__(32 * KS) moe_down_fast32(const ExpSlot *tab, int layer, int E, const int *plan, int K, int T,
+                                                                      const uint8_t *store, const int8_t *hq, const float *hd,
+                                                                      const short *hs, float *out, int inter, int dim, float *part, int *cnt) {
+  moe_down_fast32_k<true>(tab, layer, E, plan, K, T, store, hq, hd, hs, out, inter, dim, part, cnt);  // SM70, SM75: dp4a / m8n8k16
+}
+#endif

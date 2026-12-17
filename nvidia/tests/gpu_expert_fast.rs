@@ -375,3 +375,232 @@ fn moe_fast_batch_rows_are_bit_identical_to_single_token() {
         }
     }
 }
+
+/// `run_device_fast`'s one pass over 9..=MAX_BATCH tokens (`moe_plan32` + `moe_gu_fast32` + `moe_down_fast32`) against the
+/// same tokens in tiles of 8: every output bit is the same (the one pass runs the tiles' own `tile_dot` per group of 8
+/// tokens and adds each token's picks in the same order), also when no pick is resident, when every token picks the same
+/// hot experts and when a layer has non-resident experts in the picks. Prints the one pass' speedup at B = 8, 16, 32.
+#[test]
+fn moe_fast_one_pass_matches_tiles_bit_for_bit() {
+    let max_batch = dsx::handoff::MAX_BATCH;
+    let g = Gpu::new(0).unwrap();
+    let mut seed = 0x3c6e_f372_fe94_f82bu64;
+    let c = ExpCfg { n_layers: 3, n_experts: 24, inter: 2304, dim: 5120, lim: 10.0, rot: 0 };
+    let kinds = [(GType::Iq1S, GType::Q2K), (GType::Iq2S, GType::Iq3Xxs), (GType::Iq2Xxs, GType::Iq2S), (GType::Iq2Xs, GType::Iq2Xs), (GType::Q2_0, GType::Q3K), (GType::Q8_0, GType::Q8_0)];
+    // layer 1: experts 0..20 resident, 20..24 not; layer 0 holds none, layer 2 only the hot experts 0 and 1
+    let resident = 20;
+    let mats: Vec<(GType, GType, Vec<u8>, Vec<u8>, Vec<u8>)> = (0..resident)
+        .map(|e| {
+            let (gu, dn) = kinds[e % kinds.len()];
+            (gu, dn, random_rows(gu, c.inter, c.dim, &mut seed), random_rows(gu, c.inter, c.dim, &mut seed), random_rows(dn, c.dim, c.inter, &mut seed))
+        })
+        .collect();
+    let mut items: Vec<((usize, usize), RawExpert)> =
+        mats.iter().enumerate().map(|(e, m)| ((1, e), RawExpert { gate: &m.2, up: &m.3, down: &m.4, gu: m.0, dn: m.1 })).collect();
+    for e in 0..2 {
+        let m = &mats[e];
+        items.push(((2, e), RawExpert { gate: &m.2, up: &m.3, down: &m.4, gu: m.0, dn: m.1 }));
+    }
+    let mut store = GpuExperts::build(&g, c, &items, true).unwrap();
+    store.reserve_rows(&g, max_batch).unwrap();
+    // the comparison below is vacuous if the one pass quietly falls back to tiles (DSX_MOE_BATCH32=0, no VRAM for the scratch)
+    for l in 0..3 {
+        assert!(store.one_pass_ready(l, max_batch) && store.one_pass_ready(l, 9), "layer {l}: the one-pass kernels are not in use (unset DSX_MOE_BATCH32?)");
+    }
+    let run = |store: &GpuExperts, k: usize, l: usize, t: usize, one_pass: bool| -> Vec<f32> {
+        store.run_device_fast_mode(&g, l, store.sel.ptr, store.wts.ptr, k, t, store.x.ptr, store.out.ptr, one_pass).unwrap();
+        g.download(store.out.ptr, t * c.dim).unwrap()
+    };
+    // 6 picks as the model routes, and 8 (the most a token may pick): at T = 32 that fills all 256 slots of moe_plan32
+    for k in [6usize, 8] {
+        for t in [9usize, 13, 16, 17, 24, max_batch] {
+            // (layer, how the picks are drawn): spread over all 24 experts, all tokens on the same hot ones, partly hot
+            for (l, mode) in [(1usize, "spread"), (1, "hot"), (1, "mixed"), (0, "spread"), (2, "spread")] {
+                let mut sel = vec![0i32; t * k];
+                for tt in 0..t {
+                    let mut picked = vec![];
+                    while picked.len() < k {
+                        let e = match mode {
+                            "hot" => (picked.len() + tt % 2) as i32, // k = 8: experts 0..8 or 1..9
+                            "mixed" if picked.len() < 2 => picked.len() as i32,
+                            _ => (rng(&mut seed) % c.n_experts as u64) as i32,
+                        };
+                        if !picked.contains(&e) {
+                            picked.push(e);
+                        }
+                    }
+                    sel[tt * k..(tt + 1) * k].copy_from_slice(&picked);
+                }
+                let wts: Vec<f32> = (0..t * k).map(|_| 0.05 + (rng(&mut seed) % 100) as f32 * 0.003).collect();
+                let x: Vec<f32> = random_x(t * c.dim, 1.0, &mut seed);
+                g.htod_sync(store.sel.ptr, &sel).unwrap();
+                g.htod_sync(store.wts.ptr, &wts).unwrap();
+                g.htod_sync(store.x.ptr, &x).unwrap();
+                let tiled = run(&store, k, l, t, false);
+                let once = run(&store, k, l, t, true);
+                let again = run(&store, k, l, t, true);
+                for tt in 0..t {
+                    let r = tt * c.dim..(tt + 1) * c.dim;
+                    assert!(tiled[r.clone()].iter().zip(&once[r.clone()]).all(|(a, b)| a.to_bits() == b.to_bits()), "K={k} T={t} layer {l} {mode}: row {tt} of the one pass differs from the tiles");
+                }
+                assert!(once.iter().zip(&again).all(|(a, b)| a.to_bits() == b.to_bits()), "K={k} T={t} layer {l} {mode}: the one pass is not deterministic");
+                if l == 0 {
+                    assert!(once.iter().all(|&v| v == 0.0), "nothing resident gives zeros");
+                }
+            }
+        }
+    }
+    // speed: tiles vs one pass on spread picks, 3 warm-up and 20 timed calls each
+    let k = 6;
+    let mut report = vec![];
+    for t in [8usize, 16, max_batch] {
+        let mut sel = vec![0i32; t * k];
+        for tt in 0..t {
+            let mut picked = vec![];
+            while picked.len() < k {
+                let e = (rng(&mut seed) % resident as u64) as i32;
+                if !picked.contains(&e) {
+                    picked.push(e);
+                }
+            }
+            sel[tt * k..(tt + 1) * k].copy_from_slice(&picked);
+        }
+        g.htod_sync(store.sel.ptr, &sel).unwrap();
+        g.htod_sync(store.wts.ptr, &vec![0.1f32; t * k]).unwrap();
+        g.htod_sync(store.x.ptr, &random_x(t * c.dim, 1.0, &mut seed)).unwrap();
+        let mut ms = [0f64; 2];
+        for (i, one_pass) in [false, true].into_iter().enumerate() {
+            let go = |n: usize| {
+                for _ in 0..n {
+                    store.run_device_fast_mode(&g, 1, store.sel.ptr, store.wts.ptr, k, t, store.x.ptr, store.out.ptr, one_pass).unwrap();
+                }
+                g.sync().unwrap();
+            };
+            go(3);
+            let t0 = std::time::Instant::now();
+            go(20);
+            ms[i] = t0.elapsed().as_secs_f64() * 1e3 / 20.0;
+        }
+        report.push(format!("B={t}: tiles {:.3} ms, one pass {:.3} ms ({:.2}x)", ms[0], ms[1], ms[0] / ms[1]));
+        if t > 8 && std::env::var("DSX_BATCH32_STRICT_SPEEDUP").is_ok_and(|v| v == "1") {
+            assert!(ms[1] <= ms[0] * 1.05, "B={t}: the one pass ({:.3} ms) is slower than the tiles ({:.3} ms)", ms[1], ms[0]);
+        }
+    }
+    eprintln!("moe one pass vs tiles of 8, layer 1, 6 picks of 20 resident experts: {}", report.join("; "));
+}
+
+/// Host-side `AttnDesc` of gpumodel/batch.rs: `BatchAttn` in batch32_kernels.cuh
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct BatchAttn {
+    win: u64,
+    comp: u64,
+    comp_idx: u64,
+    k: i32,
+    s: i32,
+    pos: i32,
+    pad: i32,
+}
+
+/// The decode step's per-stream attention launches (`kv_norm_rope_store`, `sparse_attn_tile75`, `sparse_attn_merge_rf`, one set
+/// per stream) against the batched kernels (one launch for every window row, one per chunk of 8 streams for the attention
+/// and the merge): window rows, split partials and outputs agree bit for bit. Streams differ in position (window partly
+/// filled, ring wrapped), compressed rows (0, 7, 100, 512) and split count (16- and 32-row splits).
+#[test]
+fn batch_attention_matches_single_stream_launches() {
+    let g = Gpu::new(0).unwrap();
+    let mut seed = 0x243f_6a88_85a3_08d3u64;
+    let (h, hd, w, rd, cmax) = (64usize, 512usize, 128usize, 64usize, 700usize);
+    let scale = 1.0 / (hd as f32).sqrt();
+    let bf16s = |n: usize, seed: &mut u64| -> Vec<u16> { (0..n).map(|_| half::bf16::from_f32(((rng(seed) % 2001) as f32 / 1000.0 - 1.0) * 2.0).to_bits()).collect() };
+    let f32s = |n: usize, seed: &mut u64, lo: f32, hi: f32| -> Vec<f32> { (0..n).map(|_| lo + (hi - lo) * (rng(seed) % 10_000) as f32 / 10_000.0).collect() };
+    let freqs = g.upload(&(0..rd / 2).map(|p| 1.0f32 / 10000f32.powf(p as f32 / (rd / 2) as f32)).collect::<Vec<_>>()).unwrap();
+    let sinks = g.upload(&f32s(h, &mut seed, -1.0, 1.0)).unwrap();
+    let kvw = g.upload(&f32s(hd, &mut seed, 0.5, 1.5)).unwrap();
+    let (k_tp, k_kv, k_mg) = (g.kernel("sparse_attn_tile75").unwrap(), g.kernel("kv_norm_rope_store").unwrap(), g.kernel("sparse_attn_merge_rf").unwrap());
+    let (b_tp, b_kv, b_mg) = (g.kernel("sparse_attn_tile75_batch").unwrap(), g.kernel("kv_norm_rope_store_batch").unwrap(), g.kernel("sparse_attn_merge_rf_batch").unwrap());
+    for b in [1usize, 5, 8, 11, 32] {
+        let pos_of = |s: usize| [3usize, 100, 127, 128, 500, 1000, 40, 2047][s % 8];
+        let k_of = |s: usize| [0usize, 7, 100, 512, 512, 0, 100, 7][(s * 3) % 8];
+        let tile_of = |s: usize| if s % 2 == 0 { 16 } else { 32 };
+        let splits = |s: usize| (w + k_of(s)).div_ceil(tile_of(s));
+        let q = g.upload(&f32s(b * h * hd, &mut seed, -1.0, 1.0)).unwrap();
+        let kv_in = f32s(b * hd, &mut seed, -1.0, 1.0);
+        let kv_ref = g.upload(&kv_in).unwrap();
+        // per stream: window rings (reference and batch copy), compressed cache, indices, valid-row table of 256 ints
+        let mut wins = vec![];
+        let mut comps = vec![];
+        let mut cidx = vec![];
+        let mut tokp = vec![-1i32; b * 256];
+        for s in 0..b {
+            let wh = bf16s(w * hd, &mut seed);
+            wins.push((g.upload(&wh).unwrap(), g.upload(&wh).unwrap()));
+            comps.push(g.upload(&bf16s(cmax * hd, &mut seed)).unwrap());
+            let mut idx: Vec<i32> = vec![];
+            while idx.len() < k_of(s).max(1) {
+                let r = (rng(&mut seed) % cmax as u64) as i32;
+                if !idx.contains(&r) {
+                    idx.push(r);
+                }
+            }
+            cidx.push(g.upload(&idx).unwrap());
+            let t = pos_of(s);
+            let oldest = t % w + 1;
+            let tp = &mut tokp[s * 256..(s + 1) * 256];
+            for (j, i) in (oldest..w).chain(0..oldest).enumerate() {
+                tp[j] = if i > t { -1 } else { i as i32 };
+            }
+            tp[w] = (t + 1) as i32;
+            tp[w + 1] = ((t + 1) / 2) as i32;
+        }
+        let tokp_d = g.upload(&tokp).unwrap();
+        // reference: per stream kv store, tile, merge
+        let o_ref = g.alloc_zeroed(b * h * hd * 4).unwrap();
+        let mut parts_ref = vec![];
+        for s in 0..b {
+            let (t, ks, ss) = (pos_of(s), k_of(s), splits(s));
+            let part = g.alloc_zeroed(ss * h * (hd + 2) * 4).unwrap();
+            let (win, comp_p) = (wins[s].0.ptr, if ks > 0 { comps[s].ptr } else { 0 });
+            g.launch(k_kv, (1, 1, 1), 1024, 0, &[Arg::P(kv_ref.ptr + (s * hd * 4) as u64), Arg::P(kvw.ptr), Arg::I(hd as i32), Arg::F(1e-6), Arg::P(freqs.ptr), Arg::I(rd as i32), Arg::I(t as i32), Arg::P(win + ((t % w) * hd * 2) as u64)]).unwrap();
+            g.launch(k_tp, (1, (h / 16) as u32, ss as u32), 256, 0, &[Arg::P(q.ptr + (s * h * hd * 4) as u64), Arg::P(win), Arg::P(tokp_d.ptr + (s * 256 * 4) as u64), Arg::I(w as i32), Arg::P(comp_p), Arg::P(cidx[s].ptr), Arg::I(ks as i32), Arg::P(part.ptr), Arg::I(h as i32), Arg::I(hd as i32), Arg::F(scale)]).unwrap();
+            g.launch(k_mg, (1, h as u32, 1), (hd / 2) as u32, 0, &[Arg::P(part.ptr), Arg::I(ss as i32), Arg::P(sinks.ptr), Arg::P(o_ref.ptr + (s * h * hd * 4) as u64), Arg::I(h as i32), Arg::I(hd as i32), Arg::P(freqs.ptr), Arg::I(rd as i32), Arg::I(t as i32)]).unwrap();
+            parts_ref.push(part);
+        }
+        // batched, with a looser and a tight stride between the streams' partial buffers
+        let max_splits = (0..b).map(splits).max().unwrap();
+        for part_ld in [64 * h * (hd + 2), max_splits * h * (hd + 2)] {
+            let kv_run = g.upload(&kv_in).unwrap();
+            let wins_run: Vec<Buf> = (0..b).map(|s| g.upload(&g.download::<u16>(wins[s].1.ptr, w * hd).unwrap()).unwrap()).collect();
+            let descs: Vec<BatchAttn> = (0..b)
+                .map(|s| BatchAttn { win: wins_run[s].ptr, comp: if k_of(s) > 0 { comps[s].ptr } else { 0 }, comp_idx: cidx[s].ptr, k: k_of(s) as i32, s: splits(s) as i32, pos: pos_of(s) as i32, pad: 0 })
+                .collect();
+            let dd = g.upload(&descs).unwrap();
+            let (part, o) = (g.alloc_zeroed(8 * part_ld * 4).unwrap(), g.alloc_zeroed(b * h * hd * 4).unwrap());
+            g.launch(b_kv, (b as u32, 1, 1), 1024, 0, &[Arg::P(kv_run.ptr), Arg::P(kvw.ptr), Arg::I(hd as i32), Arg::F(1e-6), Arg::P(freqs.ptr), Arg::I(rd as i32), Arg::P(dd.ptr), Arg::I(w as i32)]).unwrap();
+            let mut got_parts: Vec<Vec<f32>> = vec![vec![]; b];
+            for c0 in (0..b).step_by(8) {
+                let n = (b - c0).min(8);
+                let dc = dd.ptr + (c0 * std::mem::size_of::<BatchAttn>()) as u64;
+                let s_max = (c0..c0 + n).map(splits).max().unwrap() as u32;
+                g.launch(b_tp, (n as u32, (h / 16) as u32, s_max), 256, 0, &[Arg::P(q.ptr + (c0 * h * hd * 4) as u64), Arg::P(tokp_d.ptr + (c0 * 256 * 4) as u64), Arg::I(256), Arg::I(w as i32), Arg::P(part.ptr), Arg::I(part_ld as i32), Arg::P(dc), Arg::I(h as i32), Arg::I(hd as i32), Arg::F(scale)]).unwrap();
+                // the chunk's partials are read back before the next chunk reuses the slots
+                g.sync().unwrap();
+                for i in 0..n {
+                    got_parts[c0 + i] = g.download(part.ptr + (i * part_ld * 4) as u64, splits(c0 + i) * h * (hd + 2)).unwrap();
+                }
+                g.launch(b_mg, (n as u32, h as u32, 1), (hd / 2) as u32, 0, &[Arg::P(part.ptr), Arg::I(part_ld as i32), Arg::P(sinks.ptr), Arg::P(o.ptr + (c0 * h * hd * 4) as u64), Arg::I(h as i32), Arg::I(hd as i32), Arg::P(freqs.ptr), Arg::I(rd as i32), Arg::P(dc)]).unwrap();
+            }
+            g.sync().unwrap();
+            let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+            let (want_o, got_o): (Vec<f32>, Vec<f32>) = (g.download(o_ref.ptr, b * h * hd).unwrap(), g.download(o.ptr, b * h * hd).unwrap());
+            assert!(bits(&want_o, &got_o), "B={b} part_ld={part_ld}: merged attention output differs");
+            assert!(bits(&g.download::<f32>(kv_ref.ptr, b * hd).unwrap(), &g.download::<f32>(kv_run.ptr, b * hd).unwrap()), "B={b}: normalized kv rows differ");
+            for s in 0..b {
+                let want: Vec<f32> = g.download(parts_ref[s].ptr, splits(s) * h * (hd + 2)).unwrap();
+                assert!(bits(&want, &got_parts[s]), "B={b} part_ld={part_ld}: stream {s} split partials differ");
+                let (wr, wb): (Vec<u16>, Vec<u16>) = (g.download(wins[s].0.ptr, w * hd).unwrap(), g.download(wins_run[s].ptr, w * hd).unwrap());
+                assert!(wr == wb, "B={b}: stream {s} window ring differs");
+            }
+        }
+    }
+}
