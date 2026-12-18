@@ -213,9 +213,10 @@ extern "C" __global__ void fake_fp8(float *x, int n) {
 
 // decode KV head in one launch: rmsnorm in place (no rounding), RoPE on its last rd dims at `pos`, fake FP8 per 32, then
 // bf16 into the window slot `dst`. Same arithmetic as rmsnorm (block 1024) + rope + fake_fp8 + store_bf16. Grid 1,
-// block 1024 (n <= 1024).
-extern "C" __global__ void kv_norm_rope_store(float *x, const float *w, int n, float eps, const float *freqs, int rd, int pos,
-                                              __nv_bfloat16 *dst) {
+// block 1024 (n <= 1024). The body is a device function so kv_norm_rope_store_batch (batch32_kernels.cuh) runs the very
+// same code per stream.
+__device__ __forceinline__ void kv_norm_rope_store_body(float *x, const float *w, int n, float eps, const float *freqs, int rd, int pos,
+                                                        __nv_bfloat16 *dst) {
   __shared__ float sh[32];
   float s = 0.f;
   for (int i = threadIdx.x; i < n; i += blockDim.x) s += x[i] * x[i];
@@ -243,6 +244,10 @@ extern "C" __global__ void kv_norm_rope_store(float *x, const float *w, int n, f
     x[i] = v;
     dst[i] = __float2bfloat16(v);
   }
+}
+extern "C" __global__ void kv_norm_rope_store(float *x, const float *w, int n, float eps, const float *freqs, int rd, int pos,
+                                              __nv_bfloat16 *dst) {
+  kv_norm_rope_store_body(x, w, n, eps, freqs, rd, pos, dst);
 }
 
 // FP4 E2M1 per block (16 or 32, one warp handles 32 values = 1 or 2 blocks); e4m3s: scale kind
@@ -492,8 +497,9 @@ extern "C" __global__ void sparse_attn_merge(const float *part, int S, const flo
 // decode (T = 1): sparse_attn_merge, then the inverse RoPE on each head's last rd dims at `pos` (rope with inverse = 1)
 // and fake FP8 per 32 values (fake_fp8), in one launch, bit-identical to the three: thread tid holds dims 2 tid, 2 tid + 1
 // (a RoPE pair when 2 tid >= hd - rd), and 16 threads hold a fake-FP8 block of 32. Grid (1, H), block hd / 2 (= 256).
-extern "C" __global__ void sparse_attn_merge_rf(const float *part, int S, const float *sinks, float *o, int H, int hd,
-                                                const float *freqs, int rd, int pos) {
+// The body is a device function so sparse_attn_merge_rf_batch (batch32_kernels.cuh) runs the very same code per stream.
+__device__ __forceinline__ void sparse_attn_merge_rf_body(const float *part, int S, const float *sinks, float *o, int H, int hd,
+                                                          const float *freqs, int rd, int pos) {
   int h = blockIdx.y, tid = threadIdx.x;
   const float *p0 = part + (size_t)h * (hd + 2);
   size_t zs = (size_t)H * (hd + 2);
@@ -529,6 +535,10 @@ extern "C" __global__ void sparse_attn_merge_rf(const float *part, int S, const 
   float *oh = o + (size_t)h * hd;
   oh[2 * tid] = e4m3_round(fminf(fmaxf(x0 / sc, -448.f), 448.f)) * sc;
   oh[2 * tid + 1] = e4m3_round(fminf(fmaxf(x1 / sc, -448.f), 448.f)) * sc;
+}
+extern "C" __global__ void sparse_attn_merge_rf(const float *part, int S, const float *sinks, float *o, int H, int hd,
+                                                const float *freqs, int rd, int pos) {
+  sparse_attn_merge_rf_body(part, S, sinks, o, H, hd, freqs, rd, pos);
 }
 
 // ---------------------------------------------------------------- attention (prefill, tensor cores)
@@ -1686,6 +1696,8 @@ extern "C" __global__ void swiglu_s(const float *g, const float *u, float *h, in
 #include "loop.cuh"
 // custom sm_75 kernels (indexer_score_tc75, sparse_attn_tile75, gemv_q8_imma75); trap stubs elsewhere
 #include "turing_custom.cuh"
+// batched B <= 32 decode kernels (gpumodel/batch.rs): per-stream attention launches in one, the MoE experts in one pass
+#include "batch32_kernels.cuh"
 
 // ---------------------------------------------------------------- cross-device expert handoff (mapped host memory)
 // xch layout (bytes): route_flag @0, cpu_flag @64, gpu1_flag @128, ntok @192, sel[32][8] i32 @1024, wts[32][8] f32 @2048,

@@ -12,11 +12,17 @@
 //!     `gemv_q5s8`), so once for all streams up to 8 and `ceil(B / 8)` times beyond. Q6 planes (and the shared expert's) are the
 //!     exception: from 4 streams (`DSX_Q6K_HMMA`) one fused f16 tensor-core GEMM (`GpuModel::gemv_q6k_hmma`) reads them once for all
 //!     `B <= MAX_BATCH`.
-//!   - Per-stream KV update, indexer, and `sparse_attn_tile75` + `sparse_attn_merge_rf` index each
-//!     stream's own `KvSlot` buffers directly (~25 us/stream/layer).
+//!   - Per-stream KV compression and indexer run per stream; the window stores (`kv_norm_rope_store_batch`: one launch for
+//!     all streams) and the attention (`sparse_attn_tile75_batch` + `sparse_attn_merge_rf_batch`: one launch each per chunk
+//!     of 8 streams) take every stream's `KvSlot` pointers from per-layer descriptors (`AttnDesc`), in place of three
+//!     launches per stream and layer. `DSX_BATCH_ATTN=0` restores the per-stream launches.
 //!   - Routed + shared MoE runs through `moe_fast_t(li, x, a, B)` across GPU0 + GPU1 + Broadwell AVX2
-//!     multi-token CPU worker (where `nt=4` costs only 1.54x of `nt=1`!). The GPUs' resident experts run in tiles of 8
-//!     tokens (`GpuExperts::run_device_fast`), the CPU's in tiles of 8 per expert (`qdot::dot_rows_sel`).
+//!     multi-token CPU worker (where `nt=4` costs only 1.54x of `nt=1`!). The GPUs' resident experts run in one pass over
+//!     all B tokens (`GpuExperts::run_device_fast`: `moe_gu_fast32` / `moe_down_fast32` walk the groups of 8 tokens inside
+//!     a block, 5 launches a layer instead of 4 per tile; `DSX_MOE_BATCH32=0` runs tiles of 8 again), the CPU's in one
+//!     `CpuMoe::forward` over all B tokens (an expert once, its tokens in tiles of 8 per row slab: `qdot::dot_rows_sel`;
+//!     under `DSX_DEFER=R` once per set, the experts of ranks below R and the deferred ones are two `forward` calls, so an
+//!     expert picked at both kinds of rank is read twice).
 //!   - No host sync inside the pass: step inputs are staged in pinned memory and uploaded asynchronously, and the Engram
 //!     rows of all streams are gathered by a helper thread while layer 0 runs (the only sync is the logits download).
 //!
@@ -29,7 +35,7 @@
 
 use anyhow::{Result, anyhow, ensure};
 
-use super::{GpuModel, RowResidual};
+use super::{ATTN_SPLITS_MAIN, GpuModel, RowResidual};
 use crate::gguf::GType;
 use crate::gpu::{Arg, Buf, HostBuf};
 use crate::handoff::MAX_BATCH;
@@ -159,6 +165,11 @@ pub struct BatchScratch {
     eng_kv: Buf,  // [rows][(hc + 1) * dim] f32
     logits: Buf,  // [rows][vocab] f32
     hc_part: Buf, // [rows][25][HC_SPLITS] f32: split partial dots of the hyper-connection mixes
+    /// [n_layers][rows] [`AttnDesc`]: layer `li`'s per-stream attention descriptors (the batched attention kernels' view of
+    /// every stream's KV slot), uploaded from `attn_host` once per layer
+    attn: Buf,
+    /// pinned: `attn`'s staging, one region per layer so the async uploads of a step never see a later layer's writes
+    attn_host: HostBuf,
     /// pinned: the step's inputs, laid out as [`Stage`]
     stage: HostBuf,
     /// streams the buffers hold (`new`'s `rows`)
@@ -174,6 +185,33 @@ fn batch_prof() -> bool {
     static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *P.get_or_init(|| std::env::var("DSX_BATCH_PROF").is_ok_and(|v| v == "1"))
 }
+
+/// DSX_BATCH_ATTN=0 (read once): the per-stream attention launches (`kv_norm_rope_store`, `sparse_attn_tile75`,
+/// `sparse_attn_merge_rf` once per stream and layer) of the step before the batched kernels. Default: one launch of each
+/// per layer (the tile and merge per chunk of `MAXT` streams, the size of the split-partials buffer).
+fn batch_attn() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DSX_BATCH_ATTN").map_or(true, |v| v != "0"))
+}
+
+/// One stream's view of its KV slot for one layer: `BatchAttn` in batch32_kernels.cuh (same layout, 40 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AttnDesc {
+    /// the layer's window ring [window][head_dim] bf16
+    win: u64,
+    /// the compressed cache the layer attends (0 without compressed rows)
+    comp: u64,
+    /// the stream's top-k row indices
+    comp_idx: u64,
+    /// compressed rows attended
+    k: i32,
+    /// attention splits of this stream
+    s: i32,
+    pos: i32,
+    pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<AttnDesc>() == 40);
 
 /// Splits of the 16K-long hyper-connection dots: the single-token decode's `hc_mixes` uses 8, and so must every batch row
 /// (a different reduction tree changes the mixes in the last float bit, and the routers amplify that into other experts)
@@ -206,7 +244,13 @@ impl BatchScratch {
         // + the growth of the main GPU's `actq` for the fused Q6 GEMM's f16 rows (`reserve_batch_rows`, only when that GEMM can run): none while
         // the widest activation row of `rows` streams fits the 1 MiB (Maya: up to 15 rows), 1 MiB at 32. (Reserved on any arch: a MiB of slack.)
         let q6k = if super::q6k_hmma_min_m() <= rows { super::q6k_x16_bytes(&m.cfg, rows).saturating_sub(super::ACTQ_BYTES) } else { 0 };
-        (16 << 20) + Self::estimate_bytes(m, rows) - Self::estimate_bytes(m, rows.min(crate::handoff::MAXT)) + 3 * more * m.cfg.dim * 4 + q6k
+        (16 << 20)
+            + Self::estimate_bytes(m, rows)
+            - Self::estimate_bytes(m, rows.min(crate::handoff::MAXT))
+            + 3 * more * m.cfg.dim * 4
+            + q6k
+            // the main GPU's expert scratch for the one-pass MoE kernels (`GpuExperts::reserve_rows`)
+            + crate::experts::GpuExperts::fast_rows_bytes(m.cfg.dim, m.cfg.inter, rows)
     }
 
     /// GPU0 bytes of the step buffers `new` allocates for `rows` streams (the pinned staging is host memory), so a caller
@@ -214,8 +258,8 @@ impl BatchScratch {
     pub fn estimate_bytes(m: &Model, rows: usize) -> usize {
         let c = &m.cfg;
         let eng_per = (c.engram_ngram.saturating_sub(1)) * c.engram_heads * c.engram_dim;
-        // per row, in the field order of `new`: h x a qr q kv o r mix_a mix_f pos tokp eng_in eng_kv logits hc_part
-        let row = c.hc * c.dim + c.dim + c.dim + c.q_lora + 2 * c.n_heads * c.head_dim + c.head_dim + c.o_groups * c.o_lora + 24 + 2 * 24 + 1 + 256 + eng_per.max(1) + (c.hc + 1) * c.dim + c.vocab + 25 * HC_SPLITS;
+        // per row, in the field order of `new`: h x a qr q kv o r mix_a mix_f pos tokp eng_in eng_kv logits hc_part attn
+        let row = c.hc * c.dim + c.dim + c.dim + c.q_lora + 2 * c.n_heads * c.head_dim + c.head_dim + c.o_groups * c.o_lora + 24 + 2 * 24 + 1 + 256 + eng_per.max(1) + (c.hc + 1) * c.dim + c.vocab + 25 * HC_SPLITS + c.n_layers * std::mem::size_of::<AttnDesc>() / 4;
         rows * row * 4
     }
 
@@ -246,12 +290,14 @@ impl BatchScratch {
             eng_kv: fz(rows * (c.hc + 1) * c.dim)?,
             logits: fz(rows * c.vocab)?,
             hc_part: fz(rows * 25 * HC_SPLITS)?,
+            attn: g.alloc_zeroed(c.n_layers * rows * std::mem::size_of::<AttnDesc>())?,
+            attn_host: HostBuf::new(c.n_layers * rows * std::mem::size_of::<AttnDesc>())?,
             stage: HostBuf::new(4 * rows * (c.hc * c.dim + 24 + 1 + 256))?,
             rows,
             n_h: rows * c.hc * c.dim,
             eng_host: HostBuf::new(4 * rows * c.engram_layers.len() * eng_per.max(1))?,
         };
-        let got: usize = [&s.h, &s.x, &s.a, &s.qr, &s.q, &s.kv, &s.o, &s.r, &s.mix_a, &s.mix_f, &s.pos, &s.tokp, &s.eng_in, &s.eng_kv, &s.logits, &s.hc_part].iter().map(|b| b.bytes).sum();
+        let got: usize = [&s.h, &s.x, &s.a, &s.qr, &s.q, &s.kv, &s.o, &s.r, &s.mix_a, &s.mix_f, &s.pos, &s.tokp, &s.eng_in, &s.eng_kv, &s.logits, &s.hc_part, &s.attn].iter().map(|b| b.bytes).sum();
         ensure!(got == Self::estimate_bytes(gm.m, rows), "BatchScratch::estimate_bytes ({}) is out of step with what new allocated ({got})", Self::estimate_bytes(gm.m, rows));
         Ok(s)
     }
@@ -277,6 +323,18 @@ impl BatchScratch {
                 tokp: std::slice::from_raw_parts_mut(h.add(nh + np + nq) as *mut i32, nt),
             }
         }
+    }
+}
+
+impl BatchScratch {
+    /// Layer `li`'s `rows` attention descriptors: the pinned host staging to fill and the device address it uploads to.
+    /// `decode_batch_step` holds `&mut GpuModel`, so one step at a time writes them, and the GPU's reads (the async upload)
+    /// are complete when the step returns (its logits download is a stream sync).
+    #[allow(clippy::mut_from_ref)]
+    fn attn_stage(&self, li: usize) -> (&mut [AttnDesc], u64) {
+        let off = li * self.rows;
+        let host = unsafe { std::slice::from_raw_parts_mut((self.attn_host.host_ptr() as *mut AttnDesc).add(off), self.rows) };
+        (host, self.attn.ptr + (off * std::mem::size_of::<AttnDesc>()) as u64)
     }
 }
 
@@ -418,8 +476,8 @@ impl GpuModel<'_> {
     ///
     /// * When `B == 1`, delegates to the single-token `step` path via O(1) slot swap (getting full Hybrid Dense-TP2).
     /// * When `2 <= B <= MAX_BATCH`, batches all dense projections, shared experts, and routed MoE (`moe_fast_t`) across
-    ///   all `B` streams, so weights are read once per step (once per 8 streams for the dense GEMMs and the GPU experts,
-    ///   whose kernels hold at most `MAXT` = 8 rows).
+    ///   all `B` streams, so weights are read once per step (once per 8 streams for the dense GEMMs, whose kernels hold
+    ///   at most `MAXT` = 8 rows; the GPU experts read an expert once for all streams unless `DSX_MOE_BATCH32=0`).
     ///
     /// `DSX_DEFER=R` applies to every row: the CPU experts a row's router ranked R or lower enter that row's residual one
     /// layer later (`moe_fast_rows`), so GPU0 runs the next layer's attention, dense half and own experts while the CPU
@@ -507,6 +565,8 @@ impl GpuModel<'_> {
         let oa_rows = c.o_groups * c.o_lora;
         let scale = 1.0 / (hd as f32).sqrt();
         let tile_k = if self.attn_tile75 && hd == 512 { "sparse_attn_tile75" } else { "sparse_attn_tile" };
+        // the batched attention kernels are the 16-head tile75 kernel's, so they need the same head dim as `tile_k` above
+        let batched = batch_attn() && self.attn_tile75 && hd == 512 && nh % 16 == 0;
         let dump = std::env::var_os("DSX_DUMP").is_some() && active.iter().any(|&si| slots[si].pos < 4);
 
         for li in 0..c.n_layers {
@@ -552,8 +612,12 @@ impl GpuModel<'_> {
                 self.gemv_t_b(&l.kv, scratch.x.ptr, scratch.kv.ptr, b)?;
             }
 
-            // 3d. Per-stream window store, optional KV compression & indexer, and sparse attention.
+            // 3d. Per-stream window store, optional KV compression & indexer, and sparse attention. Batched (the default): the
+            // loop runs each stream's compression and indexer and collects its KV pointers into descriptors, then three
+            // launches (per chunk of MAXT streams for the attention) store every stream's window row and attend; the window
+            // store and the compression do not read each other's buffers, so their order across streams does not matter.
             let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
+            let (descs, descs_dev) = scratch.attn_stage(li);
             for (bi, &si) in active.iter().enumerate() {
                 let sl = &mut slots[si];
                 let t = sl.pos;
@@ -566,13 +630,15 @@ impl GpuModel<'_> {
 
                 let l = &self.layers[li];
                 let win_ptr = sl.layers[li].window.ptr;
-                self.g.launch(
-                    self.k["kv_norm_rope_store"],
-                    (1, 1, 1),
-                    1024,
-                    0,
-                    &[Arg::P(kv_i), Arg::P(l.kv_norm.ptr), Arg::I(hd as i32), Arg::F(c.eps), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32), Arg::P(win_ptr + ((t % w) * hd * 2) as u64)],
-                )?;
+                if !batched {
+                    self.g.launch(
+                        self.k["kv_norm_rope_store"],
+                        (1, 1, 1),
+                        1024,
+                        0,
+                        &[Arg::P(kv_i), Arg::P(l.kv_norm.ptr), Arg::I(hd as i32), Arg::F(c.eps), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32), Arg::P(win_ptr + ((t % w) * hd * 2) as u64)],
+                    )?;
+                }
 
                 let mut n_comp_rows = 0usize;
                 if compressed {
@@ -616,6 +682,10 @@ impl GpuModel<'_> {
                 let l = &self.layers[li];
                 let comp_ptr = if n_comp_rows > 0 { sl.layers[sl.comp_src].comp_cache.as_ref().unwrap().ptr } else { 0 };
                 let s = self.attn_splits(hd, w + n_comp_rows)?;
+                if batched {
+                    descs[bi] = AttnDesc { win: win_ptr, comp: comp_ptr, comp_idx: sl.comp_idx.ptr, k: n_comp_rows as i32, s: s as i32, pos: t as i32, pad: 0 };
+                    continue;
+                }
                 self.g.launch(
                     self.k[tile_k],
                     (1, (nh / 16) as u32, s as u32),
@@ -630,6 +700,41 @@ impl GpuModel<'_> {
                     0,
                     &[Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(l.sinks.ptr), Arg::P(o_i), Arg::I(nh as i32), Arg::I(hd as i32), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32)],
                 )?;
+            }
+            if batched {
+                let l = &self.layers[li];
+                self.g.htod(descs_dev, &descs[..b])?;
+                // every stream's window row in one launch
+                self.g.launch(
+                    self.k["kv_norm_rope_store_batch"],
+                    (b as u32, 1, 1),
+                    1024,
+                    0,
+                    &[Arg::P(scratch.kv.ptr), Arg::P(l.kv_norm.ptr), Arg::I(hd as i32), Arg::F(c.eps), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::P(descs_dev), Arg::I(w as i32)],
+                )?;
+                // Attention and merge per chunk of MAXT streams: every stream of a chunk keeps its split partials in a slot of
+                // `attn_part` (the 8 `ATTN_SPLITS_MAIN`-split slots it has always had), so the buffer, and with it the
+                // experts' placement, is the same as without batching. Each stream runs its own split count (`attn_splits`),
+                // so a stream's output is the single-stream launch's.
+                let part_ld = ATTN_SPLITS_MAIN * nh * (hd + 2);
+                for (c0, n) in crate::handoff::token_tiles(b) {
+                    let dc = descs_dev + (c0 * std::mem::size_of::<AttnDesc>()) as u64;
+                    let s_max = descs[c0..c0 + n].iter().map(|d| d.s).max().unwrap_or(1).max(1) as u32;
+                    self.g.launch(
+                        self.k["sparse_attn_tile75_batch"],
+                        (n as u32, (nh / 16) as u32, s_max),
+                        256,
+                        0,
+                        &[Arg::P(scratch.q.ptr + (c0 * nh * hd * 4) as u64), Arg::P(scratch.tokp.ptr + (c0 * 256 * 4) as u64), Arg::I(256), Arg::I(w as i32), Arg::P(self.attn_part.ptr), Arg::I(part_ld as i32), Arg::P(dc), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale)],
+                    )?;
+                    self.g.launch(
+                        self.k["sparse_attn_merge_rf_batch"],
+                        (n as u32, nh as u32, 1),
+                        (hd / 2) as u32,
+                        0,
+                        &[Arg::P(self.attn_part.ptr), Arg::I(part_ld as i32), Arg::P(l.sinks.ptr), Arg::P(scratch.o.ptr + (c0 * nh * hd * 4) as u64), Arg::I(nh as i32), Arg::I(hd as i32), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::P(dc)],
+                    )?;
+                }
             }
 
             // 3e. Batched grouped o_a, bf16 rounding, o_b, and attention hc_post across all B streams!

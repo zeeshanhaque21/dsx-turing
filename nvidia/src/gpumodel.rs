@@ -492,6 +492,7 @@ pub const KERNELS: &[&str] = &[
     "gemv_q8r1_col", "gemv_q6g4_1_col", "gemv_q5g4_1_col", "tp2_publish", "tp2_fetch", "add_inplace_vol",
     "hc_add_post_rows", "argmax_f32",
     "q6k_act_f16_75", "q6k_gemm_hmma75_m16_r64", "q6k_gemm_hmma75_m16_r32", "q6k_gemm_hmma75_m16_r16", "q6k_gemm_hmma75_m32_r64", "q6k_gemm_hmma75_m32_r32", "q6k_gemm_hmma75_m32_r16",
+    "kv_norm_rope_store_batch", "sparse_attn_tile75_batch", "sparse_attn_merge_rf_batch",
 ];
 
 /// bytes of `actq`, the dense GEMVs' activation scratch (the INT8 path's int8 rows in its first 512 KB and f32 scales after them, the fused
@@ -567,6 +568,7 @@ impl<'m> GpuModel<'m> {
             for n in ["q6k_gemm_hmma75_m16_r64", "q6k_gemm_hmma75_m16_r32", "q6k_gemm_hmma75_m16_r16", "q6k_gemm_hmma75_m32_r64", "q6k_gemm_hmma75_m32_r32", "q6k_gemm_hmma75_m32_r16"] {
                 let _ = g.set_smem_carveout(k[n], 100);
             }
+            let _ = g.set_smem_carveout(k["sparse_attn_tile75_batch"], 100);
         }
         prefill::load_optional_kernels(&g, &mut k)?;
         let c = &m.cfg;
