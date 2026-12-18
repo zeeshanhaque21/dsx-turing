@@ -4,6 +4,7 @@ use dsx::experts::{KS, ExpCfg, GpuExperts, RawExpert, repack, repacked_id};
 use dsx::formats::dequant_row;
 use dsx::gguf::GType;
 use dsx::gpu::*;
+use std::time::Instant;
 
 fn rng(seed: &mut u64) -> u64 {
     *seed ^= *seed << 13;
@@ -602,5 +603,149 @@ fn batch_attention_matches_single_stream_launches() {
                 assert!(wr == wb, "B={b}: stream {s} window ring differs");
             }
         }
+    }
+}
+
+/// IQ1_S decode (`tile_iq1s`, grid in shared memory): `run_device_fast` over a store of IQ1_S experts at B = 1, 4, 8 against the CPU
+/// emulation of quant_act + moe_*_fast (negative scales, every qh scale / delta-sign pattern from random blocks), every token of a batch
+/// bit-identical to the same token alone, the one-pass 32-token kernels (same tile) bit-identical to tiles of 8 at B = 16 and 32, then the
+/// weight bandwidth of the call. ncu measured 117-147 GB/s of the 616 GB/s for the previous kernels (grid gather through L1); run this on
+/// the same rig for the new figure and A/B it against a build of 9cb6494:
+/// `cargo test --release --features cuda --test gpu_expert_fast test_iq1s_moe_fast_speed_and_parity -- --nocapture`.
+/// The timed call includes its two quant_act launches (not subtracted); GB/s counts each distinct expert's gate + up + down bytes once.
+#[test]
+fn test_iq1s_moe_fast_speed_and_parity() {
+    let g = Gpu::new(0).unwrap();
+    let mut seed = 0x1b5e_7a11_c0de_f00du64;
+    let c = ExpCfg { n_layers: 2, n_experts: 16, inter: 2304, dim: 5120, lim: 10.0, rot: 0 };
+    let mut mats: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = (0..c.n_experts)
+        .map(|_| {
+            (
+                random_rows(GType::Iq1S, c.inter, c.dim, &mut seed),
+                random_rows(GType::Iq1S, c.inter, c.dim, &mut seed),
+                random_rows(GType::Iq1S, c.dim, c.inter, &mut seed),
+            )
+        })
+        .collect();
+    for m in mats.iter_mut() {
+        for raw in [&mut m.0, &mut m.1, &mut m.2] {
+            for blk in (0..raw.len() / 50).step_by(5) {
+                raw[blk * 50 + 1] |= 0x80; // negative d (f16 sign bit)
+            }
+        }
+    }
+    let items: Vec<((usize, usize), RawExpert)> =
+        mats.iter().enumerate().map(|(e, m)| ((1, e), RawExpert { gate: &m.0, up: &m.1, down: &m.2, gu: GType::Iq1S, dn: GType::Iq1S })).collect();
+    let mut new = GpuExperts::build(&g, c, &items, true).unwrap();
+    assert!(new.is_fast());
+    let k = 6;
+    let expert_bytes = (3 * c.inter * c.dim / 256 * 50) as f64;
+    // t tokens' picks (k distinct of the 16 experts each), weights and activations, uploaded
+    let draw = |t: usize, seed: &mut u64, new: &GpuExperts| -> (Vec<i32>, Vec<f32>, Vec<f32>) {
+        let mut sel = vec![0i32; t * k];
+        for tt in 0..t {
+            let mut picked = vec![];
+            while picked.len() < k {
+                let e = (rng(seed) % c.n_experts as u64) as i32;
+                if !picked.contains(&e) {
+                    picked.push(e);
+                }
+            }
+            sel[tt * k..(tt + 1) * k].copy_from_slice(&picked);
+        }
+        let wts: Vec<f32> = (0..t * k).map(|_| 0.05 + (rng(seed) % 100) as f32 * 0.003).collect();
+        let x: Vec<f32> = random_x(t * c.dim, 1.0, seed);
+        g.htod_sync(new.sel.ptr, &sel).unwrap();
+        g.htod_sync(new.wts.ptr, &wts).unwrap();
+        g.htod_sync(new.x.ptr, &x).unwrap();
+        (sel, wts, x)
+    };
+    // the timed loop: the whole call, warm
+    let bench = |new: &GpuExperts, sel: &[i32], t: usize, one_pass: bool, what: &str| {
+        let mut d = sel.to_vec();
+        d.sort();
+        d.dedup();
+        for _ in 0..5 {
+            new.run_device_fast_mode(&g, 1, new.sel.ptr, new.wts.ptr, k, t, new.x.ptr, new.out.ptr, one_pass).unwrap();
+        }
+        g.sync().unwrap();
+        let n = 100;
+        let t0 = Instant::now();
+        for _ in 0..n {
+            new.run_device_fast_mode(&g, 1, new.sel.ptr, new.wts.ptr, k, t, new.x.ptr, new.out.ptr, one_pass).unwrap();
+        }
+        g.sync().unwrap();
+        let us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        let gbs = d.len() as f64 * expert_bytes / (us * 1e-6) / 1e9;
+        eprintln!("iq1s moe {what} B={t}: {us:.1} us/call, {} distinct experts ({:.1} MB of weights), {gbs:.1} GB/s of weights (previous kernels, ncu: 117-147)", d.len(), d.len() as f64 * expert_bytes / 1e6);
+        assert!(us > 0.0 && gbs.is_finite());
+    };
+    for t in [1usize, 4, 8] {
+        let (sel, wts, x) = draw(t, &mut seed, &new);
+        new.run_device_fast(&g, 1, new.sel.ptr, new.wts.ptr, k, t, new.x.ptr, new.out.ptr).unwrap();
+        let got: Vec<f32> = g.download(new.out.ptr, t * c.dim).unwrap();
+        // the CPU emulation of quant_act + moe_gu_fast + quant_act + moe_down_fast
+        let mut emu = vec![0f32; t * c.dim];
+        let xq: Vec<Vec<f32>> = (0..t).map(|tt| quantized(&x[tt * c.dim..(tt + 1) * c.dim])).collect();
+        for (e, m) in mats.iter().enumerate() {
+            let users: Vec<(usize, usize)> = (0..t).filter_map(|tt| sel[tt * k..(tt + 1) * k].iter().position(|&s| s == e as i32).map(|j| (tt, j))).collect();
+            if users.is_empty() {
+                continue;
+            }
+            let xs: Vec<&[f32]> = users.iter().map(|&(tt, _)| xq[tt].as_slice()).collect();
+            let (gt, ut) = (mat_dots(GType::Iq1S, &m.0, c.inter, c.dim, &xs), mat_dots(GType::Iq1S, &m.1, c.inter, c.dim, &xs));
+            let hs: Vec<Vec<f32>> = users
+                .iter()
+                .enumerate()
+                .map(|(n, &(tt, j))| {
+                    let h: Vec<f32> = (0..c.inter)
+                        .map(|r| {
+                            let (gv, uv) = (gt[n][r].min(c.lim), ut[n][r].clamp(-c.lim, c.lim));
+                            bf16r(gv / (1.0 + (-gv).exp()) * uv * wts[tt * k + j])
+                        })
+                        .collect();
+                    quantized(&h)
+                })
+                .collect();
+            let hr: Vec<&[f32]> = hs.iter().map(|v| v.as_slice()).collect();
+            let o = mat_dots(GType::Iq1S, &m.2, c.dim, c.inter, &hr);
+            for (n, &(tt, _)) in users.iter().enumerate() {
+                for r in 0..c.dim {
+                    emu[tt * c.dim + r] += o[n][r];
+                }
+            }
+        }
+        let ee = err(&emu, &got);
+        eprintln!("iq1s moe B={t}: vs the CPU emulation of quant_act + moe_*_fast: max err {ee:.1e} (of rms)");
+        assert!(ee < 1e-3, "IQ1_S moe_*_fast semantics at B={t}");
+        // every token of the batch is bit-identical to the same token alone
+        if t > 1 {
+            for tt in 0..t {
+                g.htod_sync(new.sel.ptr, &sel[tt * k..(tt + 1) * k]).unwrap();
+                g.htod_sync(new.wts.ptr, &wts[tt * k..(tt + 1) * k]).unwrap();
+                g.htod_sync(new.x.ptr, &x[tt * c.dim..(tt + 1) * c.dim]).unwrap();
+                new.run_device_fast(&g, 1, new.sel.ptr, new.wts.ptr, k, 1, new.x.ptr, new.out.ptr).unwrap();
+                let one: Vec<f32> = g.download(new.out.ptr, c.dim).unwrap();
+                assert!(one.iter().zip(&got[tt * c.dim..(tt + 1) * c.dim]).all(|(a, b)| a.to_bits() == b.to_bits()), "B={t}: token {tt} differs from the same token alone");
+            }
+            g.htod_sync(new.sel.ptr, &sel).unwrap();
+            g.htod_sync(new.wts.ptr, &wts).unwrap();
+            g.htod_sync(new.x.ptr, &x).unwrap();
+        }
+        bench(&new, &sel, t, true, "");
+    }
+    // B > 8: moe_gu_fast32 / moe_down_fast32 (the same tile, the table filled once per block for all groups of 8 tokens) against tiles of 8
+    let max_batch = dsx::handoff::MAX_BATCH;
+    new.reserve_rows(&g, max_batch).unwrap();
+    assert!(new.one_pass_ready(1, max_batch), "the one-pass kernels are not in use (unset DSX_MOE_BATCH32?)");
+    for t in [16usize, max_batch] {
+        let (sel, _, _) = draw(t, &mut seed, &new);
+        new.run_device_fast_mode(&g, 1, new.sel.ptr, new.wts.ptr, k, t, new.x.ptr, new.out.ptr, false).unwrap();
+        let tiles: Vec<f32> = g.download(new.out.ptr, t * c.dim).unwrap();
+        new.run_device_fast_mode(&g, 1, new.sel.ptr, new.wts.ptr, k, t, new.x.ptr, new.out.ptr, true).unwrap();
+        let one: Vec<f32> = g.download(new.out.ptr, t * c.dim).unwrap();
+        assert!(tiles.iter().zip(&one).all(|(a, b)| a.to_bits() == b.to_bits()), "B={t}: the one-pass kernels differ from tiles of 8");
+        eprintln!("iq1s moe B={t}: one pass bit-identical to tiles of 8");
+        bench(&new, &sel, t, true, "one-pass");
     }
 }
