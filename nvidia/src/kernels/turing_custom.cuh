@@ -831,7 +831,11 @@ __device__ __forceinline__ void q6h_gemm(const uint8_t *__restrict__ lo, const _
   uint4 wl[NPP], pre[PRE];
   uint2 wh[NPP];
   uint32_t wsd[NPP];
-  // global loads of pass p (weights p * 128 .. + 127): this thread's (row, group) records and activation segments
+  // global loads of pass p (weights p * 128 .. + 127): this thread's (row, group) records and activation segments. The lo plane streams
+  // (ldcs: 64 B per row and pass, whole sectors). hi (32 B) and sc (8 B) are slices of a sector that the next passes read again, so they
+  // take the normal caching path: with the evict-first hint every pass fetched the whole sector from DRAM again, 1.3 to 1.5x the
+  // matrix's bytes (ncu, q_b of 34.4 MB: 51.4 MB read at r32, 44.5 MB at r16, DRAM at 90% of peak on that waste); now 36.7 MB, and
+  // the kernels are 5 to 35% faster (isolated test, 8 streams).
   auto load_pass = [&](int p) {
 #pragma unroll
     for (int i = 0; i < NPP; i++) {
@@ -839,8 +843,8 @@ __device__ __forceinline__ void q6h_gemm(const uint8_t *__restrict__ lo, const _
       if (NPAIR % NT == 0 || pp < NPAIR) {
         const size_t row = (size_t)min(n0 + r, rows - 1), gi = (size_t)p * SG + q;
         wl[i] = __ldcs((const uint4 *)(lo + row * (k >> 1) + gi * 16));
-        wh[i] = __ldcs((const uint2 *)(hi + row * (k >> 2) + gi * 8));
-        wsd[i] = (uint32_t)__ldcs((const unsigned short *)(sc + row * (k >> 4) + gi * 2)) | ((uint32_t)__ldg((const unsigned short *)(d + row * nch + (p >> 1))) << 16);
+        wh[i] = __ldg((const uint2 *)(hi + row * (k >> 2) + gi * 8));
+        wsd[i] = (uint32_t)__ldg((const unsigned short *)(sc + row * (k >> 4) + gi * 2)) | ((uint32_t)__ldg((const unsigned short *)(d + row * nch + (p >> 1))) << 16);
       } else {
         wl[i] = make_uint4(0, 0, 0, 0), wh[i] = make_uint2(0, 0), wsd[i] = 0u;
       }
