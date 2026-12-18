@@ -1979,4 +1979,35 @@ mod tests {
         // and the same picks every time
         assert_eq!(picks(vec![1.0, 1.0, 0.5], vec![0.0; 3], 20), picks(vec![1.0, 1.0, 0.5], vec![0.0; 3], 20));
     }
+
+    /// every streamed expert goes to exactly one link, in proportion to the link weights: DSX_STREAM_MAIN_W is the main
+    /// GPU's weight against a streaming aux GPU's 1.0, so a main weight w takes w / (w + 1) of the experts (0 = the aux GPU
+    /// streams alone, the A/B control for the main GPU's share); two equal x16 links default to 1:1
+    #[test]
+    fn streamed_experts_split_over_the_links_by_weight() {
+        let split = |main_w: f64, n: usize| {
+            let mut p = LinkPlan { streamers: vec![0], bw: vec![main_w, 1.0], queued: vec![0.0; 2] };
+            let mut taken = [0usize; 2];
+            for _ in 0..n {
+                taken[p.pick(9.0e6)] += 1;
+            }
+            taken
+        };
+        for w in [0.5, 0.82, 1.0, 1.22, 2.0] {
+            for n in [0, 1, 2, 3, 255, 256, 257, 300] {
+                let t = split(w, n);
+                assert_eq!(t[0] + t[1], n, "w {w} n {n}: an expert dropped or taken twice");
+                assert!((t[0] as f64 - n as f64 * w / (w + 1.0)).abs() <= 1.0, "w {w} n {n}: {t:?}");
+            }
+        }
+        // a zero weight takes nothing, on either side
+        assert_eq!(split(0.0, 257), [0, 257]);
+        let mut main_only = LinkPlan { streamers: vec![0], bw: vec![1.0, 0.0], queued: vec![0.0; 2] };
+        assert!((0..257).all(|_| main_only.pick(9.0e6) == 0));
+        // equal x16 links weigh 1 against 1; the x16 + x4 pair the old default was tuned for weighs the main link 2
+        // (the weight is read from the environment once: skipped when it is set)
+        if std::env::var_os("DSX_STREAM_MAIN_W").is_none() {
+            assert_eq!((stream_main_weight(true), stream_main_weight(false)), (1.0, 2.0));
+        }
+    }
 }
