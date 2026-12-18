@@ -873,6 +873,16 @@ impl GpuModel<'_> {
         self.gemm_raw(pb, id, wp, sp, w.rows, w.cols, w.act_fp8, x, y, n)
     }
 
+    /// `gemm` for the dense matrices the batched decode step runs as one fused Q6 GEMM (q_a, q_b, kv, o_b): a verify pass of a few rows
+    /// takes the same GEMM (`gemv_t_step`, from `q6k_min_m` rows). The compressor, indexer and Engram matrices stay on `gemm`, as does
+    /// everything in a tiny prefill chunk, which is not a verify pass
+    fn gemm_d(&self, pb: &PrefillBufs, w: &DMat, x: u64, y: u64, n: usize) -> Result<()> {
+        if n <= crate::handoff::MAXT {
+            return self.gemv_t_step(w, x, y, n, false);
+        }
+        self.gemm(pb, w, x, y, n)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn gemm_raw(&self, pb: &PrefillBufs, ty: i32, wp: u64, sp: u64, rows: usize, cols: usize, act_fp8: bool, x: u64, y: u64, n: usize) -> Result<()> {
         let g = &self.g;
@@ -913,8 +923,9 @@ impl GpuModel<'_> {
     /// Attention runs batched as in prefill; the experts go through the decode handoff (main GPU / aux GPUs / CPU).
     pub fn verify(&mut self, pb: &PrefillBufs, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
         anyhow::ensure!(!tokens.is_empty() && tokens.len() <= crate::handoff::MAXT && self.worker.is_some(), "verify: 1..=8 tokens, handoff path");
-        self.verify_t = tokens.len();
         self.enqueue_aux(tokens.len())?;
+        // set only once nothing before the pass can fail, so an error leaves no stale verify flag (it now routes the Q6 GEMVs)
+        self.verify_t = tokens.len();
         self.g.bind();
         let r = self.prefill_pass(pb, tokens, true, true);
         self.verify_t = 0;
@@ -1046,7 +1057,7 @@ impl GpuModel<'_> {
         }
         if rows.len() > 1 && rows.len() <= crate::handoff::MAXT {
             // every row of a verify pass (rows 0..tn, contiguous): one pass over the head
-            self.gemv_t(&self.head, pb.x.ptr, pb.logits.ptr, rows.len())?;
+            self.gemv_t_step(&self.head, pb.x.ptr, pb.logits.ptr, rows.len(), false)?;
             let all: Vec<f32> = self.g.download(pb.logits.ptr, rows.len() * c.vocab)?;
             return Ok(Some(all.chunks(c.vocab).map(|r| r.to_vec()).collect()));
         }
@@ -1236,19 +1247,19 @@ impl GpuModel<'_> {
         let posr = rowp(pb.pos.ptr, 1, 4);
         let l = &self.layers[li];
         let lora = self.cur_lora;
-        self.gemm(pb, &l.q_a, x, pb.qr.ptr, n)?;
+        self.gemm_d(pb, &l.q_a, x, pb.qr.ptr, n)?;
         if let Some(lo) = &lora {
             self.lora_add(&lo.wq_a, x, d, false, pb.qr.ptr, c.q_lora, n, super::looped::Z_WQA, lo.scale)?;
         }
         self.rms_rows(pb.qr.ptr, &l.q_a_norm, pb.qr.ptr, c.q_lora, n, true)?;
         if pb.tmp.is_some() {
-            self.gemm(pb, &l.q_b, pb.qr.ptr, pb.q.ptr, n)?;
+            self.gemm_d(pb, &l.q_b, pb.qr.ptr, pb.q.ptr, n)?;
             if let Some(lo) = &lora {
                 self.lora_add(&lo.wq_b, pb.qr.ptr, c.q_lora, false, pb.q.ptr, nh * hd, n, super::looped::Z_WQB, lo.scale)?;
             }
             self.rope_rows(pb.q.ptr, nh, hd, compressed, posr, n, false)?;
         }
-        self.gemm(pb, &l.kv, x, pb.kv.ptr, n)?;
+        self.gemm_d(pb, &l.kv, x, pb.kv.ptr, n)?;
         if let Some(lo) = &lora {
             self.lora_add(&lo.wkv, x, d, false, pb.kv.ptr, hd, n, super::looped::Z_WKV, lo.scale)?;
         }
@@ -1325,7 +1336,7 @@ impl GpuModel<'_> {
         // queries use qr, so delaying q_b leaves their values and all equations unchanged.
         if pb.tmp.is_none() {
             let l = &self.layers[li];
-            self.gemm(pb, &l.q_b, pb.qr.ptr, pb.q.ptr, n)?;
+            self.gemm_d(pb, &l.q_b, pb.qr.ptr, pb.q.ptr, n)?;
             if let Some(lo) = &lora {
                 self.lora_add(&lo.wq_b, pb.qr.ptr, c.q_lora, false, pb.q.ptr, nh * hd, n, super::looped::Z_WQB, lo.scale)?;
             }
@@ -1357,20 +1368,26 @@ impl GpuModel<'_> {
         // grouped output projection: group gi takes o[:, gi*gsz..] -> r[:, gi*olora..]
         let gsz = nh * hd / c.o_groups;
         if n <= crate::handoff::MAXT && l.o_a.q6.is_some() && c.o_lora % 16 == 0 {
-            let ([lo, hi, sc, d_p], _, _) = l.o_a.planes(0);
+            let (planes, _, _) = l.o_a.planes(0);
+            let [lo, hi, sc, d_p] = planes;
             let oa_rows = c.o_groups * c.o_lora;
-            let kn = if l.o_a.ty == GType::Q5K { "gemv_q5g4" } else { "gemv_q6g4" };
-            self.g.launch(
-                self.k[kn],
-                ((oa_rows as u32).div_ceil(16), 1, 1),
-                128,
-                0,
-                &[
-                    Arg::P(lo), Arg::P(pb.attn_out()), Arg::P(pb.r.ptr),
-                    Arg::I(oa_rows as i32), Arg::I(gsz as i32), Arg::I(n as i32), Arg::I((nh * hd) as i32), Arg::I(oa_rows as i32),
-                    Arg::P(hi), Arg::P(sc), Arg::P(d_p), Arg::I(c.o_lora as i32), Arg::I(gsz as i32),
-                ],
-            )?;
+            // a verify pass of `q6k_min_m` rows or more: one fused f16 tensor-core GEMM, the weights read once (each group reads its slice of
+            // the row, as in the batched step); false = it does not apply (Q5_K, fewer rows, DSX_VERIFY_Q6K_HMMA=0, a tiny chunk): the tile below
+            let fused = self.verify_hmma() && l.o_a.ty != GType::Q5K && self.gemv_q6k_hmma(&planes, oa_rows, gsz, pb.attn_out(), nh * hd, pb.r.ptr, oa_rows, n, c.o_lora, gsz)?;
+            if !fused {
+                let kn = if l.o_a.ty == GType::Q5K { "gemv_q5g4" } else { "gemv_q6g4" };
+                self.g.launch(
+                    self.k[kn],
+                    ((oa_rows as u32).div_ceil(16), 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(lo), Arg::P(pb.attn_out()), Arg::P(pb.r.ptr),
+                        Arg::I(oa_rows as i32), Arg::I(gsz as i32), Arg::I(n as i32), Arg::I((nh * hd) as i32), Arg::I(oa_rows as i32),
+                        Arg::P(hi), Arg::P(sc), Arg::P(d_p), Arg::I(c.o_lora as i32), Arg::I(gsz as i32),
+                    ],
+                )?;
+            }
         } else {
             for gi in 0..c.o_groups {
                 // gather the group's columns: o is [n][nh*hd]; GEMM with ld = nh*hd needs a strided input -> copy via to_f16 per row block
@@ -1382,7 +1399,7 @@ impl GpuModel<'_> {
             self.lora_up(&lo.wo_a, pb.r.ptr, c.o_groups * c.o_lora, n, super::looped::Z_WOA, lo.scale)?;
         }
         self.g.launch(self.k["round_bf16"], ((nr as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.r.ptr), Arg::I(nr as i32)])?;
-        self.gemm(pb, &l.o_b, pb.r.ptr, rowp(pb.a.ptr, d, 4), n)?;
+        self.gemm_d(pb, &l.o_b, pb.r.ptr, rowp(pb.a.ptr, d, 4), n)?;
         if let Some(lo) = &lora {
             self.lora_add(&lo.wo_b, pb.r.ptr, c.o_groups * c.o_lora, false, rowp(pb.a.ptr, d, 4), d, n, super::looped::Z_WOB, lo.scale)?;
         }

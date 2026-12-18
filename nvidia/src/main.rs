@@ -860,10 +860,17 @@ fn main() -> Result<()> {
                     dg.set_prof(false);
                     // "auto": SpecControl picks the draft length per token from live costs and hit rates (0 = plain)
                     let variants: [(&str, usize, Option<f32>); 4] = [("block 3", 3, None), ("block 5", 5, None), ("conf>1", 5, Some(1.0)), ("auto", 0, None)];
+                    // DSX_SPEC_TOKENS=1: print the token ids of the plain run and of every variant (to decode and read them)
+                    let dump = std::env::var_os("DSX_SPEC_TOKENS").is_some();
+                    if dump {
+                        println!("[{pname}] tokens plain: {seq:?}");
+                    }
                     for (vname, maxl, thr) in variants {
                         gm.restore(snap)?;
                         dg.restore_rings(&gm)?;
                         let (mut out, mut passes, mut acc, mut steps, mut verified) = (vec![], 0usize, 0usize, 0usize, 0usize);
+                        // ms over the verified passes: verify_spec alone, the whole pass (verify + keep + observe), the draft before it
+                        let (mut v_ms, mut p_ms, mut d_ms) = (0f64, 0f64, 0f64);
                         let mut next = top(lg0, 1)[0].0;
                         let auto = maxl == 0;
                         let mut ctl = dsx::spec::SpecControl::new(ds.block);
@@ -894,6 +901,7 @@ fn main() -> Result<()> {
                             toks.extend_from_slice(&d[..l]);
                             let p0 = gm.pos;
                             let lv = gm.verify_spec(pb, &toks)?;
+                            v_ms += tv.elapsed().as_secs_f64() * 1e3;
                             let mut j = 0;
                             while j < l && top(&lv[j], 1)[0].0 == d[j] {
                                 j += 1;
@@ -906,6 +914,8 @@ fn main() -> Result<()> {
                                 ctl.note_conf(dsx::spec::top_prob(v));
                             }
                             ctl.note_pass(l, j, dms, tv.elapsed().as_secs_f64() * 1e3);
+                            p_ms += tv.elapsed().as_secs_f64() * 1e3;
+                            d_ms += dms;
                             out.push(next);
                             out.extend_from_slice(&d[..j]);
                             next = top(&lv[j], 1)[0].0;
@@ -917,13 +927,18 @@ fn main() -> Result<()> {
                         out.truncate(n);
                         let same = out.iter().zip(&seq).take_while(|(a, b)| a == b).count();
                         let tps = n as f64 / el;
-                        println!("[{pname}] spec {vname}: {:.2} tok/s vs plain {:.2} = {:.2}x; {passes} verify passes ({acc}/{verified} drafts accepted), {steps} plain steps; same as plain for the first {same}/{n} tokens", tps, 1e3 / step_ms, tps * step_ms / 1e3);
+                        println!("[{pname}] spec {vname}: {:.2} tok/s vs plain {:.2} = {:.2}x; {passes} verify passes ({acc}/{verified} drafts accepted), {steps} plain steps; same as plain for the first {same}/{n} tokens; per verified pass: verify {:.1} ms, whole pass {:.1} ms, draft {:.1} ms, {:.2} tokens", tps, 1e3 / step_ms, tps * step_ms / 1e3, v_ms / passes.max(1) as f64, p_ms / passes.max(1) as f64, d_ms / passes.max(1) as f64, (acc + passes) as f64 / passes.max(1) as f64);
+                        if dump {
+                            println!("[{pname}] tokens {vname}: {out:?}");
+                        }
                         if auto {
                             println!("[{pname}]   control: probe gap {}, conf {:.2} (paid at {:.2}), step {:.1} ms, draft {:.1} ms, verify ms by T {:?}, hit {:?}", ctl.probe_gap, ctl.conf, ctl.conf_paid, ctl.step_ms, ctl.draft_ms, ctl.verify_ms.iter().skip(1).map(|v| (v * 10.0).round() / 10.0).collect::<Vec<_>>(), ctl.hit.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>());
                         }
                         runs.push(format!("{{\"name\":\"{vname}\",\"tps\":{tps:.3},\"x\":{:.4},\"passes\":{passes},\"accepted\":{acc},\"verified\":{verified},\"steps\":{steps},\"same\":{same}}}", tps * step_ms / 1e3));
                     }
                 }
+                let (vf, vb) = dsx::gpumodel::verify_q6k_counts();
+                println!("[{pname}] verify-pass Q6 GEMVs of DSX_Q6K_HMMA_MIN_M rows or more, so far: {vf} fused, {vb} fell back to the old kernels");
                 println!("dspark-json {{\"name\":\"{pname}\",\"block\":{},\"step_ms\":{step_ms:.3},\"draft_ms\":{draft_ms:.3},\"spec\":[{}],\"drafts\":[{}]}}", ds.block, runs.join(","), rows.join(","));
             }
             if let Some(dg) = dg.as_ref() {
@@ -1045,7 +1060,8 @@ fn main() -> Result<()> {
                 let oracle = std::env::var_os("DSX_SPEC_ORACLE").is_some();
                 if oracle {
                     // the reference: greedy decode through 1-token verify passes, so speculative decoding (same
-                    // arithmetic) must reproduce it exactly, and its own continuation makes perfect drafts
+                    // arithmetic, when the verify passes stay below DSX_Q6K_HMMA_MIN_M rows or DSX_VERIFY_Q6K_HMMA=0,
+                    // else their Q6 GEMVs round x to f16) must reproduce it exactly, and its own continuation makes perfect drafts
                     let mut l = lg.clone();
                     out.clear();
                     let t = Instant::now();
@@ -1086,6 +1102,7 @@ fn main() -> Result<()> {
                 sam.index_prompt(&ids);
                 let mut gov = dsx::spec::verify_gov::VerifyGovernor::new((el * 1e3 / n.max(1) as f64).max(10.0));
                 let (mut passes, mut drafted, mut accepted) = (0usize, 0usize, 0usize);
+                let mut verify_ms = 0f64;
                 let t0 = Instant::now();
                 let mut next = top(&lg, 1)[0].0;
                 let mut last_pmax = dsx::spec::top_prob(&lg) as f32;
@@ -1129,6 +1146,7 @@ fn main() -> Result<()> {
                     let tv = Instant::now();
                     let lv = g2.verify_spec(&pb2, &toks)?;
                     let vms = tv.elapsed().as_secs_f64() * 1e3;
+                    verify_ms += vms;
                     let mut j = 0;
                     while j < drafts.len() && top(&lv[j], 1)[0].0 == drafts[j] {
                         j += 1;
@@ -1158,8 +1176,10 @@ fn main() -> Result<()> {
                 let el2 = t0.elapsed().as_secs_f64();
                 out2.truncate(n);
                 let same = out.iter().zip(&out2).take_while(|(a, b)| a == b).count();
-                println!("spec decode {} tokens in {el2:.2} s ({:.2} tok/s vs {:.2} plain); {passes} verify passes, {accepted}/{drafted} drafts accepted; same as plain decode for the first {same}/{n} tokens",
-                    out2.len(), out2.len() as f64 / el2, n as f64 / el);
+                println!("spec decode {} tokens in {el2:.2} s ({:.2} tok/s vs {:.2} plain); {passes} verify passes, {accepted}/{drafted} drafts accepted; same as plain decode for the first {same}/{n} tokens; per verify pass {:.1} ms and {:.2} tokens, {:.2} drafts offered",
+                    out2.len(), out2.len() as f64 / el2, n as f64 / el, verify_ms / passes.max(1) as f64, (accepted + passes) as f64 / passes.max(1) as f64, drafted as f64 / passes.max(1) as f64);
+                let (vf, vb) = dsx::gpumodel::verify_q6k_counts();
+                println!("verify-pass Q6 GEMVs of DSX_Q6K_HMMA_MIN_M rows or more, so far: {vf} fused, {vb} fell back to the old kernels");
                 return Ok(());
             }
             if bench_verify > 0 {

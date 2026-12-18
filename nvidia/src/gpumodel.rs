@@ -254,6 +254,9 @@ pub struct GpuModel<'m> {
     /// Turing sm_75: the batched decode step's Q6-plane GEMVs of at least this many rows are one fused f16 tensor-core GEMM
     /// (`gemv_q6k_hmma`; `q6k_hmma_min_m`: DSX_Q6K_HMMA / DSX_Q6K_HMMA_MIN_M), usize::MAX = never
     q6k_min_m: usize,
+    /// the verify passes of one stream (B = 1 speculative decoding, `verify_t > 0`) take that GEMM too, from `q6k_min_m` rows (DSX_VERIFY_Q6K_HMMA=0 keeps
+    /// them on `gemv_q6g4` / `gemv_q6s8`, the A/B baseline)
+    q6k_verify: bool,
     /// DSX_Q6K_HMMA_BN=16|32|64: rows per block of that GEMM, instead of the host's pick by row count
     q6k_bn: Option<usize>,
     post_attn_done: bool,
@@ -518,7 +521,8 @@ pub(crate) fn q6k_x16_bytes(c: &crate::model::Config, rows: usize) -> usize {
 
 /// Batched-step rows from which a Q6-plane GEMV runs as one fused f16 tensor-core GEMM (`q6k_gemm_hmma75_*`) instead of tiles of `MAXT` rows of
 /// `gemv_q6g4` / `gemv_q6s8` (usize::MAX = never). DSX_Q6K_HMMA=0 (or off / false) turns it off; unset 4; =1 from 2 rows; DSX_Q6K_HMMA_MIN_M=n from n rows
-/// (a row of a step is bit-identical in any step of at least that many rows; below it the old kernels run, and B = 1 always does).
+/// (a row of a step is bit-identical in any step of at least that many rows; below it the old kernels run, and a plain B = 1 step always does; a
+/// verify pass of one stream is such a step too unless DSX_VERIFY_Q6K_HMMA=0, `q6k_verify_on`).
 fn q6k_hmma_min_m() -> usize {
     static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *M.get_or_init(|| {
@@ -529,6 +533,20 @@ fn q6k_hmma_min_m() -> usize {
             _ => n.unwrap_or(4),
         }
     })
+}
+
+/// DSX_VERIFY_Q6K_HMMA: on unless "0" / "off" / "false" (and, in effect, only while DSX_Q6K_HMMA leaves the GEMM on: `q6k_min_m`)
+fn q6k_verify_on(v: Option<&str>) -> bool {
+    !matches!(v, Some("0" | "off" | "false"))
+}
+
+/// verify-pass Q6 GEMVs with at least `q6k_min_m` rows: [ran fused, fell back to the old kernels]. A fallback here is a scratch or shape the GEMM
+/// does not take (the rows below `q6k_min_m` are not counted), so a run can show that it never fell back silently
+static VERIFY_Q6K: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// (fused, fallbacks) of the verify passes so far, see `VERIFY_Q6K`
+pub fn verify_q6k_counts() -> (u64, u64) {
+    (VERIFY_Q6K[0].load(std::sync::atomic::Ordering::Relaxed), VERIFY_Q6K[1].load(std::sync::atomic::Ordering::Relaxed))
 }
 
 fn f32buf(g: &Gpu, v: &[f32]) -> Result<Buf> {
@@ -723,7 +741,9 @@ impl<'m> GpuModel<'m> {
             comp_idx: g.alloc_zeroed(4 * c.idx_topk)?,
             logits: fz(c.vocab)?,
             lat: fz(c.head_dim)?,
-            actq: g.alloc_zeroed(ACTQ_BYTES)?,
+            // a verify pass's f16 rows for the fused Q6 GEMM (up to MAXT of them) must fit too, or every verify GEMV would quietly run the old
+            // kernels: 524 KB at Maya's widest row, inside ACTQ_BYTES, so this only ever grows the scratch for a model with wider rows
+            actq: g.alloc_zeroed(if g.arch == 75 && q6k_hmma_min_m() <= crate::handoff::MAXT { ACTQ_BYTES.max(q6k_x16_bytes(c, crate::handoff::MAXT)) } else { ACTQ_BYTES })?,
             out0: fz(crate::handoff::MAXT * c.dim)?, // [t][dim]: verify passes run up to MAXT tokens (`reserve_batch_rows` grows it)
             tokp: g.alloc_zeroed(4 * 256)?,
             tokp_host: crate::gpu::HostBuf::new(1 << 20)?,
@@ -765,6 +785,7 @@ impl<'m> GpuModel<'m> {
             imma_q8: g.arch == 75 && std::env::var("DSX_IMMA_Q8").map_or(true, |v| v != "0"),
             imma_q8_t1: g.arch == 75 && std::env::var("DSX_IMMA_Q8_T1").is_ok_and(|v| v == "1"),
             q6k_min_m: if g.arch == 75 { q6k_hmma_min_m() } else { usize::MAX },
+            q6k_verify: g.arch == 75 && q6k_verify_on(std::env::var("DSX_VERIFY_Q6K_HMMA").ok().as_deref()),
             q6k_bn: std::env::var("DSX_Q6K_HMMA_BN").ok().and_then(|v| v.parse().ok()).filter(|b| [16, 32, 64].contains(b)),
             post_attn_done: false,
             post_ffn_done: false,
@@ -2202,13 +2223,18 @@ impl<'m> GpuModel<'m> {
         self.gemv_rows_t(w, 0, w.rows, x, y, t)
     }
 
-    /// `gemv_t_b` when `batched` (the rows of a batched decode step), else `gemv_t` (B = 1, verify passes)
+    /// `gemv_t_b` when `batched` (the rows of a batched decode step) or in a verify pass (`verify_hmma`), else `gemv_t` (a plain B = 1 step)
     fn gemv_t_step(&self, w: &DMat, x: u64, y: u64, t: usize, batched: bool) -> Result<()> {
-        if batched { self.gemv_t_b(w, x, y, t) } else { self.gemv_t(w, x, y, t) }
+        if batched || self.verify_hmma() { self.gemv_t_b(w, x, y, t) } else { self.gemv_t(w, x, y, t) }
     }
 
-    /// `gemv_t` for the rows of a batched decode step: a Q6-plane matrix runs as one fused f16 tensor-core GEMM when `gemv_q6k_hmma`
-    /// takes it, anything else (and every B = 1 or verify call, which keep `gemv_t`) as before
+    /// inside a verify pass (`verify`: 1 to MAXT tokens of one stream) whose Q6 GEMVs may run as the fused GEMM (`q6k_verify`)
+    fn verify_hmma(&self) -> bool {
+        self.verify_t > 0 && self.q6k_verify
+    }
+
+    /// `gemv_t` for the rows of a batched decode step or a verify pass: a Q6-plane matrix runs as one fused f16 tensor-core GEMM when
+    /// `gemv_q6k_hmma` takes it, anything else (and every plain B = 1 step, which keeps `gemv_t`) as before
     fn gemv_t_b(&self, w: &DMat, x: u64, y: u64, t: usize) -> Result<()> {
         if w.q6.is_some() && w.ty != GType::Q5K && self.gemv_q6k_hmma(&w.planes(0).0, w.rows, w.cols, x, w.cols, y, w.rows, t, w.rows, 0)? {
             return Ok(());
@@ -2225,6 +2251,15 @@ impl<'m> GpuModel<'m> {
     /// (nrms ~3e-4 per GEMM in host emulation; `test_q6k_gemm_hmma75_accuracy_and_edges` measures it on the GPU).
     #[allow(clippy::too_many_arguments)]
     fn gemv_q6k_hmma(&self, p: &[u64; 4], rows: usize, k: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize, rpg: usize, xgs: usize) -> Result<bool> {
+        let fused = self.gemv_q6k_hmma_launch(p, rows, k, x, ldx, y, ldy, t, rpg, xgs)?;
+        if self.verify_t > 0 && (self.q6k_min_m..=Q6K_MAX_T).contains(&t) {
+            VERIFY_Q6K[!fused as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(fused)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_q6k_hmma_launch(&self, p: &[u64; 4], rows: usize, k: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize, rpg: usize, xgs: usize) -> Result<bool> {
         if t < self.q6k_min_m || t > Q6K_MAX_T || rows == 0 || k % 256 != 0 || ldx % 8 != 0 || xgs % 8 != 0 || t * (2 * ldx + 4) > self.actq.bytes {
             return Ok(false);
         }
@@ -4220,5 +4255,21 @@ impl crate::tier::ExpertBytes for ModelExperts {
         if !self.1.is_some_and(|a| a.read_locked(l, e, f)) {
             f(self.parts(l, e))
         }
+    }
+}
+
+#[cfg(test)]
+mod verify_q6k_tests {
+    use super::*;
+
+    /// verify passes take the fused Q6 GEMM unless DSX_VERIFY_Q6K_HMMA says no; the scratch for MAXT rows of Maya's widest activation row fits `actq`
+    #[test]
+    fn verify_gate_and_scratch() {
+        assert!(q6k_verify_on(None) && q6k_verify_on(Some("1")) && q6k_verify_on(Some("")));
+        assert!(!q6k_verify_on(Some("0")) && !q6k_verify_on(Some("off")) && !q6k_verify_on(Some("false")));
+        // Maya's widest activation row is 32768 wide (`q6k_xcols`, see `reserve_batch_rows`): f16 rows plus one f32 scale per row
+        let maya = 8 * (2 * 32768 + 4);
+        assert_eq!(maya, 524_320);
+        assert!(maya <= ACTQ_BYTES, "a verify pass's f16 rows ({maya} bytes) must fit actq ({ACTQ_BYTES})");
     }
 }
