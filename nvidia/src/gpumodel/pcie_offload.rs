@@ -142,6 +142,8 @@ pub struct Streamer {
     copied: Vec<Event>,
     repacked: Vec<Event>,
     add: Kernel,
+    /// `repack_expert`, resolved once: the lane's thread must not call `cuModuleGetFunction` per launch (see `repack_expert_on`)
+    repack: Kernel,
     /// the mailbox in this GPU's address space (the flags are written from the stream)
     flag_dev: u64,
     dim: usize,
@@ -244,9 +246,10 @@ impl Streamer {
         let copied = (0..RAW_SLOTS).map(|_| g.event()).collect::<Result<Vec<_>>>()?;
         let repacked = (0..RAW_SLOTS).map(|_| g.event()).collect::<Result<Vec<_>>>()?;
         let add = g.kernel("add_inplace")?;
+        let repack = g.kernel("repack_expert")?;
         let flag_dev = mb.buf.dev_ptr(&g)?;
         g.sync()?;
-        let mut st = Streamer { g, store, raw, acc, copied, repacked, add, flag_dev, dim: c.dim, inter: c.inter };
+        let mut st = Streamer { g, store, raw, acc, copied, repacked, add, repack, flag_dev, dim: c.dim, inter: c.inter };
         st.load_kernels(mb, layers)?;
         Ok(st)
     }
@@ -327,9 +330,9 @@ impl Streamer {
             let (gp, up, dp, _, _) = self.store.slot_ptrs(l, s).ok_or_else(|| anyhow!("pcie lane: layer {l} has no streaming slots"))?;
             let (og, ou) = (bytes[0].len() as u64, (bytes[0].len() + bytes[1].len()) as u64);
             let src = self.raw[r].ptr;
-            crate::experts::repack(g, gu, src, gp, self.inter, d)?;
-            crate::experts::repack(g, gu, src + og, up, self.inter, d)?;
-            crate::experts::repack(g, dn, src + ou, dp, d, self.inter)?;
+            crate::experts::repack_expert_on(g, self.repack, false, gu, src, gp, self.inter, d)?;
+            crate::experts::repack_expert_on(g, self.repack, false, gu, src + og, up, self.inter, d)?;
+            crate::experts::repack_expert_on(g, self.repack, false, dn, src + ou, dp, d, self.inter)?;
             g.record(self.repacked[r], false)?;
             // SAFETY: as above; every streamed expert of a job has its own picks row
             let row = unsafe { mb.i32s(mb.lay.sel(j), nt * k) };

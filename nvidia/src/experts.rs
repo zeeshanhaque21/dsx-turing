@@ -314,10 +314,19 @@ fn repack_on(g: &Gpu, side: bool, t: GType, src: u64, dst: u64, rows: usize, k: 
         let grid = ((words as u32).div_ceil(256), 1, 1);
         return if side { g.launch_side(g.kernel("repack_t16")?, grid, 256, 0, &args) } else { g.launch(g.kernel("repack_t16")?, grid, 256, 0, &args) };
     }
+    repack_expert_on(g, g.kernel("repack_expert")?, side, t, src, dst, rows, k)
+}
+
+/// The non-T16 repack with its kernel (`g.kernel("repack_expert")`) in hand. A thread that launches next to others on the
+/// same context (a PCIe lane) resolves it once: `cuModuleGetFunction` takes a driver lock that another thread's launch holds
+/// while it waits for the GPU.
+#[allow(clippy::too_many_arguments)]
+pub fn repack_expert_on(g: &Gpu, kern: Kernel, side: bool, t: GType, src: u64, dst: u64, rows: usize, k: usize) -> Result<()> {
+    repacked_id(t)?;
     let blocks = rows * k / t.block().0;
     let args = [Arg::I(t as u32 as i32), Arg::P(src), Arg::P(dst), Arg::I(rows as i32), Arg::I(k as i32)];
     let grid = ((blocks as u32).div_ceil(256), 1, 1);
-    if side { g.launch_side(g.kernel("repack_expert")?, grid, 256, 0, &args) } else { g.launch(g.kernel("repack_expert")?, grid, 256, 0, &args) }
+    if side { g.launch_side(kern, grid, 256, 0, &args) } else { g.launch(kern, grid, 256, 0, &args) }
 }
 
 impl GpuExperts {
