@@ -246,7 +246,41 @@ impl Streamer {
         let add = g.kernel("add_inplace")?;
         let flag_dev = mb.buf.dev_ptr(&g)?;
         g.sync()?;
-        Ok(Streamer { g, store, raw, acc, copied, repacked, add, flag_dev, dim: c.dim, inter: c.inter })
+        let mut st = Streamer { g, store, raw, acc, copied, repacked, add, flag_dev, dim: c.dim, inter: c.inter };
+        st.load_kernels(mb, layers)?;
+        Ok(st)
+    }
+
+    /// Run a throw-away job for every streamed type pair, on the tile path (1 token) and the one-pass path (`MAX_BATCH`
+    /// tokens), so that everything a lane does for the first time is done now. A first use inside the driver (a kernel's
+    /// load on its first launch, the staging of a copy from pageable memory) does not finish while another stream of the
+    /// GPU's primary context sits in a GPU-side wait (`cuStreamWaitValue32` for the CPU worker, as the engine's streams
+    /// do). Without this the lane's first job never ran on the engine: the worker waited for the lane and the engine's
+    /// stream for the worker (`CUDA_MODULE_LOADING=EAGER` made that hang go away). Zero weights and `seq` 0: the flags
+    /// are written with the 0 they hold, and two experts per job, so that the accumulating add is launched too.
+    fn load_kernels(&mut self, mb: &Mailbox, layers: &[Option<(GType, GType)>]) -> Result<()> {
+        let (d, n, k) = (self.dim, self.inter, 2);
+        let mut seen: Vec<(GType, GType)> = vec![];
+        for (l, t) in layers.iter().enumerate() {
+            let Some((gu, dn)) = *t else { continue };
+            if seen.contains(&(gu, dn)) {
+                continue;
+            }
+            seen.push((gu, dn));
+            let (a, b) = (mat_bytes(gu, n, d), mat_bytes(dn, d, n));
+            let zeros = vec![0u8; 2 * a + b];
+            let raw = |ll: usize, _e: usize| (ll == l).then(|| [&zeros[..a], &zeros[a..2 * a], &zeros[2 * a..]]);
+            for nt in [1, MAX_BATCH] {
+                let x = vec![0f32; nt * d];
+                let sel: Vec<i32> = (0..nt * k).map(|i| (i % k) as i32).collect();
+                // SAFETY: `x` outlives the job, the streams are drained right after it
+                let job = Job { seq: 0, layer: l, nt, top_k: k, defer_rank: None, x: unsafe { XPtr::new(&x) }, sel, wts: vec![0.0; nt * k], lists: [vec![0, 1], vec![]] };
+                self.run(mb, &raw, &job)?;
+                self.g.sync()?;
+                self.g.side_sync()?;
+            }
+        }
+        Ok(())
     }
 
     pub fn gpu(&self) -> &Gpu {

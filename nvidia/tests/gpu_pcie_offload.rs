@@ -350,3 +350,45 @@ fn streaming_throughput_from_pinned_memory() {
         st.drain();
     }
 }
+
+/// The engine's streams sit in GPU-side waits for the CPU worker (`cuStreamWaitValue32`) while the worker waits for the
+/// lanes. A first use inside the driver (a kernel's load, the staging of a copy from pageable memory) does not finish
+/// behind such a wait on the same primary context, so a lane that had not done everything once yet never ran (the engine
+/// aborted after 20 s on the first batched step). `Streamer::new` does it all once: a lane built first must run with a
+/// wait pending. Without that this test deadlocks inside a CUDA call, so a watchdog ends the process instead.
+#[test]
+fn a_lane_runs_while_another_stream_waits_for_the_host() {
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watched = finished.clone();
+    std::thread::spawn(move || {
+        for _ in 0..300 {
+            if watched.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        eprintln!("a_lane_runs_while_another_stream_waits_for_the_host: deadlocked for 30 s, the lane's first job does not run behind a waiting stream");
+        std::process::abort();
+    });
+    let mut seed = 0x0dea_d10c_0b5e_55edu64;
+    let (nt, k) = (4usize, 6usize);
+    let s = setup(GType::Iq1S, GType::Iq1S, 2048, 1024, 24, &mut seed);
+    let (mut st, mb) = lane(0, &s, 48);
+    // the engine's stream: blocked on the GPU until the host raises the flag
+    let blocker = Gpu::new(0).unwrap();
+    let mut gate = HostBuf::new(4096).unwrap();
+    gate.as_mut_slice::<u32>()[0] = 0;
+    blocker.wait_value(gate.dev_ptr(&blocker).unwrap(), 1).unwrap();
+    let (sel, wts) = picks(nt, k, s.c.n_experts, &mut seed);
+    let x: Vec<f32> = (0..nt * s.c.dim).map(|_| (rng(&mut seed) % 2001) as f32 / 1000.0 - 1.0).collect();
+    let list = distinct(&sel);
+    st.run(&mb, &raw_of(&s), &job(1, nt, k, None, &x, &sel, &wts, [list, vec![]])).unwrap();
+    let ended = wait_flag(mb.flag(0), 1);
+    // release the blocked stream whatever happened, so that a failure does not hang the process too
+    // SAFETY: the pinned word is 4 bytes at the start of `gate`
+    unsafe { std::ptr::write_volatile(gate.host_ptr() as *mut u32, 1) };
+    blocker.sync().unwrap();
+    st.drain();
+    finished.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(ended, Wait::Done, "the lane did not run while another stream waited for the host");
+}
