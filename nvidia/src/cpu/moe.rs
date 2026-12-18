@@ -4,7 +4,8 @@
 
 use crate::numerics::fwht_blocks;
 use super::pool::{Ctx, Pool};
-use super::qdot::{QAct, QActRaw, QK, dot_rows, dot_rows_sel};
+use super::iq1s_shadow;
+use super::qdot::{QAct, QActRaw, QK, dot_rows, dot_rows_sel, dot_rows_sel_r2, iq1s_kernel_is_auto, iq1s_r2_row_bytes};
 use crate::gguf::GType;
 use crate::numerics::silu;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
@@ -82,6 +83,9 @@ pub struct CpuMoe {
     t16: T16Scratch,
     /// forward_t16's schedule (T16Sched::from_env at new)
     pub t16_sched: T16Sched,
+    /// per expert of the current call: the 2-bit shadows of its gate, up and down matrices (`iq1s_shadow`), None where the
+    /// matrix has none and `dot_rows_sel` reads the weights as given
+    sh: Vec<[Option<&'static [u8]>; 3]>,
 }
 
 /// forward_t16's work schedule (bit-exact outputs whichever it is): each expert's last gate / up columns as a guided
@@ -177,8 +181,22 @@ struct Job<'a> {
     next: &'a [Padded; 2],
     out: *mut f32,
     rot: bool,
+    sh: &'a [[Option<&'static [u8]>; 3]],
 }
 unsafe impl Sync for Job<'_> {}
+
+/// `dot_rows_sel` on rows `r0..r0 + nr` of one matrix: `raw` is those rows as stored, `r2` the matrix's whole 2-bit shadow when
+/// it has one (the same bits either way; the shadow is the faster read).
+#[allow(clippy::too_many_arguments)]
+fn dot_rows_or_r2(ty: GType, raw: &[u8], r2: Option<&[u8]>, r0: usize, nr: usize, cols: usize, act: &QAct, toks: &[usize], out: &mut [f32], ostride: usize) {
+    match r2 {
+        Some(s) => {
+            let rb = iq1s_r2_row_bytes(cols);
+            dot_rows_sel_r2(&s[r0 * rb..(r0 + nr) * rb], cols, act, toks, out, ostride)
+        }
+        None => dot_rows_sel(ty, raw, cols, act, toks, out, ostride),
+    }
+}
 
 impl CpuMoe {
     pub fn new(pool: Pool) -> CpuMoe {
@@ -193,6 +211,7 @@ impl CpuMoe {
             rot: false,
             t16: T16Scratch::default(),
             t16_sched: T16Sched::from_env(),
+            sh: vec![],
         }
     }
 
@@ -210,7 +229,12 @@ impl CpuMoe {
             return self.forward_t16(ex, dim, inter, x, t, w, out);
         }
         let gu: Vec<GType> = ex.iter().map(|e| e.gu).collect();
-        self.xa.reset(t, dim, &gu);
+        // the experts that have a 2-bit shadow (`iq1s_shadow`; none while an IQ1_S kernel is pinned): their activations also carry the
+        // sums its kernel starts from
+        let shadow = iq1s_shadow::active().filter(|_| iq1s_kernel_is_auto());
+        self.sh.clear();
+        self.sh.extend(ex.iter().map(|e| shadow.and_then(|s| s.get(e.gate, e.up, e.down)).unwrap_or([None; 3])));
+        self.xa.reset_r2(t, dim, &gu, self.sh.iter().any(|s| s[0].is_some() || s[1].is_some()));
         self.toks.resize_with(ne, Vec::new);
         self.ha.resize_with(ne, QAct::default);
         self.h.resize_with(ne, Vec::new);
@@ -219,7 +243,7 @@ impl CpuMoe {
             let tk = &mut self.toks[e];
             tk.clear();
             tk.extend((0..t).filter(|&j| w[e * t + j] != 0.0));
-            self.ha[e].reset(tk.len(), inter, &[xe.dn]);
+            self.ha[e].reset_r2(tk.len(), inter, &[xe.dn], self.sh[e][2].is_some());
             if self.h[e].len() < tk.len() * inter {
                 self.h[e].resize(tk.len() * inter, 0.0);
             }
@@ -249,6 +273,7 @@ impl CpuMoe {
             next: &self.next,
             out: out.as_mut_ptr(),
             rot: self.rot,
+            sh: &self.sh,
         };
         self.pool.run(&|c: &Ctx| job.work(c));
     }
@@ -478,8 +503,9 @@ impl Job<'_> {
             }
             let rb = ex.gu.row_bytes(dim);
             let rows = r0 * rb..(r0 + RU) * rb;
-            dot_rows_sel(ex.gu, &ex.gate[rows.clone()], dim, xa, tk, &mut g, RU);
-            dot_rows_sel(ex.gu, &ex.up[rows], dim, xa, tk, &mut u, RU);
+            let sh = &self.sh[e];
+            dot_rows_or_r2(ex.gu, &ex.gate[rows.clone()], sh[0], r0, RU, dim, xa, tk, &mut g, RU);
+            dot_rows_or_r2(ex.gu, &ex.up[rows], sh[1], r0, RU, dim, xa, tk, &mut u, RU);
             let h = self.h[e];
             for (j, &tok) in tk.iter().enumerate() {
                 let wt = self.w[e * self.t + tok];
@@ -516,15 +542,7 @@ impl Job<'_> {
                 }
                 let rb = ex.dn.row_bytes(inter);
                 let all: [usize; MAX_TOKENS] = std::array::from_fn(|j| j);
-                dot_rows_sel(
-                    ex.dn,
-                    &ex.down[r0 * rb..(r0 + RD) * rb],
-                    inter,
-                    &ha[e],
-                    &all[..tk.len()],
-                    y,
-                    RD,
-                );
+                dot_rows_or_r2(ex.dn, &ex.down[r0 * rb..(r0 + RD) * rb], self.sh[e][2], r0, RD, inter, &ha[e], &all[..tk.len()], y, RD);
                 for (j, &tok) in tk.iter().enumerate() {
                     for k in 0..RD {
                         unsafe { *self.out.add(tok * dim + r0 + k) += y[j * RD + k] };
@@ -813,6 +831,42 @@ mod tests {
                 let mut one = vec![0f32; DIM];
                 moe.forward(&ew, DIM, &x[j * DIM..(j + 1) * DIM], 1, &wj, &mut one);
                 assert!(one.iter().zip(&got[j * DIM..(j + 1) * DIM]).all(|(a, b)| a.to_bits() == b.to_bits()), "t {t}: row {j} differs from its one-token call");
+            }
+        }
+    }
+
+    /// The 2-bit shadow of IQ1_S matrices (`iq1s_shadow`) changes no bit: experts the shadow was built from against copies of
+    /// the same bytes it does not know, through the pool, for token counts 1..32 (tiles beyond 8), sparse routing, and a call
+    /// that mixes experts with gate+up shadowed, only down shadowed, all three, one IQ1_S expert left out of the shadow, and
+    /// one with no IQ1_S matrix at all.
+    #[test]
+    fn iq1s_shadow_is_bit_identical_to_the_raw_experts() {
+        use super::super::iq1s_shadow::{Iq1sShadow, Src, active, install};
+        use GType::*;
+        let mut rng = Rng(0x5ad0_7357);
+        let types = [(Iq1S, Q2K), (Iq2Xxs, Iq1S), (Iq1S, Iq1S), (Q2_0, Q3K), (Iq1S, Iq1S)];
+        let plain: Vec<Ex> = types
+            .iter()
+            .map(|&(gu, dn)| Ex { gu, dn, gate: rand_rows(gu, INTER, DIM, &mut rng), up: rand_rows(gu, INTER, DIM, &mut rng), down: rand_rows(dn, DIM, INTER, &mut rng) })
+            .collect();
+        let leak = |v: &Vec<u8>| -> &'static [u8] { Box::leak(v.clone().into_boxed_slice()) };
+        let srcs: Vec<Src> = plain.iter().map(|e| Src { gu: e.gu, dn: e.dn, w: [leak(&e.gate), leak(&e.up), leak(&e.down)] }).collect();
+        let known = &srcs[..4]; // the last IQ1_S expert stays out of the shadow
+        install(Iq1sShadow::build(known, usize::MAX).unwrap());
+        let sh = active().unwrap();
+        let shadowed: Vec<ExpertW> = srcs.iter().map(|s| ExpertW { gu: s.gu, gate: s.w[0], up: s.w[1], dn: s.dn, down: s.w[2] }).collect();
+        let found: Vec<[bool; 3]> = shadowed.iter().map(|e| sh.get(e.gate, e.up, e.down).map_or([false; 3], |g| g.map(|m| m.is_some()))).collect();
+        assert_eq!(found, [[true, true, false], [false, false, true], [true, true, true], [false; 3], [false; 3]]);
+        let raw: Vec<ExpertW> = plain.iter().map(|e| e.w()).collect();
+        let mut moe = CpuMoe::new(Pool::new(&[0, 1, 2, 3], Duration::from_millis(1)));
+        for t in [1usize, 2, 7, 8, 9, 17, MAX_TOKENS] {
+            let x: Vec<f32> = (0..t * DIM).map(|_| rng.normal()).collect();
+            let w: Vec<f32> = (0..raw.len() * t).map(|i| if i % 3 == 1 { 0.0 } else { 0.1 + rng.f32() }).collect();
+            let (mut a, mut b) = (vec![0f32; t * DIM], vec![0f32; t * DIM]);
+            moe.forward(&raw, DIM, &x, t, &w, &mut a);
+            moe.forward(&shadowed, DIM, &x, t, &w, &mut b);
+            for i in 0..a.len() {
+                assert_eq!(a[i].to_bits(), b[i].to_bits(), "t {t} i {i}: {} vs {}", a[i], b[i]);
             }
         }
     }

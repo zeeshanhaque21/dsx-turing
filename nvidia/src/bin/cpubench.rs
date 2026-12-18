@@ -358,6 +358,9 @@ fn small_bench(nexp: usize, rng: &mut Rng) {
 /// CPUB_THREADS_LIST entry streaming 64 experts from RAM (6-expert calls, T = 1..8). CPUB_ROUNDS (default 12) slices.
 fn ab_bench(rng: &mut Rng) {
     use dsx::cpu::qdot::{Iq1sKernel, set_iq1s_mode, set_iq2xxs_kernel};
+    if std::env::args().any(|a| a == "iq1s-r2") {
+        return ab_r2_bench(rng);
+    }
     let iq1s = std::env::args().any(|a| a == "iq1s");
     let (ty, name) = if iq1s { (GType::Iq1S, "IQ1_S") } else { (GType::Iq2Xxs, "IQ2_XXS") };
     // CPUB_IQ1S_OLD / CPUB_IQ1S_NEW = ref|v2|asm|t1|auto pick the two IQ1_S kernels to compare (default: ref against auto)
@@ -423,6 +426,86 @@ fn ab_bench(rng: &mut Rng) {
             println!("{th:>7} {t:>3} {:>10.1} {:>10.1} {:>6.2}x", best[1], best[0], best[0] / best[1]);
         }
     }
+}
+
+/// `cpubench ab iq1s-r2`: the IQ1_S kernels on the stored blocks (old: the default dispatch, `rows_iq1_s_asm` for 1 to 4 tokens
+/// and `rows_iq1_s_v2` beyond) against `rows_iq1_s_r2` on the 2-bit repack (new), interleaved in this process like `ab`, best of
+/// CPUB_ROUNDS (default 12) slices. Both sides report ms per call and the GB/s of IQ1_S bytes (50 per 256 weights) the call
+/// computes, so the columns compare directly and `new/old` is the speedup; the last column is the GB/s of R2 bytes (74 per 256
+/// weights) the new side actually reads. First one thread on CPUB_CPU with 64 rows in L2 for T = 1..8, then the pool of each
+/// CPUB_THREADS_LIST entry (try 1,18,20,36) streaming CPUB_NEXP (default 64) experts from RAM in 6-expert calls through `CpuMoe`. The two sides
+/// are also checked bit for bit before any timing.
+fn ab_r2_bench(rng: &mut Rng) {
+    use dsx::cpu::iq1s_shadow::{self, Iq1sShadow, Src};
+    use dsx::cpu::qdot::{dot_rows_sel_r2, iq1s_r2_row_bytes, repack_iq1s_r2, set_iq1s_mode, Iq1sKernel};
+    let ty = GType::Iq1S;
+    let r2_per_raw = 74.0 / 50.0;
+    let rounds: usize = std::env::var("CPUB_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+    let cpu: usize = std::env::var("CPUB_CPU").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    dsx::cpu::pool::pin_to(cpu);
+    set_iq1s_mode(Iq1sKernel::Auto);
+    println!("IQ1_S raw (default kernels) vs 2-bit R2 repack, in-cache, 1 thread on CPU {cpu}, 64 rows x {DIM}, best of {} interleaved slices each", 4 * rounds);
+    let rows = rand_rows(ty, 64, DIM, rng);
+    let mut r2 = vec![0u8; 64 * iq1s_r2_row_bytes(DIM)];
+    repack_iq1s_r2(&rows, &mut r2);
+    println!("{:>3} {:>9} {:>9} {:>10} {:>10} {:>7} {:>11}", "T", "old ms", "new ms", "old GB/s", "new GB/s", "new/old", "R2 GB/s");
+    for t in 1..=8usize {
+        let x: Vec<f32> = (0..t * DIM).map(|_| rng.normal()).collect();
+        let mut act = QAct::default();
+        act.reset_r2(t, DIM, &[ty], true);
+        act.quantize(&x);
+        let toks: Vec<usize> = (0..t).collect();
+        let (mut a, mut b) = (vec![0f32; t * 64], vec![0f32; t * 64]);
+        dot_rows(ty, &rows, DIM, &act, &mut a);
+        dot_rows_sel_r2(&r2, DIM, &act, &toks, &mut b, 64);
+        assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()), "T {t}: the R2 kernel differs from the IQ1_S one");
+        let mut best = [(0f64, f64::MAX); 2]; // (GB/s, ms per call) of old and new
+        for s in 0..4 * rounds {
+            let old = s % 2 == 0;
+            let reps = 150;
+            let t0 = Instant::now();
+            for _ in 0..reps {
+                if old {
+                    dot_rows(ty, &rows, DIM, &act, &mut a);
+                } else {
+                    dot_rows_sel_r2(&r2, DIM, &act, &toks, &mut b, 64);
+                }
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            let k = &mut best[!old as usize];
+            *k = (k.0.max((rows.len() * reps) as f64 / dt / 1e9), k.1.min(dt / reps as f64 * 1e3));
+        }
+        println!("{t:>3} {:>9.3} {:>9.3} {:>10.2} {:>10.2} {:>6.2}x {:>11.2}", best[0].1, best[1].1, best[0].0, best[1].0, best[1].0 / best[0].0, best[1].0 * r2_per_raw);
+    }
+    let nexp: usize = std::env::var("CPUB_NEXP").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    println!("\nIQ1_S raw vs 2-bit R2 shadow streamed from RAM through CpuMoe, {nexp} experts, 6-expert calls, best of {rounds} interleaved passes each");
+    println!("{:>7} {:>3} {:>9} {:>9} {:>10} {:>10} {:>7} {:>11}", "threads", "T", "old ms", "new ms", "old GB/s", "new GB/s", "new/old", "R2 GB/s");
+    // leaked: the shadow is keyed on `'static` source slices, as the arena's are
+    let exs: &'static [Ex] = Box::leak(make(&[(ty, ty)], nexp, rng).into_boxed_slice());
+    let srcs: Vec<Src> = exs.iter().map(|e| Src { gu: e.gu, dn: e.dn, w: [e.gate.as_slice(), e.up.as_slice(), e.down.as_slice()] }).collect();
+    let t0 = Instant::now();
+    let sh = iq1s_shadow::install(Iq1sShadow::build(&srcs, usize::MAX).expect("shadow"));
+    println!("shadow: {} experts, {:.2} GB of R2 for {:.2} GB of IQ1_S, repacked in {:.2} s", sh.experts, sh.bytes as f64 / 1e9, exs.iter().map(|e| e.gate.len() + e.up.len() + e.down.len()).sum::<usize>() as f64 / 1e9, t0.elapsed().as_secs_f64());
+    let ew = views(exs);
+    let passes: usize = std::env::var("CPUB_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    for th in thread_list() {
+        let pool_cpus = cpus(th);
+        dsx::cpu::pool::pin_to(caller_cpu(&pool_cpus));
+        let mut moe = CpuMoe::new(Pool::new(&pool_cpus, Duration::from_millis(5)));
+        for t in 1..=8usize {
+            let mut best = [(0f64, f64::MAX); 2];
+            for _ in 0..rounds {
+                for old in [true, false] {
+                    iq1s_shadow::set_enabled(!old);
+                    let (g, ms) = layer_rate(&mut moe, &ew, t, passes, rng);
+                    let k = &mut best[!old as usize];
+                    *k = (k.0.max(g), k.1.min(ms));
+                }
+            }
+            println!("{th:>7} {t:>3} {:>9.3} {:>9.3} {:>10.1} {:>10.1} {:>6.2}x {:>11.1}", best[0].1, best[1].1, best[0].0, best[1].0, best[1].0 / best[0].0, best[1].0 * r2_per_raw);
+        }
+    }
+    iq1s_shadow::set_enabled(true);
 }
 
 fn main() {

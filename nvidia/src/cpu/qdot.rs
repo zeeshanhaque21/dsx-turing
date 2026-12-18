@@ -111,6 +111,90 @@ struct Iq1Blk {
 #[cfg(target_arch = "x86_64")]
 const _: () = assert!(std::mem::size_of::<Iq1Blk>() == 128);
 
+/// Bytes of one IQ1_S "R2" block (256 weights): IQ1_S repacked losslessly to 2 bits per weight with no codebook, 74 against
+/// IQ1_S's 50 (`rows_iq1_s_r2` reads it; `repack_iq1s_r2` writes it). Every IQ1_S weight is `d (2 s + 1) (g + delta)` with
+/// the grid value g in {-1, 0, 1} and delta = +-1/8, so the codebook only ever supplied 3 distinct values per weight.
+///   0..2    d, fp16, as in IQ1_S
+///   2..10   meta[ib], one byte per sub-block of 32 weights: bit 7 the sign of its shift (set: -1/8), bits 4..6 its scale s,
+///           bits 0..3 zero. The byte is its own offset into the 256-byte `IQ1S_R2_LUT` rows.
+///   10..74  qs, two halves of 32 bytes: byte m of half h holds in bits 2k..2k+1 (k = 0..3) the code of weight
+///           128 h + 32 k + m, that is of sub-block 4 h + k: 0, 1, 2 for g = -1, 0, 1 (3 is never written)
+/// The activations stay in natural order: sub-block ib = 4 h + k is bit-plane k of half h, `(qs >> 2k) & 3` in one ymm.
+pub const IQ1S_R2_BLOCK: usize = 74;
+
+/// Bytes of one row of `cols` weights in the R2 format.
+pub fn iq1s_r2_row_bytes(cols: usize) -> usize {
+    cols / QK * IQ1S_R2_BLOCK
+}
+
+/// The bias that makes a sub-block's weight bytes unsigned: `rows_iq1_s_r2` multiplies `u = 15 + (2 s + 1) g` (0 to 30)
+/// with the int8 activations by `vpmaddubsw`, and `QActRaw::r2_corr` supplies the exact `-15 * sum(x)` per lane.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))] // only the x86_64 kernel uses it
+const IQ1S_R2_BIAS: i32 = 15;
+
+/// The largest meta byte (255) plus the 16 bytes of a row load: the length of an `IQ1S_R2_LUT` table.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))] // only the x86_64 kernel uses it
+const IQ1S_R2_LUT_LEN: usize = 255 + 16;
+
+/// `vpshufb` tables of `rows_iq1_s_r2`, 16 rows (neg << 3 | s) of 16 bytes, so a meta byte indexes its row directly. Table 0
+/// is for the bit-planes 0 and 2 (the code `(qs >> 2k) & 3` is the byte index), table 1 for planes 1 and 3 (the code
+/// `qs & 0xC` is 4 x the index, as the plane is not shifted down): `IQ1S_R2_BIAS + (2 s + 1) g` at the slot of code g + 1.
+/// 15 bytes longer than the 16 rows, so that the 16-byte row load at any meta byte (`dot_rows_sel_r2` is a safe function and
+/// takes any bytes; `repack_iq1s_r2` only writes multiples of 16) stays inside the table.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))] // only the x86_64 kernel uses it
+static IQ1S_R2_LUT: [[u8; IQ1S_R2_LUT_LEN]; 2] = {
+    let mut t = [[IQ1S_R2_BIAS as u8; IQ1S_R2_LUT_LEN]; 2];
+    let mut n = 0;
+    while n < 16 {
+        let ls = (2 * (n % 8) + 1) as u8;
+        let bias = IQ1S_R2_BIAS as u8;
+        t[0][16 * n] = bias - ls;
+        t[0][16 * n + 2] = bias + ls;
+        t[1][16 * n] = bias - ls;
+        t[1][16 * n + 8] = bias + ls;
+        n += 1;
+    }
+    t
+};
+
+/// Repack IQ1_S blocks (`src`, whole 50-byte blocks) into R2 blocks (`dst`, the same number of `IQ1S_R2_BLOCK`-byte ones). Exact:
+/// the grid values, scales and shift signs of every sub-block come through unchanged (test `iq1s_r2_repack_is_lossless`).
+pub fn repack_iq1s_r2(src: &[u8], dst: &mut [u8]) {
+    // SAFETY: `MaybeUninit<u8>` has the layout of `u8`, and an initialised byte is a valid `MaybeUninit<u8>`
+    repack_iq1s_r2_uninit(src, unsafe { &mut *(dst as *mut [u8] as *mut [std::mem::MaybeUninit<u8>]) })
+}
+
+/// `repack_iq1s_r2` into memory that holds nothing yet (the shadow's buffer): every byte of `dst` is written, none is read.
+pub fn repack_iq1s_r2_uninit(src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>]) {
+    assert!(src.len() % 50 == 0 && dst.len() == src.len() / 50 * IQ1S_R2_BLOCK);
+    fn put(d: &mut [std::mem::MaybeUninit<u8>], at: usize, bytes: &[u8]) {
+        for (o, &b) in d[at..at + bytes.len()].iter_mut().zip(bytes) {
+            o.write(b);
+        }
+    }
+    let grid = &crate::iqgrid::IQ1S_GRID;
+    for (s, d) in src.chunks_exact(50).zip(dst.chunks_exact_mut(IQ1S_R2_BLOCK)) {
+        put(d, 0, &s[..2]);
+        let qh: [usize; 8] = std::array::from_fn(|ib| u16::from_le_bytes([s[34 + 2 * ib], s[35 + 2 * ib]]) as usize);
+        for (ib, &q) in qh.iter().enumerate() {
+            put(d, 2 + ib, &[((q >> 8) & 0x80 | ((q >> 12) & 7) << 4) as u8]);
+        }
+        for h in 0..2 {
+            for l in 0..4 {
+                // the four sub-blocks' group l (8 weights each, one byte per weight in {0xFF, 0, 1}) side by side as codes
+                // 0, 1, 2: (g & 0x7F) + 1 is 0x80 for g = -1 (its low bits are the code 0), 1 and 2 otherwise
+                let mut v = 0u64;
+                for k in 0..4 {
+                    let ib = 4 * h + k;
+                    let g = grid[s[2 + 4 * ib + l] as usize | ((qh[ib] >> (3 * l)) & 7) << 8];
+                    v |= (((g & 0x7f7f_7f7f_7f7f_7f7f) + 0x0101_0101_0101_0101) & 0x0303_0303_0303_0303) << (2 * k);
+                }
+                put(d, 10 + 32 * h + 8 * l, &v.to_le_bytes());
+            }
+        }
+    }
+}
+
 /// IQ2_XXS kernel choice: 0 = auto (`rows_iq2_xxs_asm` on Haswell/Broadwell-class Intel CPUs for 1 to 4 tokens,
 /// `rows_iq2_xxs_v2` for the token counts it is measurably faster at, the default kernel otherwise), 1 = always the default,
 /// 2 = always `rows_iq2_xxs_v2`, 3 = `rows_iq2_xxs_asm` for 1 to 4 tokens (the default kernel beyond).
@@ -272,6 +356,29 @@ fn iq1s_pick(mode: u8, isa: Isa, t: usize) -> Iq1sPick {
     }
 }
 
+/// True when no IQ1_S kernel is pinned (`DSX_IQ1S_REF`, `DSX_CPU_IQ1S`, `set_iq1s_mode`): the 2-bit shadow is only for the
+/// default dispatch, so that a parity or A/B run that pins a kernel reads the weights it pinned the kernel for.
+pub fn iq1s_kernel_is_auto() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return iq1s_mode().load(std::sync::atomic::Ordering::Relaxed) == 0;
+    #[cfg(not(target_arch = "x86_64"))]
+    true
+}
+
+/// True where `dot_rows_sel_r2` can run: x86_64 with the AVX2 kernels (not `DSX_CPU_ISA=scalar`).
+pub fn iq1s_r2_supported() -> bool {
+    cfg!(target_arch = "x86_64") && isa() != Isa::Scalar
+}
+
+/// True on the cores `rows_iq1_s_r2` was written for (plain AVX2 on a Haswell/Broadwell-class Intel part, where the codebook
+/// kernels are issue-bound), the default of `DSX_IQ1S_REPACK=auto`.
+pub fn iq1s_r2_auto() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return isa() == Isa::Avx2 && haswell_broadwell();
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 /// The IQ1_S kernels, for `set_iq1s_mode`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Iq1sKernel {
@@ -331,6 +438,8 @@ fn fast_bmi2() -> bool {
 
 const L_Q2: u8 = 1;
 const L_T1: u8 = 2;
+/// the per-lane `-15 * sum(x)` of `rows_iq1_s_r2`; set only by `QAct::reset_r2`, never by a weight type
+const L_R2: u8 = 4;
 
 fn grow<V: Default + Clone>(v: &mut Vec<V>, len: usize) {
     if v.len() < len {
@@ -360,6 +469,7 @@ pub struct QAct {
     q2n: Vec<i32>, // [t][n/128][8]
     t1: Vec<i8>,   // [t][n/128*160]
     t1n: Vec<i32>, // [t][n/128][8]
+    r2c: Vec<i32>, // [t][n/256][8]
 }
 
 /// Raw view of a QAct's buffers so several threads can quantize disjoint blocks.
@@ -374,6 +484,7 @@ pub struct QActRaw {
     q2n: *mut i32,
     t1: *mut i8,
     t1n: *mut i32,
+    r2c: *mut i32,
 }
 unsafe impl Send for QActRaw {}
 unsafe impl Sync for QActRaw {}
@@ -388,6 +499,11 @@ impl QAct {
 
     /// Size for t vectors of n with the layouts the weight types `tys` need.
     pub fn reset(&mut self, t: usize, n: usize, tys: &[GType]) {
+        self.reset_r2(t, n, tys, false)
+    }
+
+    /// `reset`, and with `r2` (and an IQ1_S type in `tys`) also the per-lane sums `dot_rows_sel_r2` needs (`has_r2`).
+    pub fn reset_r2(&mut self, t: usize, n: usize, tys: &[GType], r2: bool) {
         assert!(n % QK == 0, "activation length {n} is not a multiple of {QK}");
         self.t = t;
         self.n = n;
@@ -395,6 +511,10 @@ impl QAct {
         grow(&mut self.d, t * n / QK);
         grow(&mut self.q, t * n);
         grow(&mut self.s16, t * n / 16);
+        if r2 && tys.contains(&GType::Iq1S) {
+            self.layouts |= L_R2;
+            grow(&mut self.r2c, t * n / 32);
+        }
         if self.layouts & L_Q2 != 0 {
             grow(&mut self.q2, t * n);
             grow(&mut self.q2n, t * n / 16);
@@ -408,6 +528,11 @@ impl QAct {
     pub fn has(&self, ty: GType) -> bool {
         let b = layout_bit(ty);
         self.layouts & b == b
+    }
+
+    /// True when the vectors carry the per-lane sums of `reset_r2` (what `dot_rows_sel_r2` reads).
+    pub fn has_r2(&self) -> bool {
+        self.layouts & L_R2 != 0
     }
 
     /// x: [t][n]
@@ -432,6 +557,7 @@ impl QAct {
             q2n: self.q2n.as_mut_ptr(),
             t1: self.t1.as_mut_ptr(),
             t1n: self.t1n.as_mut_ptr(),
+            r2c: self.r2c.as_mut_ptr(),
         }
     }
 
@@ -470,7 +596,8 @@ impl QAct {
                 },
                 _ => Tok {
                     x: self.q.as_ptr().add(tok * n),
-                    o: std::ptr::null(),
+                    // IQ1_S: the per-lane sums of `reset_r2`, when there are any
+                    o: if ty == GType::Iq1S && self.has_r2() { self.r2c.as_ptr().add(tok * n / 32) } else { std::ptr::null() },
                     s: self.s16.as_ptr().add(tok * n / 16),
                     d: self.d.as_ptr().add(tok * n / QK),
                 },
@@ -484,6 +611,13 @@ impl QActRaw {
     /// Safety: buffers sized by `reset`; no other thread touches this (tok, blk).
     pub unsafe fn quantize_block(&self, tok: usize, blk: usize, x: &[f32]) {
         let x: &[f32; QK] = x.try_into().unwrap();
+        unsafe { self.quantize_block_isa(tok, blk, x) };
+        if self.layouts & L_R2 != 0 {
+            unsafe { self.r2_corr(tok, blk) };
+        }
+    }
+
+    unsafe fn quantize_block_isa(&self, tok: usize, blk: usize, x: &[f32; QK]) {
         #[cfg(target_arch = "x86_64")]
         match isa() {
             Isa::Vnni => return unsafe { vnni::quantize_block(self, tok, blk, x) },
@@ -492,6 +626,22 @@ impl QActRaw {
             Isa::Scalar => {}
         }
         unsafe { self.quantize_block_scalar(tok, blk, x) }
+    }
+
+    /// The correction `rows_iq1_s_r2` starts its sums from, 8 i32 lanes: `-15 * sum of x[32 ib + 4 i ..][..4] over the 8
+    /// sub-blocks ib` for lane i. Its weight bytes are `15 + (2 s + 1) g`, so the sums it makes are those of the IQ1_S
+    /// kernels plus `15 * sum(x)` per lane, and this takes the second part out exactly (integers).
+    unsafe fn r2_corr(&self, tok: usize, blk: usize) {
+        let q = unsafe { std::slice::from_raw_parts(self.q.add(tok * self.n + blk * QK), QK) };
+        let mut sum = [0i32; 8];
+        for sub in q.chunks_exact(32) {
+            for (s, g) in sum.iter_mut().zip(sub.chunks_exact(4)) {
+                *s += g.iter().map(|&v| v as i32).sum::<i32>();
+            }
+        }
+        for (i, s) in sum.iter().enumerate() {
+            unsafe { *self.r2c.add((tok * self.n / QK + blk) * 8 + i) = -IQ1S_R2_BIAS * s };
+        }
     }
 
     unsafe fn quantize_block_scalar(&self, tok: usize, blk: usize, x: &[f32; QK]) {
@@ -622,16 +772,31 @@ pub fn dot_rows_sel(ty: GType, rows: &[u8], cols: usize, act: &QAct, toks: &[usi
     dot_rows_isa(isa(), ty, rows, cols, act, toks, out, ostride)
 }
 
+/// `dot_rows_sel` for IQ1_S rows repacked by `repack_iq1s_r2` (`rows` = whole rows of `iq1s_r2_row_bytes(cols)` bytes), to the
+/// bits `dot_rows_sel(GType::Iq1S, ..)` gives on the same rows before the repack. `act` must come from `QAct::reset_r2` with
+/// `r2` set (`has_r2`), and the CPU must run the AVX2 kernels (`isa() != Isa::Scalar`).
+pub fn dot_rows_sel_r2(rows: &[u8], cols: usize, act: &QAct, toks: &[usize], out: &mut [f32], ostride: usize) {
+    dot_rows_impl(isa(), GType::Iq1S, true, rows, cols, act, toks, out, ostride)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dot_rows_isa(isa: Isa, ty: GType, rows: &[u8], cols: usize, act: &QAct, toks: &[usize], out: &mut [f32], ostride: usize) {
-    let rb = ty.row_bytes(cols);
+    dot_rows_impl(isa, ty, false, rows, cols, act, toks, out, ostride)
+}
+
+/// `dot_rows_isa`, or with `r2` the IQ1_S R2 kernel on R2 rows.
+#[allow(clippy::too_many_arguments)]
+fn dot_rows_impl(isa: Isa, ty: GType, r2: bool, rows: &[u8], cols: usize, act: &QAct, toks: &[usize], out: &mut [f32], ostride: usize) {
+    let rb = if r2 { iq1s_r2_row_bytes(cols) } else { ty.row_bytes(cols) };
     assert!(rows.len() % rb == 0 && act.n == cols);
     let nr = rows.len() / rb;
     if nr == 0 || toks.is_empty() {
         return;
     }
     assert!(out.len() >= (toks.len() - 1) * ostride + nr && ostride >= nr);
+    assert!(!r2 || act.has_r2(), "IQ1_S R2 rows need an activation built by QAct::reset_r2");
     if isa == Isa::Scalar {
+        assert!(!r2, "IQ1_S R2 rows need the AVX2 kernels");
         return dot_rows_scalar(ty, rows, cols, act, toks, out, ostride);
     }
     #[cfg(target_arch = "x86_64")]
@@ -682,6 +847,7 @@ fn dot_rows_isa(isa: Isa, ty: GType, rows: &[u8], cols: usize, act: &QAct, toks:
             GType::Iq2Xxs if iq2xxs_asm(isa, tc.len()) => go!(rows_iq2_xxs_asm),
             GType::Iq2Xxs if iq2xxs_v2(tc.len()) => go!(rows_iq2_xxs_v2),
             GType::Iq2Xxs => go!(rows_iq2_xxs),
+            GType::Iq1S if r2 => go!(rows_iq1_s_r2),
             GType::Iq1S => match iq1s_pick(iq1s_mode().load(std::sync::atomic::Ordering::Relaxed), isa, tc.len()) {
                 Iq1sPick::Asm => go!(rows_iq1_s_asm),
                 Iq1sPick::T1 => go!(rows_iq1_s_t1),
@@ -2123,6 +2289,75 @@ macro_rules! isa_kernels {
                 }
             }
 
+            /// IQ1_S in the R2 format (`IQ1S_R2_BLOCK`; rows from `repack_iq1s_r2`), 1 to 8 tokens: the integer sums, the float
+            /// steps and the +-1/8 shift of `rows_iq1_s` on the same weights, so the same bits (test
+            /// `iq1s_r2_kernel_bit_identical_to_reference`), with no codebook lookup:
+            ///  - the 64 code bytes of a block are two ymm loads; plane k of half h (sub-block 4 h + k) is `qs & 3` / `qs & 0xC`
+            ///    of the load or of its `>> 4` (one shift for four planes), and one `vpshufb` turns it into the sub-block's
+            ///    weight bytes `15 + (2 s + 1) g` (0 to 30) from the 16-byte `IQ1S_R2_LUT` row the meta byte selects (one
+            ///    broadcast load): the `2 s + 1` factor is already in the byte, so there is no per-sub-block `madd` either;
+            ///  - per token a half block is four `vpmaddubsw` of those bytes with the activations (a memory operand), added as
+            ///    i16 (|sum| <= 4 x 2 x 30 x 128 < 32768), and one `vpmaddwd` by ones widens it to the i32 lanes;
+            ///  - the bias is taken out by starting the lanes at `QActRaw::r2_corr`'s `-15 * sum(x)` (exact: the lanes then hold
+            ///    `rows_iq1_s`'s sums, lane i the weights 4 i..4 i + 4 of every sub-block);
+            ///  - the shift term is `rows_iq1_s_v2`'s (`iq1s_dsum`, `iq1s_shift`) on a `cd` vector built from the meta bytes.
+            #[target_feature(enable = $feat)]
+            pub(super) unsafe fn rows_iq1_s_r2<const T: usize>(w: &[u8], nr: usize, cols: usize, tp: &[Tok; MAX_T], out: *mut f32, os: usize) {
+                let (nb, rb) = (cols / QK, iq1s_r2_row_bytes(cols));
+                let (m3, mc, ones) = (_mm256_set1_epi8(3), _mm256_set1_epi8(0x0c), _mm256_set1_epi16(1));
+                let (m0f, sls) = (_mm_set1_epi8(0x0f), _mm_setr_epi8(1, 3, 5, 7, 9, 11, 13, 15, -1, -3, -5, -7, -9, -11, -13, -15));
+                let lut = [IQ1S_R2_LUT[0].as_ptr(), IQ1S_R2_LUT[1].as_ptr()];
+                for r in 0..nr {
+                    let row = unsafe { w.as_ptr().add(r * rb) };
+                    let mut acc = [_mm256_setzero_ps(); T];
+                    let mut accd = _mm256_setzero_ps();
+                    for blk in 0..nb {
+                        unsafe {
+                            let p = row.add(IQ1S_R2_BLOCK * blk);
+                            // the hardware prefetcher restarts at every 4 KB page: keep the row's next 900 bytes coming
+                            // (`wrapping_add`: the address may leave `w`, and a prefetch of an unmapped line is dropped)
+                            _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(12 * IQ1S_R2_BLOCK) as *const i8);
+                            _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(12 * IQ1S_R2_BLOCK + 64) as *const i8);
+                            let mut tot: [__m256i; T] = std::array::from_fn(|j| _mm256_loadu_si256(tp[j].o.add(8 * blk) as *const __m256i));
+                            for h in 0..2usize {
+                                let q = _mm256_loadu_si256(p.add(10 + 32 * h) as *const __m256i);
+                                let hi = _mm256_srli_epi16(q, 4);
+                                let ix = [_mm256_and_si256(q, m3), _mm256_and_si256(q, mc), _mm256_and_si256(hi, m3), _mm256_and_si256(hi, mc)];
+                                let u: [__m256i; 4] = std::array::from_fn(|k| {
+                                    let row16 = lut[k & 1].add(*p.add(2 + 4 * h + k) as usize) as *const __m128i;
+                                    _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_loadu_si128(row16)), ix[k])
+                                });
+                                for j in 0..T {
+                                    let x = tp[j].x.add(256 * blk + 128 * h);
+                                    let a = _mm256_add_epi16(
+                                        _mm256_add_epi16(_mm256_maddubs_epi16(u[0], ld(x)), _mm256_maddubs_epi16(u[1], ld(x.add(32)))),
+                                        _mm256_add_epi16(_mm256_maddubs_epi16(u[2], ld(x.add(64))), _mm256_maddubs_epi16(u[3], ld(x.add(96)))),
+                                    );
+                                    tot[j] = _mm256_add_epi32(tot[j], _mm256_madd_epi16(a, ones));
+                                }
+                            }
+                            // cd: +-(2 s + 1) twice per sub-block (i16 words 2 ib, 2 ib + 1), from the meta bytes' (sign, s) nibbles
+                            let nib = _mm_and_si128(_mm_srli_epi16(_mm_loadl_epi64(p.add(2) as *const __m128i), 4), m0f);
+                            let c = _mm_cvtepi8_epi16(_mm_shuffle_epi8(sls, nib));
+                            let cd = _mm256_set_m128i(_mm_unpackhi_epi16(c, c), _mm_unpacklo_epi16(c, c));
+                            let dw = f16_ld(p);
+                            let mut sc = [0f32; 8];
+                            for j in 0..T {
+                                sc[j] = dw * *tp[j].d.add(blk);
+                                acc[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tot[j]), _mm256_set1_ps(sc[j]), acc[j]);
+                            }
+                            let dd = _mm256_setr_ps(sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], sc[6], sc[7]);
+                            accd = iq1s_shift(accd, dd, iq1s_dsum::<T>(tp, blk, cd));
+                        }
+                    }
+                    let mut sd = [0f32; 8];
+                    unsafe { _mm256_storeu_ps(sd.as_mut_ptr(), accd) };
+                    for j in 0..T {
+                        unsafe { *out.add(j * os + r) = hsum(acc[j]) + sd[j] };
+                    }
+                }
+            }
+
             /// IQ2_XS: 4 KB L1d grid + 1 KB L1d sign-byte mask table (eliminating 6 vector sign-expansion ops/sub-block)
             /// and 2-row register-blocked inner loop.
             #[target_feature(enable = $feat)]
@@ -2849,6 +3084,199 @@ pub mod tests {
                     let e = rel(&o, &sc);
                     assert!(e < 1e-6, "{isa:?} kernel {mode} T {t}: {e}");
                 }
+            }
+        }
+    }
+
+    /// R2 blocks decoded back to f32 the way `formats::dequant_row` computes IQ1_S weights (`d (2 s + 1)`, then `* (g + delta)`).
+    fn r2_dequant(r2: &[u8]) -> Vec<f32> {
+        let mut out = vec![];
+        for b in r2.chunks_exact(IQ1S_R2_BLOCK) {
+            let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+            for ib in 0..8 {
+                let m = b[2 + ib];
+                assert_eq!(m & 0x0f, 0, "meta byte {m:#x}");
+                let dl = d * (2 * ((m >> 4) & 7) as usize + 1) as f32;
+                let delta = if m & 0x80 != 0 { -0.125 } else { 0.125 };
+                for i in 0..32 {
+                    let code = (b[10 + 32 * (ib / 4) + i] >> (2 * (ib % 4))) & 3;
+                    assert!(code < 3, "code 3 in block of {b:?}");
+                    out.push(dl * ((code as i32 - 1) as f32 + delta));
+                }
+            }
+        }
+        out
+    }
+
+    /// The repack is lossless: every weight of the whole IQ1_S code space (each codebook row with each scale and shift sign),
+    /// plus random rows and the saturated ones, decodes from the R2 block to the f32 `dequant_row` gives, to the bit; the
+    /// block is 74 bytes and a code 3 is never written.
+    #[test]
+    fn iq1s_r2_repack_is_lossless() {
+        assert_eq!(IQ1S_R2_BLOCK, 74);
+        let mut rng = Rng(0x2b17_5a11_cafe_f00d);
+        let (cols, nr) = (2560usize, 104usize);
+        for mode in 0..4 {
+            let mut rows = if mode == 0 { iq1s_exhaustive_rows(cols, nr, &mut rng) } else { rand_rows(GType::Iq1S, nr, cols, &mut rng) };
+            for blk in rows.chunks_exact_mut(50) {
+                match mode {
+                    2 => blk[2..].fill(0xff),
+                    3 => blk[2..].fill(0),
+                    _ => {}
+                }
+            }
+            let mut r2 = vec![0xa5u8; nr * iq1s_r2_row_bytes(cols)]; // not zeroed: every byte must be written
+            repack_iq1s_r2(&rows, &mut r2);
+            assert_eq!(r2.len(), rows.len() / 50 * 74);
+            let mut w = vec![0f32; cols];
+            for (row, row2) in rows.chunks_exact(GType::Iq1S.row_bytes(cols)).zip(r2.chunks_exact(iq1s_r2_row_bytes(cols))) {
+                dequant_row(GType::Iq1S, row, &mut w);
+                let w2 = r2_dequant(row2);
+                for (i, (a, b)) in w.iter().zip(&w2).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "mode {mode} weight {i}: {a} vs {b}");
+                }
+            }
+        }
+    }
+
+    /// An R2 `QAct` for `t` tokens of `x`.
+    fn r2_act(x: &[f32], t: usize, cols: usize) -> QAct {
+        let mut act = QAct::default();
+        act.reset_r2(t, cols, &[GType::Iq1S], true);
+        act.quantize(x);
+        assert!(act.has_r2());
+        act
+    }
+
+    /// `rows_iq1_s_r2` on every ISA module the CPU runs, T = 1..8, against the reference kernel `rows_iq1_s`: bit for bit.
+    fn r2_matches_reference(rows: &[u8], x: &[f32], t: usize, cols: usize, nr: usize, os: usize, what: &str) {
+        let act = r2_act(x, t, cols);
+        let mut r2 = vec![0u8; nr * iq1s_r2_row_bytes(cols)];
+        repack_iq1s_r2(rows, &mut r2);
+        let mut tp = [Tok { x: std::ptr::null(), o: std::ptr::null(), s: std::ptr::null(), d: std::ptr::null() }; MAX_T];
+        for (j, p) in tp.iter_mut().enumerate().take(t) {
+            *p = act.tok(j, GType::Iq1S);
+        }
+        for isa in simd_isas() {
+            let (mut a, mut b) = (vec![0f32; t * os], vec![0f32; t * os]);
+            macro_rules! both {
+                ($m:ident, $n:literal) => { unsafe {
+                    $m::rows_iq1_s::<$n>(rows, nr, cols, &tp, a.as_mut_ptr(), os);
+                    $m::rows_iq1_s_r2::<$n>(&r2, nr, cols, &tp, b.as_mut_ptr(), os);
+                } };
+            }
+            macro_rules! by_t {
+                ($m:ident) => { match t { 1 => both!($m, 1), 2 => both!($m, 2), 3 => both!($m, 3), 4 => both!($m, 4),
+                    5 => both!($m, 5), 6 => both!($m, 6), 7 => both!($m, 7), _ => both!($m, 8) } };
+            }
+            // the AVX2 kernels are built twice (with and without BMI2): the r2 kernel runs in both
+            for bmi2 in [false, true] {
+                if bmi2 && !(isa == Isa::Avx2 && fast_bmi2()) {
+                    continue;
+                }
+                match isa { Isa::Vnni => by_t!(vnni), Isa::Vnni512 => by_t!(vnni512), _ if bmi2 => by_t!(avx2_bmi2), _ => by_t!(avx2) }
+                // the whole buffer: the stride padding stays zero unless a kernel wrote where it should not
+                for i in 0..t * os {
+                    assert_eq!(a[i].to_bits(), b[i].to_bits(), "r2 {isa:?} bmi2 {bmi2} {what} cols {cols} nr {nr} os {os} T {t} i {i}: {} vs {}", a[i], b[i]);
+                }
+            }
+        }
+    }
+
+    /// Like `iq1s_kernels_bit_identical_to_reference` for the R2 kernel: random rows, the whole code space, saturated and zero
+    /// codes, negative d, scale 7 with the negative shift everywhere, extreme activations, an all-zero token, every T, odd and
+    /// even row counts, one block to 37, an output stride that is not the row count.
+    #[test]
+    fn iq1s_r2_kernel_bit_identical_to_reference() {
+        let mut rng = Rng(0x7a2d_1b5e_0000_c0de);
+        for mode in 0..6 {
+            for &(cols, nr) in &[(2048usize, 8usize), (2560, 7), (768, 5), (1536, 6), (256, 1), (4096, 3), (4352, 2), (9472, 3), (2560, 104)] {
+                let os = if cols == 1536 { nr + 3 } else { nr };
+                let mut rows = if mode == 0 { iq1s_exhaustive_rows(cols, nr, &mut rng) } else { rand_rows(GType::Iq1S, nr, cols, &mut rng) };
+                for blk in rows.chunks_exact_mut(50) {
+                    match mode {
+                        2 => blk[2..].fill(0xff),
+                        3 => blk[2..].fill(0),
+                        4 => blk[1] |= 0x80, // negative d
+                        5 => blk[34..].fill(0xff), // scale 7 and the negative shift everywhere
+                        _ => {}
+                    }
+                }
+                for t in 1..=MAX_T {
+                    let mut x: Vec<f32> = (0..t * cols).map(|_| rng.normal()).collect();
+                    match mode {
+                        2 => x.iter_mut().enumerate().for_each(|(i, v)| *v = [1.0, -1.0, 0.0][i % 3]),
+                        5 => x.iter_mut().enumerate().for_each(|(i, v)| *v = if i % 2 == 0 { 1e3 } else { -1e3 }), // q = +-127 everywhere
+                        _ => {}
+                    }
+                    if t > 1 {
+                        x[..cols].fill(0.0); // one all-zero token: d = 0
+                    }
+                    r2_matches_reference(&rows, &x, t, cols, nr, os, &format!("mode {mode}"));
+                }
+            }
+        }
+    }
+
+    /// The i16 headroom of the R2 kernel: the largest weight bytes (scale 7, so 0 and 30) against the largest activations, in
+    /// every sign combination, over rows of all +1 / all -1 groups with either shift sign. Four sub-blocks add up to
+    /// +-30480 in an i16 lane (of 32767): a wrap or a saturation anywhere shows as a bit difference.
+    #[test]
+    fn iq1s_r2_extreme_sums_do_not_overflow() {
+        let (ones, minus) = (crate::iqgrid::IQ1S_GRID.iter().position(|&g| g == 0x0101_0101_0101_0101).unwrap(), 0usize);
+        assert_eq!(crate::iqgrid::IQ1S_GRID[minus], u64::MAX);
+        let (cols, nr) = (1024usize, 8usize);
+        let mut rng = Rng(0x0ddb_a11_f00d);
+        let mut rows = rand_rows(GType::Iq1S, nr, cols, &mut rng);
+        for (n, blk) in rows.chunks_exact_mut(50).enumerate() {
+            // row r: the group index all `ones` (even r) or all `minus`, the shift sign by r / 2, the same in every sub-block
+            let r = n / (cols / 256);
+            let (idx, neg) = (if r % 2 == 0 { ones } else { minus }, (r / 2) % 2 == 1);
+            for ib in 0..8 {
+                let mut qh = (7u16 << 12) | if neg { 0x8000 } else { 0 };
+                for l in 0..4 {
+                    blk[2 + 4 * ib + l] = (idx & 255) as u8;
+                    qh |= ((idx >> 8) as u16) << (3 * l);
+                }
+                blk[34 + 2 * ib..36 + 2 * ib].copy_from_slice(&qh.to_le_bytes());
+            }
+        }
+        for t in [1usize, 2, 5, 8] {
+            for pat in 0..4 {
+                let x: Vec<f32> = (0..t * cols)
+                    .map(|i| match pat {
+                        0 => 1e3,
+                        1 => -1e3,
+                        2 => if i % 2 == 0 { 1e3 } else { -1e3 },
+                        _ => [1e3, -1e3, 1e3, 1e3][(i / 7 + i / cols) % 4],
+                    })
+                    .collect();
+                r2_matches_reference(&rows, &x, t, cols, nr, nr, &format!("extremes pat {pat}"));
+            }
+        }
+    }
+
+    /// `dot_rows_sel_r2` is `dot_rows_sel` on the same rows: every token count to 32 (tiles beyond `MAX_T`), a token subset in
+    /// shuffled order, an output stride past the row count.
+    #[test]
+    fn iq1s_r2_dispatch_matches_iq1s() {
+        let mut rng = Rng(0x3c9f_77aa_1357_9bdf);
+        let (cols, nr, os) = (2560usize, 9usize, 11usize);
+        let rows = rand_rows(GType::Iq1S, nr, cols, &mut rng);
+        let mut r2 = vec![0u8; nr * iq1s_r2_row_bytes(cols)];
+        repack_iq1s_r2(&rows, &mut r2);
+        for t in [1usize, 2, 7, 8, 9, 16, 17, 32] {
+            let x: Vec<f32> = (0..t * cols).map(|_| rng.normal()).collect();
+            let act = r2_act(&x, t, cols);
+            let mut toks: Vec<usize> = (0..t).rev().collect();
+            if t > 3 {
+                toks.remove(1);
+            }
+            let (mut a, mut b) = (vec![0f32; toks.len() * os], vec![0f32; toks.len() * os]);
+            dot_rows_sel(GType::Iq1S, &rows, cols, &act, &toks, &mut a, os);
+            dot_rows_sel_r2(&r2, cols, &act, &toks, &mut b, os);
+            for i in 0..a.len() {
+                assert_eq!(a[i].to_bits(), b[i].to_bits(), "T {t} i {i}: {} vs {}", a[i], b[i]);
             }
         }
     }
