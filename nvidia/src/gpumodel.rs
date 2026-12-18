@@ -11,6 +11,8 @@ use anyhow::{Context, Result, bail};
 mod batch;
 mod dspark;
 mod looped;
+pub mod pcie_offload;
+pub mod pcie_plan;
 mod prefill;
 mod tp2;
 mod vision;
@@ -878,6 +880,8 @@ impl<'m> GpuModel<'m> {
                 let adaptive = std::env::var("DSX_AUX_ADAPTIVE").map_or(fast, |v| v == "1");
                 let stream = pl.prefill_chunk > 0 && std::env::var("DSX_AUX_STREAM").map_or(fast, |v| v == "1");
                 let pre1 = if pl.prefill_chunk > 0 { prefill::aux_prefill_bytes(c, pl.prefill_chunk, stream) } else { 0 };
+                // the PCIe streaming lane (DSX_PCIE_OFFLOAD) is built on the first aux GPU after the experts are placed
+                let pre1 = pre1 + if aux_g.is_empty() { pcie_offload::aux_reserve_bytes(m, pl.arena_gb > 0.0) } else { 0 };
                 let (free, _) = ga.mem_info()?;
                 let bytes = if pl.aux_gb < 0.0 { free.saturating_sub((-pl.aux_gb * 1e9) as usize + pre1) } else { ((pl.aux_gb * 1e9) as usize).min(free.saturating_sub(pre1)) };
                 aux_g.push((ga, bytes, gm.adapt > 0 && adaptive, stream, p.h2d_gbs));
@@ -1098,7 +1102,34 @@ impl<'m> GpuModel<'m> {
             gm.arena = arena;
             // before the CPU worker starts: it counts picks into the process-wide tier state when there is one
             let tier = tier_on.then(|| crate::tier::Tier::init(c.n_layers, c.n_experts));
-            gm.worker = Some(crate::handoff::CpuWorker::spawn(ms, xch, on_cpu, c.top_k, arena, visits.iter().map(|v| v.0).collect()));
+            // PCIe streaming of CPU experts (DSX_PCIE_OFFLOAD=0|gpu1|both, default gpu1): the lanes DMA a share of each layer's
+            // arena experts to an aux GPU (and the main one) and add their sums to the CPU's. Off allocates nothing; a lane that
+            // cannot be built (no aux GPU, no VRAM) leaves the CPU worker as it was.
+            let pcie = {
+                let cfg = pcie_plan::Config::from_env().map_err(|e| anyhow::anyhow!(e))?;
+                let aux0 = gm.aux.first().map(|a| a.g.ordinal);
+                let lanes: Vec<i32> = match cfg.mode {
+                    pcie_plan::Mode::Off => vec![],
+                    pcie_plan::Mode::Gpu1 => aux0.into_iter().collect(),
+                    pcie_plan::Mode::Both => aux0.into_iter().chain([gm.g.ordinal]).collect(),
+                };
+                match (cfg.active(), arena) {
+                    (true, Some(a)) if lanes.len() == cfg.mode.lanes() => match pcie_offload::PcieOffload::new(ms, a, cfg, &lanes) {
+                        Ok(p) => p.map(std::sync::Arc::new),
+                        Err(e) => {
+                            eprintln!("pcie offload: off ({e:#})");
+                            None
+                        }
+                    },
+                    (true, _) => {
+                        eprintln!("pcie offload: off (needs the pinned expert arena and {} streaming GPU(s): {} here)", cfg.mode.lanes(), lanes.len());
+                        None
+                    }
+                    _ => None,
+                }
+            };
+            gm.g.bind();
+            gm.worker = Some(crate::handoff::CpuWorker::spawn_with(ms, xch, on_cpu, c.top_k, arena, visits.iter().map(|v| v.0).collect(), pcie));
             // tiering state is per process: only the first model's shape gets it (a second model, e.g. in a bench, runs without)
             let tier_ok = tier.is_some_and(|t| t.claim(c.n_layers, c.n_experts));
             if let (true, Some(tier), Some(path), Some((state, id, name))) = (tier_ok, tier, model_paths.first().cloned(), tier_state.clone()) {
@@ -1531,6 +1562,8 @@ impl<'m> GpuModel<'m> {
         let deferred = crate::handoff::defer().is_some() && self.verify_t == 0 && (t == 1 || rows.is_some());
         if let Some(xc) = self.xch {
             xc.set_defer(deferred);
+            // a batched decode step (its rows are different streams) may stream CPU experts through the GPUs (`pcie_offload`)
+            xc.set_batch(rows.is_some());
         }
         if deferred && vi > 0 {
             self.flag_wait(d0 + crate::handoff::XACK as u64, seq - 1)?;

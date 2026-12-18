@@ -377,6 +377,100 @@ impl GpuExperts {
         }
         g.sync()?;
         drop(stage);
+        Self::assemble(g, c, buf, total, slots, fast)
+    }
+
+    /// A store with no experts of its own, for streaming: `nslots` slots of device memory, and for every streamable layer `l`
+    /// (`layers[l]` = the (gate/up, down) types its experts have, None = not streamable) table entries `(l, s)`, `s < nslots`,
+    /// that point at slot `s`. A caller DMAs any expert of layer `l` into a raw staging buffer, `repack`s its three matrices
+    /// into slot `s` (`slot_ptrs(l, s)`) and runs it with `run_device_fast` on picks that name "expert s". Same kernels, same
+    /// repacked layout as a resident store, so the result is the resident expert's. T16 layers cannot stream (their
+    /// kernels keep their own scratch).
+    pub fn build_stream(g: &Gpu, c: ExpCfg, nslots: usize, layers: &[Option<(GType, GType)>]) -> Result<GpuExperts> {
+        anyhow::ensure!(layers.len() == c.n_layers, "build_stream: {} layer types for {} layers", layers.len(), c.n_layers);
+        anyhow::ensure!((1..=c.n_experts).contains(&nslots), "build_stream: {nslots} slots for {} experts", c.n_experts);
+        anyhow::ensure!(c.dim % 256 == 0 && c.inter % 256 == 0, "fast expert kernels need dim and inter multiples of 256");
+        let al = |n: usize| n.next_multiple_of(256);
+        let mat = |t: GType, rows: usize, k: usize| rows * k / t.block().0 * t.block().1;
+        // gate and up share a type and a size: offsets of up and down inside a slot, per layer
+        let shape = |l: usize| -> Result<Option<(GType, GType, usize, usize, usize)>> {
+            let Some((gu, dn)) = layers[l] else { return Ok(None) };
+            anyhow::ensure!(!is_t16(gu) && !is_t16(dn), "layer {l}: T16 experts cannot stream");
+            repacked_id(gu)?;
+            repacked_id(dn)?;
+            let (gb, db) = (mat(gu, c.inter, c.dim), mat(dn, c.dim, c.inter));
+            Ok(Some((gu, dn, al(gb), al(gb) + al(gb), al(gb) + al(gb) + al(db))))
+        };
+        let mut slot_bytes = 0;
+        for l in 0..c.n_layers {
+            if let Some((_, _, _, _, end)) = shape(l)? {
+                slot_bytes = slot_bytes.max(end);
+            }
+        }
+        anyhow::ensure!(slot_bytes > 0, "build_stream: no streamable layer");
+        let buf = g.alloc(nslots * slot_bytes)?;
+        let mut slots = HashMap::new();
+        for l in 0..c.n_layers {
+            let Some((gu, dn, up, down, _)) = shape(l)? else { continue };
+            for s in 0..nslots {
+                let base = buf.ptr + (s * slot_bytes) as u64;
+                slots.insert((l, s), Slot { gate: base, up: base + up as u64, down: base + down as u64, gu, dn });
+            }
+        }
+        Self::assemble(g, c, buf, nslots * slot_bytes, slots, true)
+    }
+
+    /// One slot of `build_stream` for the largest streamable layer: its three matrices, each 256-byte aligned (the
+    /// repacked layout is as big as the GGUF blocks).
+    pub fn stream_slot_bytes(c: &ExpCfg, layers: &[Option<(GType, GType)>]) -> usize {
+        let al = |n: usize| n.next_multiple_of(256);
+        let mat = |t: GType, rows: usize, k: usize| rows * k / t.block().0 * t.block().1;
+        layers.iter().flatten().map(|&(gu, dn)| 2 * al(mat(gu, c.inter, c.dim)) + al(mat(dn, c.dim, c.inter))).max().unwrap_or(0)
+    }
+
+    /// Device bytes a `build_stream` store takes once `reserve_rows(rows)` has grown its scratch: the slots, the table, the
+    /// fast kernels' scratch and the staging of one call, each buffer through cuMemAlloc's page rounding (`alloc_rounded`).
+    /// `slot_bytes` = `stream_slot_bytes`.
+    pub fn stream_store_bytes(c: &ExpCfg, nslots: usize, slot_bytes: usize, rows: usize) -> usize {
+        let rows = rows.clamp(1, MAX_BATCH);
+        let wide = moe_batch32() && rows > MAXT;
+        let fr = if wide { rows } else { MAXT };
+        let (nx, nh) = (fr * c.dim, fr * MAXK * c.inter);
+        let plan = if wide { 1 + fr * MAXK * PLAN_W32 } else { 1 + MAXT * MAXK * 10 };
+        let call = rows.max(MAXT);
+        [
+            nslots * slot_bytes,
+            c.n_layers * c.n_experts * 32,
+            // Fast: xq, xd, xs, h, hq, hd, hs, plan, part, cnt
+            nx,
+            nx / 256 * 4,
+            nx / 64 * 2,
+            nh * 4,
+            nh,
+            nh / 256 * 4,
+            nh / 64 * 2,
+            plan * 4,
+            MAXT * MAXK * 8 * c.dim * 4,
+            c.dim.div_ceil(16) * 4,
+            // sel, wts, x, out of one call, h, tmp_g, tmp_u, tmp_h, tmp_o
+            4 * call * MAXK,
+            4 * call * MAXK,
+            4 * call * c.dim,
+            4 * call * c.dim,
+            64 * c.inter,
+            4 * c.inter,
+            4 * c.inter,
+            4 * c.inter,
+            4 * c.dim,
+        ]
+        .into_iter()
+        .map(alloc_rounded)
+        .sum()
+    }
+
+    /// The part of `build` after the weights are in place: the device table from `slots`, the kernels, the T16 and fast
+    /// scratch. `total` = bytes of `buf`.
+    fn assemble(g: &Gpu, c: ExpCfg, buf: Buf, total: usize, slots: HashMap<(usize, usize), Slot>, fast: bool) -> Result<GpuExperts> {
         let id = |t: GType| slot_id(t, fast);
         // ExpSlot {u64 gate, up, down; i32 gu, dn} = 32 bytes, offsets relative to the store base
         let mut tab = vec![0u8; c.n_layers * c.n_experts * 32];
@@ -401,7 +495,7 @@ impl GpuExperts {
             k.insert(n, g.kernel(n)?);
         }
         let mut t16 = vec![None; c.n_layers];
-        for ((l, _), x) in items {
+        for ((l, _), x) in &slots {
             if let (Some(a), Some(b)) = (crate::t16::k2(x.gu), crate::t16::k2(x.dn)) {
                 anyhow::ensure!(t16[*l].is_none_or(|v| v == (a, b)), "layer {l}: T16 experts of different K");
                 t16[*l] = Some((a, b));

@@ -103,6 +103,11 @@ pub fn defer() -> Option<usize> {
 /// the worker reads the flag only after the pass's route flag.
 pub const DEFER_ON: usize = NTOK + 4;
 
+/// PCIe streaming: the main GPU's host side stores 1 here before it enqueues a batched decode step (the rows are different
+/// streams' tokens) and 0 for every other pass (a single token, a verify pass of one stream), the same way as `DEFER_ON`:
+/// the worker reads it only after the pass's route flag. Only batched steps stream experts through the GPUs.
+pub const BATCH_ON: usize = NTOK + 8;
+
 pub struct Xch {
     pub buf: HostBuf,
     pub dim: usize,
@@ -131,6 +136,14 @@ impl Xch {
     /// host side, before the pass is enqueued
     pub fn set_defer(&self, on: bool) {
         unsafe { std::ptr::write_volatile(self.at::<i32>(DEFER_ON), on as i32) }
+    }
+    /// whether this pass is a batched decode step (`BATCH_ON`)
+    pub fn batch_on(&self) -> bool {
+        unsafe { std::ptr::read_volatile(self.at::<i32>(BATCH_ON)) != 0 }
+    }
+    /// host side, before the pass is enqueued
+    pub fn set_batch(&self, on: bool) {
+        unsafe { std::ptr::write_volatile(self.at::<i32>(BATCH_ON), on as i32) }
     }
     /// [t][k] picks / weights of `n` tokens
     pub fn sel(&self, n: usize) -> &[i32] {
@@ -199,7 +212,7 @@ impl PrefillChan {
 pub struct CpuStats {
     /// routed picks (every token's top-k)
     pub picks: u64,
-    /// picks the CPU computed
+    /// picks the CPU worker answered for (those it streamed through the GPUs count too, `PcieStats` has them apart)
     pub cpu_picks: u64,
     /// CPU expert weight reads: the distinct experts of each handoff's tokens, summed over handoffs (an expert that is
     /// both an immediate and a deferred pick of the same handoff is read twice and counts twice)
@@ -279,6 +292,8 @@ pub struct CpuWorker {
     pub score: Arc<Vec<AtomicU32>>,
     /// [routed picks, picks computed by the CPU]
     pub picks: Arc<[std::sync::atomic::AtomicU64; 2]>,
+    /// PCIe streaming of a share of the CPU experts through the GPUs (DSX_PCIE_OFFLOAD), when on
+    pub pcie: Option<Arc<crate::gpumodel::pcie_offload::PcieOffload>>,
 }
 
 /// u64 slots next to the flags: GPU publish time (ROUTE + 8), CPU store time (CPU + 8); per-layer GPU-side
@@ -302,6 +317,13 @@ impl CpuWorker {
     /// `visits`: the layer of each handoff in a token (the layers in order, or the loop adapter's walk, which visits
     /// the core layers once per pass)
     pub fn spawn(m: &'static Model, xch: &'static Xch, on_cpu: Vec<Vec<bool>>, top_k: usize, arena: Option<&'static crate::experts::Arena>, visits: Vec<usize>) -> CpuWorker {
+        Self::spawn_with(m, xch, on_cpu, top_k, arena, visits, None)
+    }
+
+    /// `spawn`, with `pcie`: a share of each batched handoff's CPU experts is streamed through the GPUs (`PcieOffload`)
+    /// and added to the CPU's sums, instead of the pool computing them.
+    pub fn spawn_with(m: &'static Model, xch: &'static Xch, on_cpu: Vec<Vec<bool>>, top_k: usize, arena: Option<&'static crate::experts::Arena>, visits: Vec<usize>, pcie: Option<Arc<crate::gpumodel::pcie_offload::PcieOffload>>) -> CpuWorker {
+        let po = pcie.clone();
         let ne = m.cfg.n_experts;
         assert!(top_k <= MAX_PICKS, "handoff: top_k {top_k} > {MAX_PICKS} picks per token the exchange holds");
         let on_cpu: Arc<Vec<AtomicBool>> = Arc::new(on_cpu.iter().flatten().map(|&b| AtomicBool::new(b)).collect());
@@ -445,7 +467,7 @@ impl CpuWorker {
                     // distinct CPU-side experts over the tokens, with per-token weights (0 = not routed there); `late` holds
                     // the picks DSX_DEFER adds one layer late, per row. A dropped slot (DSX_VERIFY_TAIL: idx -1, wts 0) or
                     // bad route is no pick, so no score, on_cpu or expert access (split_picks skips it before the closure)
-                    let (ExpertSet { ids: experts, w }, ExpertSet { ids: dexperts, w: dw }) = split_picks(&sel, &wts, nt, top_k, ne, defer_rank, |e| {
+                    let (mut now, mut late) = split_picks(&sel, &wts, nt, top_k, ne, defer_rank, |e| {
                         let a = &sc[l * ne + e];
                         a.store((f32::from_bits(a.load(Ordering::Relaxed)) + 1.0).to_bits(), Ordering::Relaxed);
                         pk[0].fetch_add(1, Ordering::Relaxed);
@@ -458,6 +480,14 @@ impl CpuWorker {
                         pk[1].fetch_add(1, Ordering::Relaxed);
                         true
                     });
+                    // PCIe streaming: a share of the CPU's experts goes to the GPU lanes (both halves of the handoff), whose sums
+                    // are added to y below; `x`, `sel` and `wts` stay as they are until both halves are finished
+                    // only batched decode steps stream: a verify pass of one stream keeps its latency and its numerics
+                    let mut pend = match (po.as_ref(), arena) {
+                        (Some(p), Some(a)) if xch.batch_on() && !noop => Some(p.begin(m, a, seq, l, nt, top_k, defer_rank, &x, &sel, &wts, [&mut now, &mut late])),
+                        _ => None,
+                    };
+                    let (ExpertSet { ids: experts, w }, ExpertSet { ids: dexperts, w: dw }) = (now, late);
                     uq.fetch_add((experts.len() + dexperts.len()) as u64, Ordering::Relaxed);
                     y.iter_mut().for_each(|v| *v = 0.0);
                     let tf = std::time::Instant::now();
@@ -494,6 +524,12 @@ impl CpuWorker {
                         cm.forward(&weights(&experts), d, &x, nt, &w, &mut y);
                     }
                     split[2].fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    if let (Some(p), Some(pd)) = (po.as_ref(), pend.as_mut()) {
+                        // the lanes' sums join the CPU's; a failed lane's experts are computed here after all
+                        if let Some(redo) = pd.finish(p, 0, &mut y) {
+                            cm.forward(&weights(&redo.ids), d, &x, nt, &redo.w, &mut y);
+                        }
+                    }
                     xch.y_cpu(nt).copy_from_slice(&y);
                     unsafe { std::ptr::write_volatile(xch.at::<u64>(CPU + 8), wall_ns()) };
                     xch.flag(CPU).store(seq, Ordering::Release);
@@ -502,6 +538,11 @@ impl CpuWorker {
                         y.iter_mut().for_each(|v| *v = 0.0);
                         if !dexperts.is_empty() && !noop {
                             cm.forward(&weights(&dexperts), d, &x, nt, &dw, &mut y);
+                        }
+                        if let (Some(p), Some(pd)) = (po.as_ref(), pend.as_mut()) {
+                            if let Some(redo) = pd.finish(p, 1, &mut y) {
+                                cm.forward(&weights(&redo.ids), d, &x, nt, &redo.w, &mut y);
+                            }
                         }
                         xch.y_cpu_deferred(vi, nt).copy_from_slice(&y);
                         xch.flag(CPUD).store(seq, Ordering::Release);
@@ -523,7 +564,12 @@ impl CpuWorker {
                 }
             })
             .expect("spawn cpu-experts");
-        CpuWorker { pre, stop, handle: Some(handle), busy_ns, unique, split_ns, leg1_ns, on_cpu, score, picks }
+        CpuWorker { pre, stop, handle: Some(handle), busy_ns, unique, split_ns, leg1_ns, on_cpu, score, picks, pcie }
+    }
+
+    /// what the PCIe lanes streamed so far (`PcieStats::since` of two snapshots is a step's); None when streaming is off
+    pub fn pcie_stats(&self) -> Option<crate::gpumodel::pcie_offload::PcieStats> {
+        self.pcie.as_ref().map(|p| p.stats())
     }
 
     /// the counters now; `stats().since(&earlier)` is what the steps in between cost
@@ -700,6 +746,8 @@ mod tests {
         lines.sort();
         assert!(lines.windows(2).all(|w| w[1] - w[0] >= 64) && *lines.last().unwrap() + 64 <= SEL);
         assert!(DEFER_ON > NTOK && DEFER_ON + 4 <= NTOK + 64);
+        // BATCH_ON shares NTOK's line with DEFER_ON, on a word of its own (the kernels write only the NTOK word)
+        assert!(BATCH_ON > NTOK && BATCH_ON + 4 <= NTOK + 64 && BATCH_ON != DEFER_ON && (BATCH_ON as isize - DEFER_ON as isize).abs() >= 4 && BATCH_ON % 4 == 0);
         assert!(MAXT <= MAX_BATCH);
     }
 
@@ -748,5 +796,79 @@ mod tests {
         }
         // and the kernels use them, not a literal offset
         assert!(flat.contains("(xch+XCH_Y_CPU(dim))") && flat.contains("(xch+XCH_Y_AUX(j,dim))"));
+    }
+
+    /// PCIe streaming (`pcie_plan`): what a lane computes plus what the CPU keeps is exactly the sets `split_picks` made. The
+    /// lane runs `pick_slots` over the handoff's own picks and weights, and those carry the same (token, expert, weight)
+    /// triples as the set rows it took, with and without DSX_DEFER (no pick lost, none computed twice, even for an expert
+    /// whose picks fall in both halves).
+    #[test]
+    fn streamed_experts_carry_exactly_the_sets_picks() {
+        use crate::gpumodel::pcie_plan::{Config, Mode, pick_slots, split_set, take_rows};
+        use std::collections::BTreeMap;
+        let mut s = 0x2545F4914F6CDD1Du64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let (n_experts, top_k) = (40usize, 6usize);
+        let mut late_seen = false;
+        for defer in [None, Some(0), Some(2), Some(5)] {
+            for nt in [2usize, 5, 8, 9, 32] {
+                let (mut sel, mut wts) = (vec![0i32; nt * top_k], vec![0f32; nt * top_k]);
+                for t in 0..nt {
+                    let mut row: Vec<i32> = vec![];
+                    while row.len() < top_k {
+                        let e = (next() % n_experts as u64) as i32;
+                        if !row.contains(&e) {
+                            row.push(e);
+                        }
+                    }
+                    for j in 0..top_k {
+                        // a few dropped slots (idx -1, weight 0)
+                        let dropped = next() % 13 == 0;
+                        sel[t * top_k + j] = if dropped { -1 } else { row[j] };
+                        wts[t * top_k + j] = if dropped { 0.0 } else { 0.05 + (next() % 1000) as f32 / 2000.0 };
+                    }
+                }
+                let (now, late) = split_picks(&sel, &wts, nt, top_k, n_experts, defer, |_| true);
+                late_seen |= !late.ids.is_empty();
+                let want = total(&now, &late, nt);
+                let cfg = Config { mode: Mode::Both, frac: 0.5, min_experts: 3, min_tokens: 2, max_per_gpu: 12 };
+                let mut got: BTreeMap<(usize, usize), f32> = BTreeMap::new();
+                let mut streamed = 0usize;
+                for (kd, set) in [&now, &late].into_iter().enumerate() {
+                    let sp = split_set(&cfg, nt, &set.w, &vec![true; set.ids.len()]);
+                    // the CPU's rows
+                    let (ids, w) = take_rows(&set.ids, &set.w, nt, &sp.keep);
+                    for (i, &e) in ids.iter().enumerate() {
+                        for t in 0..nt {
+                            if w[i * nt + t] != 0.0 {
+                                assert!(got.insert((e, t), w[i * nt + t]).is_none(), "defer {defer:?} nt {nt}: CPU row ({e}, {t}) twice");
+                            }
+                        }
+                    }
+                    // the lanes' picks: slot 0 marks the picks the kernels would run for this expert and half
+                    for &i in sp.gpu.iter().flatten() {
+                        streamed += 1;
+                        let e = set.ids[i];
+                        let mut out = vec![0i32; nt * top_k];
+                        pick_slots(&sel, nt, top_k, e, 0, defer, kd == 1, &mut out);
+                        for t in 0..nt {
+                            for j in 0..top_k {
+                                if out[t * top_k + j] == 0 {
+                                    assert!(got.insert((e, t), wts[t * top_k + j]).is_none(), "defer {defer:?} nt {nt}: lane pick ({e}, {t}) twice or also on the CPU");
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(got, want, "defer {defer:?} nt {nt}");
+                assert!(streamed > 0, "defer {defer:?} nt {nt}: nothing streamed, the test would be vacuous");
+            }
+        }
+        assert!(late_seen, "no DSX_DEFER case produced a late set");
     }
 }

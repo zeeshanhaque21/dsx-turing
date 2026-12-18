@@ -88,6 +88,34 @@ After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with
 - Engram rows are gathered by an asynchronous helper (`RowGather`) while layer 0 runs.
 - The hyper-connection mixes use 8 split partial dots (`HC_SPLITS = 8`), reduced in the single-token decode order, so row `i` of a batch is bit-identical to the single-token step of the same stream.
 
+### PCIe expert streaming (`DSX_PCIE_OFFLOAD=0|gpu1|both`, default `gpu1`)
+
+`nvidia/src/gpumodel/pcie_offload.rs` (GPU lanes), `pcie_plan.rs` (planning, pure) and a hook in the CPU worker (`handoff.rs`).
+
+- During a batched step the Broadwell pool reads the RAM-resident experts of every layer, DRAM-bound at about 26 GB/s, while both GPUs are mostly idle.
+  Each GPU has its own PCIe link, and a probe that streamed from the same pinned memory measured 25.9 GB/s for the pool alone, 25.4 + 11.0 + 11.0 GB/s with both links streaming (the pool lost 2%).
+  So a share of each layer's CPU experts is DMA'd to a GPU, computed there and added to the CPU's sum.
+- Only batched decode steps stream (the main GPU's host side flags them in the exchange like `DSX_DEFER`'s flag), so B=1 and the verify passes of one stream (MTP, DSpark) are untouched.
+  A streamed expert goes through the GPU kernels where the CPU's kernels would have run it, and which experts stream depends on what the other rows of the step picked, so a row's last bits depend on its batch.
+  Runs that compare B=1 with B>=2 or batch compositions bit for bit need `DSX_PCIE_OFFLOAD=0`, like `DSX_DEFER`.
+- Per layer the CPU worker picks the experts routed to the most tokens (a streamed expert costs the same link time whatever its token count), `DSX_PCIE_FRAC` of them (default 0.30 with `gpu1`, 0.45 with `both`, split between the lanes alternately), and posts them to the lanes.
+  Nothing is streamed for fewer than `DSX_PCIE_MIN_TOKENS` rows (default 2, so B=1 is untouched) or fewer than `DSX_PCIE_MIN_EXPERTS` CPU experts in the layer (default 3), and one lane takes at most `DSX_PCIE_MAX_PER_GPU` per half of a handoff (default 12).
+- A lane has its own `Gpu` handle on the device, so it never touches the model's streams.
+  The DMA copies raw GGUF bytes from the arena into one of two staging buffers while the compute stream repacks the previous one (`repack_expert`, about a ninth of the DMA time) and runs the resident store's own `moe_gu_fast` / `moe_down_fast` kernels on one of two repacked slots.
+  The slots are table entries `(layer, slot)` of a store built by `GpuExperts::build_stream`, and the picks are renamed to the slot id, so a streamed expert is the same bytes through the same kernels as a resident one.
+- The sums come back through a pinned mailbox and a `cuStreamWriteValue32` flag, and the CPU worker adds them to its own `y` before it raises the CPU flag.
+  GPU0's stream, `combine_experts`, the exchange flags and DSX_DEFER's deferred slots are unchanged.
+  Under `DSX_DEFER=R` a handoff's two halves (picks ranked below R, and the rest added a layer late) each stream their own experts into their own sum, so every pick is computed exactly once.
+- A lane that fails (no VRAM, a missing kernel, an expert outside the arena) switches streaming off and the CPU computes that layer's streamed experts itself; a lane that has not answered after 20 s aborts the process like the pool's workers do.
+  `DSX_PCIE_OFFLOAD=0` allocates nothing and starts no thread.
+- Each lane takes about 50 MB of VRAM at dim 5120 (IQ1_S; about 60 MB with IQ2_XXS): two raw buffers, two repacked slots and the one-call scratch of the fast kernels.
+  The engine logs the estimate against the measured bytes at start, and with `both` `BatchScratch::reserve_bytes` reserves the main GPU's lane before the experts are placed.
+  The aux GPU's lane is taken from its headroom.
+- `DSX_BATCH_PROF=1` adds the experts streamed, their picks and layers, the lane results the CPU had to recompute and the time the CPU waited for the lanes.
+- Status: type-checked on a host without CUDA; the planning logic (no pick lost or computed twice, with and without `DSX_DEFER`, against the real `split_picks`) has unit tests that ran there.
+  `nvidia/tests/gpu_pcie_offload.rs` checks the lane against a resident store (1e-4 normalised rms) and prints its throughput; it and the whole lane have not run on a GPU.
+  No speedup has been measured.
+
 ### Zero-VRAM suffix speculation (`DSX_SERVER_SUFFIX_SPEC=1`)
 
 `core/src/suffix/` holds an online suffix automaton, tool-result "shadow" views and a drafter with a source ladder.

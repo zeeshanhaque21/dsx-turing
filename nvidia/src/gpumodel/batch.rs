@@ -244,6 +244,8 @@ impl BatchScratch {
             + q6k
             // the main GPU's expert scratch for the one-pass MoE kernels (`GpuExperts::reserve_rows`)
             + crate::experts::GpuExperts::fast_rows_bytes(m.cfg.dim, m.cfg.inter, rows)
+            // the main GPU's PCIe streaming lane (DSX_PCIE_OFFLOAD=both; 0 otherwise)
+            + super::pcie_offload::reserve_bytes(m)
     }
 
     /// GPU0 bytes of the step buffers `new` allocates for `rows` streams (the pinned staging is host memory), so a caller
@@ -501,6 +503,7 @@ impl GpuModel<'_> {
 
         ensure!(self.worker.is_some() && !self.skip_experts, "decode_batch_step requires the CPU/aux handoff worker");
         let (t_step, cpu0) = (std::time::Instant::now(), self.cpu_stats());
+        let pcie0 = self.worker.as_ref().and_then(|w| w.pcie_stats());
         self.adapt_flush()?;
         self.mark_tp2_kv_dirty();
         let m = self.m;
@@ -817,6 +820,10 @@ impl GpuModel<'_> {
                 cs.unique,
                 crate::handoff::defer().map_or("off".to_string(), |r| r.to_string())
             );
+            if let (Some(a), Some(b)) = (pcie0, self.worker.as_ref().and_then(|w| w.pcie_stats())) {
+                let s = b.since(&a);
+                eprintln!("  PCIe offloaded experts {} ({} picks over {} layers, {} lane results recomputed by the CPU), CPU waited {:.1} ms for the lanes", s.experts, s.picks, s.layers, s.fallbacks, s.wait_ns as f64 * 1e-6);
+            }
         }
 
         for &si in active {
