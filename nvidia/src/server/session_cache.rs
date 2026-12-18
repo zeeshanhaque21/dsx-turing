@@ -100,6 +100,10 @@ impl CacheContextFingerprint {
             "DSX_ROUTE_BIAS",
             "DSX_ENGRAM_FP8",
             "DSX_DENSE_Q6",
+            // the fused f16 Q6 GEMM of a batched step rounds x to f16 (nrms ~3e-4) and its rows-per-block sets the K order
+            "DSX_Q6K_HMMA",
+            "DSX_Q6K_HMMA_MIN_M",
+            "DSX_Q6K_HMMA_BN",
             "DSX_QB_ROPE",
             "DSX_OLD_ATTN",
         ] {

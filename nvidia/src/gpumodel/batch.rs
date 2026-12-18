@@ -9,7 +9,9 @@
 //! * Multi-stream decode (`2 <= B <= MAX_BATCH`) runs [`GpuModel::decode_batch_step`]:
 //!   - Batched dense GEMMs (`q_a`, `q_b`, `kv`, `o_a`, `o_b`, `engram_kv`, `head`, `gate_w`) read
 //!     dense weights once per tile of 8 streams (`MAXT`: the kernels' accumulator width; `gemv_q8_imma75` / `gemv_q5g4` /
-//!     `gemv_q5s8`), so once for all streams up to 8 and `ceil(B / 8)` times beyond.
+//!     `gemv_q5s8`), so once for all streams up to 8 and `ceil(B / 8)` times beyond. Q6 planes (and the shared expert's) are the
+//!     exception: from 4 streams (`DSX_Q6K_HMMA`) one fused f16 tensor-core GEMM (`GpuModel::gemv_q6k_hmma`) reads them once for all
+//!     `B <= MAX_BATCH`.
 //!   - Per-stream KV update, indexer, and `sparse_attn_tile75` + `sparse_attn_merge_rf` index each
 //!     stream's own `KvSlot` buffers directly (~25 us/stream/layer).
 //!   - Routed + shared MoE runs through `moe_fast_t(li, x, a, B)` across GPU0 + GPU1 + Broadwell AVX2
@@ -19,7 +21,11 @@
 //!     rows of all streams are gathered by a helper thread while layer 0 runs (the only sync is the logits download).
 //!
 //! Parity: row `i` of a batch is bit-identical to the single-token `step` of the same stream (same placement, same
-//! kernels per row, and the hyper-connection dots reduced in the decode order: see `hc_mixes_dec`).
+//! kernels per row, and the hyper-connection dots reduced in the decode order: see `hc_mixes_dec`). The one exception is
+//! the fused f16 Q6 GEMM (`GpuModel::gemv_q6k_hmma`, from `DSX_Q6K_HMMA_MIN_M` = 4 streams, only on sm_75 with Q6 planes):
+//! it rounds x to f16, so a step of that many streams or more differs from `step` (and from a smaller step) in the
+//! last bits (nrms ~3e-4 per GEMM), while its own rows stay identical in any such step. `DSX_Q6K_HMMA=0` restores the
+//! exact parity.
 
 use anyhow::{Result, anyhow, ensure};
 
@@ -197,7 +203,10 @@ impl BatchScratch {
     /// buffers (`estimate_bytes`) and the main GPU's `out0` and expert staging (`GpuModel::reserve_batch_rows`).
     pub fn reserve_bytes(m: &Model, rows: usize) -> usize {
         let more = rows.saturating_sub(crate::handoff::MAXT);
-        (16 << 20) + Self::estimate_bytes(m, rows) - Self::estimate_bytes(m, rows.min(crate::handoff::MAXT)) + 3 * more * m.cfg.dim * 4
+        // + the growth of the main GPU's `actq` for the fused Q6 GEMM's f16 rows (`reserve_batch_rows`, only when that GEMM can run): none while
+        // the widest activation row of `rows` streams fits the 1 MiB (Maya: up to 15 rows), 1 MiB at 32. (Reserved on any arch: a MiB of slack.)
+        let q6k = if super::q6k_hmma_min_m() <= rows { super::q6k_x16_bytes(&m.cfg, rows).saturating_sub(super::ACTQ_BYTES) } else { 0 };
+        (16 << 20) + Self::estimate_bytes(m, rows) - Self::estimate_bytes(m, rows.min(crate::handoff::MAXT)) + 3 * more * m.cfg.dim * 4 + q6k
     }
 
     /// GPU0 bytes of the step buffers `new` allocates for `rows` streams (the pinned staging is host memory), so a caller
@@ -416,7 +425,8 @@ impl GpuModel<'_> {
     /// layer later (`moe_fast_rows`), so GPU0 runs the next layer's attention, dense half and own experts while the CPU
     /// still computes them; the last layer waits for all of them before the head. Row i is split like the single-token
     /// `step` of its stream, but the bit-exact parity above is only for DSX_DEFER unset (then nothing is deferred and the
-    /// CPU worker's `defer_on` flag stays 0; `DSX_DEFER=0` means "defer every CPU expert", not "off").
+    /// CPU worker's `defer_on` flag stays 0; `DSX_DEFER=0` means "defer every CPU expert", not "off"), and, with Q6 planes
+    /// on sm_75, for DSX_Q6K_HMMA=0 or fewer streams than `DSX_Q6K_HMMA_MIN_M` (the fused f16 Q6 GEMM rounds x).
     /// `DSX_BATCH_PROF=1` prints each step's wall time and the CPU worker's busy / wait time, picks and expert reads.
     /// `DSX_DUMP=dir` writes row 0's residual after each layer
     /// (positions < 4, `bat{row}_p{pos}_l{layer}.bin`, next to the native step's `gpu_*` files).
@@ -535,11 +545,11 @@ impl GpuModel<'_> {
             // 3c. Batched q_a, q_a_norm, q_b, rope, kv across all B streams (weights read ONCE!).
             {
                 let l = &self.layers[li];
-                self.gemv_t(&l.q_a, scratch.x.ptr, scratch.qr.ptr, b)?;
+                self.gemv_t_b(&l.q_a, scratch.x.ptr, scratch.qr.ptr, b)?;
                 self.rms_rows(scratch.qr.ptr, &l.q_a_norm, scratch.qr.ptr, c.q_lora, b, true)?;
-                self.gemv_t(&l.q_b, scratch.qr.ptr, scratch.q.ptr, b)?;
+                self.gemv_t_b(&l.q_b, scratch.qr.ptr, scratch.q.ptr, b)?;
                 self.rope_rows(scratch.q.ptr, nh, hd, compressed, scratch.pos.ptr, b, false)?;
-                self.gemv_t(&l.kv, scratch.x.ptr, scratch.kv.ptr, b)?;
+                self.gemv_t_b(&l.kv, scratch.x.ptr, scratch.kv.ptr, b)?;
             }
 
             // 3d. Per-stream window store, optional KV compression & indexer, and sparse attention.
@@ -626,22 +636,28 @@ impl GpuModel<'_> {
             {
                 let l = &self.layers[li];
                 if l.o_a.q6.is_some() && c.o_lora % 16 == 0 {
-                    let ([lo, hi, sc, d_p], _, _) = l.o_a.planes(0);
+                    let (planes, _, _) = l.o_a.planes(0);
+                    let [lo, hi, sc, d_p] = planes;
                     let (kn, rpb) = if l.o_a.ty == GType::Q5K { ("gemv_q5g4", 16) } else { ("gemv_q6g4", 16) };
-                    // the kernel holds MAXT rows of x: more streams run in tiles of 8, each row the same dot in any tile
-                    Self::for_token_tiles(b, scratch.o.ptr, nh * hd, scratch.r.ptr, oa_rows, |x, y, tile| {
-                        self.g.launch(
-                            self.k[kn],
-                            ((oa_rows as u32).div_ceil(rpb), 1, 1),
-                            128,
-                            0,
-                            &[
-                                Arg::P(lo), Arg::P(x), Arg::P(y),
-                                Arg::I(oa_rows as i32), Arg::I(gsz as i32), Arg::I(tile as i32), Arg::I((nh * hd) as i32), Arg::I(oa_rows as i32),
-                                Arg::P(hi), Arg::P(sc), Arg::P(d_p), Arg::I(c.o_lora as i32), Arg::I(gsz as i32),
-                            ],
-                        )
-                    })?;
+                    // Q6 planes: all b rows in one fused f16 tensor-core GEMM (o_a's 8 groups read their slice of o), the weights read once;
+                    // false = it does not apply (Q5_K, fewer rows than DSX_Q6K_HMMA_MIN_M, DSX_Q6K_HMMA=0): the tiles below
+                    let fused = l.o_a.ty != GType::Q5K && self.gemv_q6k_hmma(&planes, oa_rows, gsz, scratch.o.ptr, nh * hd, scratch.r.ptr, oa_rows, b, c.o_lora, gsz)?;
+                    if !fused {
+                        // the kernel holds MAXT rows of x: more streams run in tiles of 8, each row the same dot in any tile
+                        Self::for_token_tiles(b, scratch.o.ptr, nh * hd, scratch.r.ptr, oa_rows, |x, y, tile| {
+                            self.g.launch(
+                                self.k[kn],
+                                ((oa_rows as u32).div_ceil(rpb), 1, 1),
+                                128,
+                                0,
+                                &[
+                                    Arg::P(lo), Arg::P(x), Arg::P(y),
+                                    Arg::I(oa_rows as i32), Arg::I(gsz as i32), Arg::I(tile as i32), Arg::I((nh * hd) as i32), Arg::I(oa_rows as i32),
+                                    Arg::P(hi), Arg::P(sc), Arg::P(d_p), Arg::I(c.o_lora as i32), Arg::I(gsz as i32),
+                                ],
+                            )
+                        })?;
+                    }
                 } else {
                     for gi in 0..c.o_groups {
                         self.gemv_rows_ld(
@@ -658,7 +674,7 @@ impl GpuModel<'_> {
                 }
                 let nr = b * oa_rows;
                 self.g.launch(self.k["round_bf16"], ((nr as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(scratch.r.ptr), Arg::I(nr as i32)])?;
-                self.gemv_t(&l.o_b, scratch.r.ptr, scratch.a.ptr, b)?;
+                self.gemv_t_b(&l.o_b, scratch.r.ptr, scratch.a.ptr, b)?;
                 self.g.launch(self.k["hc_post"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.a.ptr), Arg::P(scratch.mix_a.ptr), Arg::I(d as i32)])?;
             }
 
@@ -687,7 +703,7 @@ impl GpuModel<'_> {
         // 4. Batched out_norm + head logits across all B streams (head read ONCE!).
         self.g.launch(self.k["hc_pre"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.mix_f(c.n_layers - 1)), Arg::I(0), Arg::P(scratch.x.ptr), Arg::I(d as i32)])?;
         self.rms_rows(scratch.x.ptr, &self.out_norm, scratch.x.ptr, d, b, false)?;
-        self.gemv_t(&self.head, scratch.x.ptr, scratch.logits.ptr, b)?;
+        self.gemv_t_b(&self.head, scratch.x.ptr, scratch.logits.ptr, b)?;
         // the step's only host sync (it also completes every async copy out of the pinned staging above)
         let all: Vec<f32> = self.g.download(scratch.logits.ptr, b * c.vocab)?;
         drop(gather);

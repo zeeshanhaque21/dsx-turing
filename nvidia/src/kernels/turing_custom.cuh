@@ -721,3 +721,239 @@ extern "C" __global__ void __launch_bounds__(128, 2) iq1s_gemm_hmma75_t64(const 
                                                                          float *__restrict__ y, int M, int N, int k, int ldy) {
   iqh_run<2, 2, 2, 8, IQH_SG, 1>(w, ty, x, ldx, y, M, N, k, ldy);
 }
+
+// =============================================================================================================
+// Fused Q6 plane GEMM on f16 tensor cores: q6k_gemm_hmma75_{m16,m32}_{r64,r32,r16} + the activation pre-pass q6k_act_f16_75
+//   y[t][r] = sum_k W[r][k] x[t][k] for t < T <= 32, W the q6.rs planes (lo nibbles, hi 2-bit codes, int8 sub-scales per 16, f16 d per 256).
+// gemv_q6g4 / gemv_q6s8 re-read the whole matrix for every tile of MAXT = 8 tokens and are FFMA-bound at that (q6f + FMA per weight per
+// token): at 8 / 16 / 32 streams they were 73 / 147 / 297 ms of a decode step. This reads every weight once for all 32 tokens.
+// One kernel serves both old layouts: the planes are the same, the old q6g4 / q6s8 split was only a thread mapping (4 rows per lane x 32 lanes
+// or 4 rows x 8 lanes) that suited k = 5120..8192 vs q_b's k = 1280; the tensor-core tiles below have no such constraint (k % 256 == 0).
+//
+// Weight value = d * sc * (code - 32), code = lo nibble | hi 2 bits << 4. A (16 rows x 8 k per HMMA) is built in registers as the exact f16
+// (code - 32) * sc (|product| <= 4096: exact below 2048, within 2^-12 relative above, an odd product in 2048..4096 is the only rounding), the f16
+// d stays out of the f16 operand: each warp sums one 256-weight chunk into a zeroed fp32 fragment `part`, then acc += d[row] * part (fp32),
+// so a weight carries no d rounding. B (8 tokens x 8 k) is x as f16.
+// Activations: q6k_act_f16_75 first converts x f32 [T][ldx] to f16 (one block per token). The row is scaled by the exact power of two that puts
+// its largest |x| in [2^14, 2^15), so no activation can overflow f16 (65504) or collapse into the subnormals, and q6k_gemm multiplies the token's
+// output by the exact inverse (stored after the f16 rows, xs[t]). Rows with an inf in them keep scale 1 (the inf and NaN propagate).
+// The only rounding left is x to f16 (2^-11 relative per element, nrms ~3e-4 over a dot, like cuBLAS f16 in the prefill).
+//
+// m16n8k8: A = 16 weight rows x 8 k, B = 8 k x 8 tokens, D f32 [16 rows][8 tokens]. Lane (g, c) holds A rows g and g + 8, k pair (2c, 2c + 1) of each
+// step, and B column g. A 32-weight group is four k8 steps: lane c decodes lo word c (8 weights, byte j = weights j | j + 4 << 4), the hi word
+// c / 2 (its half: >> 4 * (c & 1)) and sub-scale byte c / 2 of the group, and step s is weights 8c + 2s, 8c + 2s + 1: A and B use the same slot -> k
+// map, so lane c loads 16 B of each token's group as one LDS.128 (the B fragments of the four steps).
+// Block 128 = WR x KSPLIT warps (WR * KSPLIT = 4): warp (wr, ks) owns rows [16 wr, 16 wr + 16) of the block's BN = 16 WR rows; a pass of SG = 4
+// groups (128 weights, 2 per 256 chunk) is staged in shared memory by the whole block (one 32 B record per (row, group): lo, hi, sc, d; and the
+// 8 * TT tokens' f16 activations), the KSPLIT warps of a row tile take the groups gi % KSPLIT of the pass and add their partial sums in a fixed
+// order through shared memory, so the result is deterministic and does not depend on T (m16 vs m32 give the same bits for a row).
+// Rows per block (r64 / r32 / r16 = WR 4 / 2 / 1, KSPLIT 1 / 2 / 4) is the host's choice by N (blocks >= ~2 per SM-slot; x is re-read once per block
+// from L2, so bigger BN means less L2 traffic). All rows of one block must read the same x slice: rpg % BN == 0 (rpg = rows per x group, o_a's
+// group of o_lora rows; plain GEMV: rpg = rows, xgs = 0).
+// m16: T <= 16 (2 token tiles), m32: T <= 32 (4). Tokens past T read as zero and are not written; rows past `rows` read the last row and are dropped.
+// Static smem: 14.3 / 19.5 kB (m16 / m32, r64), 3 blocks per SM. Alignment: lo 16 B, hi 8 B, sc / d 2 B, x 16 B (ldx % 8 == 0, xgs % 8 == 0).
+// =============================================================================================================
+// q6h:begin
+#define Q6H_SG 4  // 32-weight groups staged per pass (a 256-weight chunk is two passes)
+
+// x [T][ldx] f32 -> y f16 [T][ldx], then the T inverse scales as f32 right after (y + T * ldx; 16 B aligned as ldx % 8 == 0). grid T, block 256, ldx % 8 == 0.
+extern "C" __global__ void __launch_bounds__(256) q6k_act_f16_75(const float *__restrict__ x, __half *__restrict__ y, int ldx) {
+  __shared__ float sh[8];
+  const int t = blockIdx.x, tid = threadIdx.x, n4 = ldx >> 2;
+  const float4 *xp = (const float4 *)(x + (size_t)t * ldx);
+  float m = 0.f;  // fmaxf ignores NaN: a NaN element stays NaN through the conversion
+  for (int i = tid; i < n4; i += 256) {
+    const float4 v = __ldg(xp + i);
+    m = fmaxf(m, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+  }
+  m = warp_max(m);
+  if ((tid & 31) == 0) sh[tid >> 5] = m;
+  __syncthreads();
+  m = sh[0];
+#pragma unroll
+  for (int j = 1; j < 8; j++) m = fmaxf(m, sh[j]);
+  // scale 2^e puts max|x| in [2^14, 2^15); e is within +-126 so 2^e and 2^-e are normal floats; an inf anywhere (or an all-zero row) keeps e = 0
+  const int e = (m > 0.f && m < INFINITY) ? max(-126, min(126, 14 - ilogbf(m))) : 0;
+  const float s = ldexpf(1.f, e);
+  const float4 *x4 = (const float4 *)(x + (size_t)t * ldx);
+  uint4 *y4 = (uint4 *)(y + (size_t)t * ldx);
+  for (int i = tid; i < (ldx >> 3); i += 256) {
+    const float4 a = __ldg(x4 + 2 * i), b = __ldg(x4 + 2 * i + 1);
+    y4[i] = make_uint4(pack_f16(a.x * s, a.y * s), pack_f16(a.z * s, a.w * s), pack_f16(b.x * s, b.y * s), pack_f16(b.z * s, b.w * s));
+  }
+  if (tid == 0) ((float *)(y + (size_t)gridDim.x * ldx))[t] = ldexpf(1.f, -e);
+}
+
+#ifdef DSX_TURING
+// The four half2 A fragments (k8 steps 0..3) of one lane's 8 weights of a 32-weight group: lw = lo word c, hword = hi word c / 2, sc = the int8
+// sub-scale of the lane's 16 weights. code bytes q0 (weights 0..3) and q1 (weights 4..7) -> half 1024 + code (the 0x6400 trick, exact) -> code - 32
+// (exact) -> times sc (one f16 multiply, exact below 2048).
+__device__ __forceinline__ uint4 q6h_entry(uint32_t lw, uint32_t hword, int c, int sc) {
+  const uint32_t hw = hword >> (4 * (c & 1));
+  const uint32_t q0 = (lw & 0x0f0f0f0fu) | ((hw << 4) & 0x30303030u);
+  const uint32_t q1 = ((lw >> 4) & 0x0f0f0f0fu) | ((hw << 2) & 0x30303030u);
+  const __half2 s2 = __half2half2(__short2half_rn((short)sc)), c1056 = __float2half2_rn(1056.f);
+  uint32_t o[4];
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const uint32_t m = __byte_perm(j < 2 ? q0 : q1, 0x64646464u, (j & 1) ? 0x5342 : 0x5140);  // halves 1024 + code of weights 2j, 2j + 1
+    const __half2 v = __hmul2(__hsub2(*(const __half2 *)&m, c1056), s2);
+    o[j] = *(const uint32_t *)&v;
+  }
+  return make_uint4(o[0], o[1], o[2], o[3]);
+}
+
+// record of (row r, group q) in the staged pass: lo uint4 at +0, hi uint2 at +16, sc u16 at +24, d u16 at +26 (row stride WSA = 144 B: 16 mod 128
+// keeps the lane loads and the staging stores free of bank conflicts)
+__device__ __forceinline__ uint4 q6h_dec(const uint8_t *rec, int c) {
+  return q6h_entry(*(const uint32_t *)(rec + 4 * c), *(const uint32_t *)(rec + 16 + 4 * (c >> 1)), c, *(const int8_t *)(rec + 24 + (c >> 1)));
+}
+
+template <int WR, int KSPLIT, int TT>
+__device__ __forceinline__ void q6h_gemm(const uint8_t *__restrict__ lo, const __half *__restrict__ x, const float *__restrict__ xs, float *__restrict__ y, int rows,
+                                         int k, int T, int ldx, int ldy, const uint8_t *__restrict__ hi, const int8_t *__restrict__ sc,
+                                         const __half *__restrict__ d, int rpg, int xgs) {
+  constexpr int SG = Q6H_SG, NT = WR * KSPLIT * 32, BN = WR * 16, BM = TT * 8;
+  constexpr int RSA = SG * 64 + 64, WSA = SG * 32 + 16;  // x tile row stride (64 mod 128: conflict-free LDS.128) and record row stride, bytes
+  constexpr int NPAIR = BN * SG, NPP = (NPAIR + NT - 1) / NT, PRE = BM * SG * 4 / NT;
+  constexpr int XRED = (KSPLIT - 1) * WR * TT * 512, XSZ = BM * RSA > XRED ? BM * RSA : XRED;
+  static_assert(NT == 128 && (BM * SG * 4) % NT == 0 && SG % KSPLIT == 0, "staging maps whole 16-byte segments to threads");
+  __shared__ __align__(16) uint8_t Ws[BN * WSA];
+  __shared__ __align__(16) uint8_t Xs[XSZ];
+  const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, c = lane & 3, wid = tid >> 5, wr = wid / KSPLIT, ks = wid % KSPLIT;
+  const int n0 = blockIdx.x * BN, nch = k >> 8, npass = nch * 2;
+  x += (size_t)(min(n0, rows - 1) / rpg) * xgs;  // every row of the block reads the same x slice (host: rpg % BN == 0)
+
+  float acc[TT][4], part[TT][4];
+#pragma unroll
+  for (int tt = 0; tt < TT; tt++) acc[tt][0] = acc[tt][1] = acc[tt][2] = acc[tt][3] = part[tt][0] = part[tt][1] = part[tt][2] = part[tt][3] = 0.f;
+
+  uint4 wl[NPP], pre[PRE];
+  uint2 wh[NPP];
+  uint32_t wsd[NPP];
+  // global loads of pass p (weights p * 128 .. + 127): this thread's (row, group) records and activation segments
+  auto load_pass = [&](int p) {
+#pragma unroll
+    for (int i = 0; i < NPP; i++) {
+      const int pp = tid + i * NT, q = pp % SG, r = pp / SG;
+      if (NPAIR % NT == 0 || pp < NPAIR) {
+        const size_t row = (size_t)min(n0 + r, rows - 1), gi = (size_t)p * SG + q;
+        wl[i] = __ldcs((const uint4 *)(lo + row * (k >> 1) + gi * 16));
+        wh[i] = __ldcs((const uint2 *)(hi + row * (k >> 2) + gi * 8));
+        wsd[i] = (uint32_t)__ldcs((const unsigned short *)(sc + row * (k >> 4) + gi * 2)) | ((uint32_t)__ldg((const unsigned short *)(d + row * nch + (p >> 1))) << 16);
+      } else {
+        wl[i] = make_uint4(0, 0, 0, 0), wh[i] = make_uint2(0, 0), wsd[i] = 0u;
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < PRE; j++) {
+      const int s = tid + j * NT, t = s / (SG * 4), q = s % (SG * 4);
+      pre[j] = t < T ? __ldg((const uint4 *)(x + (size_t)t * ldx + (size_t)p * (SG * 32)) + q) : make_uint4(0, 0, 0, 0);
+    }
+  };
+
+  load_pass(0);
+  for (int p = 0; p < npass; p++) {
+    __syncthreads();  // every warp is done with the previous pass's staged data
+#pragma unroll
+    for (int i = 0; i < NPP; i++) {
+      const int pp = tid + i * NT, q = pp % SG, r = pp / SG;
+      if (NPAIR % NT == 0 || pp < NPAIR) {
+        uint8_t *rec = Ws + r * WSA + q * 32;
+        *(uint4 *)rec = wl[i];
+        *(uint2 *)(rec + 16) = wh[i];
+        *(uint32_t *)(rec + 24) = wsd[i];
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < PRE; j++) {
+      const int s = tid + j * NT;
+      *(uint4 *)&Xs[(s / (SG * 4)) * RSA + (s % (SG * 4)) * 16] = pre[j];
+    }
+    if (p + 1 < npass) load_pass(p + 1);  // in flight during the HMMA phase
+    __syncthreads();
+
+    const int ra = wr * 16 + g;
+#pragma unroll
+    for (int gj = 0; gj < SG / KSPLIT; gj++) {
+      const int gi = gj * KSPLIT + ks;
+      const uint4 a0 = q6h_dec(Ws + ra * WSA + gi * 32, c), a1 = q6h_dec(Ws + (ra + 8) * WSA + gi * 32, c);
+#pragma unroll
+      for (int tt = 0; tt < TT; tt++) {
+        const uint4 b = *(const uint4 *)&Xs[(tt * 8 + g) * RSA + gi * 64 + c * 16];
+        mma_f16_k8(part[tt], a0.x, a1.x, b.x);
+        mma_f16_k8(part[tt], a0.y, a1.y, b.y);
+        mma_f16_k8(part[tt], a0.z, a1.z, b.z);
+        mma_f16_k8(part[tt], a0.w, a1.w, b.w);
+      }
+    }
+    if (p & 1) {  // the chunk's second pass: fold its f16 d (fp32) into the row's accumulators
+      const float d0 = __half2float(__ushort_as_half(*(const unsigned short *)(Ws + ra * WSA + 26)));
+      const float d1 = __half2float(__ushort_as_half(*(const unsigned short *)(Ws + (ra + 8) * WSA + 26)));
+#pragma unroll
+      for (int tt = 0; tt < TT; tt++) {
+        acc[tt][0] += d0 * part[tt][0];
+        acc[tt][1] += d0 * part[tt][1];
+        acc[tt][2] += d1 * part[tt][2];
+        acc[tt][3] += d1 * part[tt][3];
+        part[tt][0] = part[tt][1] = part[tt][2] = part[tt][3] = 0.f;
+      }
+    }
+  }
+  if (KSPLIT > 1) {  // add the K-split partial sums in a fixed order: warp ks = 0 takes partials 1 .. KSPLIT - 1
+    __syncthreads();
+    float *red = (float *)Xs;
+    if (ks > 0) {
+#pragma unroll
+      for (int tt = 0; tt < TT; tt++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) red[((((ks - 1) * WR + wr) * TT + tt) * 4 + e) * 32 + lane] = acc[tt][e];
+    }
+    __syncthreads();
+    if (ks == 0) {
+#pragma unroll
+      for (int pk = 0; pk < KSPLIT - 1; pk++)
+#pragma unroll
+        for (int tt = 0; tt < TT; tt++)
+#pragma unroll
+          for (int e = 0; e < 4; e++) acc[tt][e] += red[((((pk * WR) + wr) * TT + tt) * 4 + e) * 32 + lane];
+    }
+  }
+  if (ks == 0) {
+    const int row = n0 + wr * 16 + g;
+#pragma unroll
+    for (int tt = 0; tt < TT; tt++)
+#pragma unroll
+      for (int e = 0; e < 2; e++) {
+        const int tok = tt * 8 + 2 * c + e;
+        if (tok < T) {
+          const float si = xs[tok];  // the exact inverse of the token's activation scale
+          if (row < rows) y[(size_t)tok * ldy + row] = acc[tt][e] * si;
+          if (row + 8 < rows) y[(size_t)tok * ldy + row + 8] = acc[tt][2 + e] * si;
+        }
+      }
+  }
+}
+#endif
+
+#define Q6H_ARGS                                                                                                                               \
+  const uint8_t *__restrict__ lo, const __half *__restrict__ x, const float *__restrict__ xs, float *__restrict__ y, int rows, int k, int T, \
+      int ldx, int ldy, const uint8_t *__restrict__ hi, const int8_t *__restrict__ sc, const __half *__restrict__ d, int rpg, int xgs
+// one body for every arch: sm_75 runs q6h_gemm, the rest trap (the module always exports the kernels, the host picks them on arch 75)
+template <int WR, int KSPLIT, int TT>
+__device__ __forceinline__ void q6h_run(Q6H_ARGS) {
+#ifdef DSX_TURING
+  q6h_gemm<WR, KSPLIT, TT>(lo, x, xs, y, rows, k, T, ldx, ldy, hi, sc, d, rpg, xgs);
+#else
+  (void)lo; (void)x; (void)xs; (void)y; (void)rows; (void)k; (void)T; (void)ldx; (void)ldy; (void)hi; (void)sc; (void)d; (void)rpg; (void)xgs;
+  __trap();
+#endif
+}
+// grid ceil(rows / BN), block 128. T <= 16 (m16) / T <= 32 (m32); BN = 64 (WR 4, KSPLIT 1), 32 (2, 2), 16 (1, 4)
+extern "C" __global__ void __launch_bounds__(128, 3) q6k_gemm_hmma75_m16_r64(Q6H_ARGS) { q6h_run<4, 1, 2>(lo, x, xs, y, rows, k, T, ldx, ldy, hi, sc, d, rpg, xgs); }
+extern "C" __global__ void __launch_bounds__(128, 3) q6k_gemm_hmma75_m16_r32(Q6H_ARGS) { q6h_run<2, 2, 2>(lo, x, xs, y, rows, k, T, ldx, ldy, hi, sc, d, rpg, xgs); }
+extern "C" __global__ void __launch_bounds__(128, 3) q6k_gemm_hmma75_m16_r16(Q6H_ARGS) { q6h_run<1, 4, 2>(lo, x, xs, y, rows, k, T, ldx, ldy, hi, sc, d, rpg, xgs); }
+extern "C" __global__ void __launch_bounds__(128, 3) q6k_gemm_hmma75_m32_r64(Q6H_ARGS) { q6h_run<4, 1, 4>(lo, x, xs, y, rows, k, T, ldx, ldy, hi, sc, d, rpg, xgs); }
+extern "C" __global__ void __launch_bounds__(128, 3) q6k_gemm_hmma75_m32_r32(Q6H_ARGS) { q6h_run<2, 2, 4>(lo, x, xs, y, rows, k, T, ldx, ldy, hi, sc, d, rpg, xgs); }
+extern "C" __global__ void __launch_bounds__(128, 3) q6k_gemm_hmma75_m32_r16(Q6H_ARGS) { q6h_run<1, 4, 4>(lo, x, xs, y, rows, k, T, ldx, ldy, hi, sc, d, rpg, xgs); }
+// q6h:end
