@@ -106,9 +106,11 @@ fn resident(g: &Gpu, s: &Setup, sel: &[i32], wts: &[f32], x: &[f32], nt: usize, 
 }
 
 fn lane(ordinal: i32, s: &Setup, max_experts: usize) -> (Streamer, Mailbox) {
+    // the GPU first: creating it makes its context current on this thread, which the mailbox's pinned registration needs
+    let g = Gpu::new(ordinal).unwrap();
     let mb = Mailbox::new(Layout { dim: s.c.dim, rows: MAX_BATCH, top_k: MAXK, max_experts }).unwrap();
     let layers = vec![None, Some((s.gu, s.dn))];
-    let st = Streamer::new(Gpu::new(ordinal).unwrap(), s.c, &layers, &mb).unwrap();
+    let st = Streamer::new(g, s.c, &layers, &mb).unwrap();
     (st, mb)
 }
 
