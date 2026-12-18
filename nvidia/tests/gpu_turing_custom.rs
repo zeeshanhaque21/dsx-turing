@@ -1045,9 +1045,9 @@ fn q6_planes(rng: &mut Rng, rows: usize, k: usize) -> Q6Host {
     }
 }
 
-/// the rows per block `GpuModel::gemv_q6k_hmma` picks: 64 from 8192 rows, 32 from 2048, else 16; the next smaller one that divides a group of a grouped matrix
-fn q6k_host_bn(rows: usize, rpg: usize) -> usize {
-    let auto = if rows >= 8192 { 64 } else if rows >= 2048 { 32 } else { 16 };
+/// the rows per block `GpuModel::gemv_q6k_hmma` picks for `t` rows of x (`dsx::gpumodel::q6k_auto_bn`); the next smaller one that divides a group of a grouped matrix
+fn q6k_host_bn(rows: usize, rpg: usize, t: usize) -> usize {
+    let auto = dsx::gpumodel::q6k_auto_bn(rows, t);
     [auto, 32, 16].into_iter().find(|&b| rpg >= rows || rpg % b == 0).unwrap()
 }
 
@@ -1346,8 +1346,8 @@ fn test_q6k_gemm_hmma75_speed_vs_gemv_tiles() {
         let dx = g.upload(&q6_x(&mut rng, 32, ldx, 0)).unwrap();
         let x16 = g.alloc(32 * (2 * ldx + 4)).unwrap();
         let dy = g.alloc_zeroed(32 * rows * 4).unwrap();
-        let host_bn = q6k_host_bn(rows, rpg);
         for (bi, &b) in bs.iter().enumerate() {
+            let host_bn = q6k_host_bn(rows, rpg, b);
             let ms_old = time_ms(&g, 10, || kn.old(&g, &dp, dx.ptr, dy.ptr, rows, k, b, ldx, rpg, xgs));
             let (mut best, mut host) = ((f64::MAX, 0usize), f64::MAX);
             for bn in [64usize, 32, 16].into_iter().filter(|bn| sh.groups == 1 || rpg % bn == 0) {

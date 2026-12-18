@@ -131,10 +131,51 @@ After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with
   `both` lost at B = 32 at every share tried (0.25: -4.1%, 0.35: -6.4%, 0.45: -20.9%) because the main GPU already carries the dense Q6 GEMMs there, so it stays opt-in.
   With one prompt on every stream (`DSX_BENCH_SAME=1`) a layer almost never has 3 CPU experts to give, the lanes got 0 experts per step, and B = 32 stayed at the Wave 4C 204 tok/s.
   Each share was run once, so read a gain under about 5% as noise.
-  The balanced share falls with B (about 0.26 at B = 8 and 0.16 at B = 32, a first-order estimate from the lane-limited runs), so a share that depends on B is the follow-up, and nothing here measured it.
+  The balanced share falls with B (about 0.26 at B = 8 and 0.16 at B = 32, a first-order estimate from the lane-limited runs), so a share that depends on B was the follow-up.
+- Wave 6B measured that follow-up at `--parallel 8`: 8 KV slots reserved (about 250 more resident experts than the 32-slot runs above), the warmed tier, `--streams 1,4,8 -n 64`, two interleaved rounds with the second reversed.
+  The CPU then picks only 13 to 17% of the experts, and the lane is neutral at B <= 8.
+  B = 8 aggregate tok/s: 79.0 with streaming off, 77.8 at 0.15, 77.8 at 0.22 and 68.6 at 0.28 (-13%).
+  B = 4: 54.5 / 53.5 / 53.3 / 54.1.
+  Raising `DSX_PCIE_MIN_EXPERTS` to 6, 8 or 10 (a lane round trip costs more than the CPU saves on a small set) did not separate from streaming off either (B = 8: 76.1 to 77.2 against 78.6, and 80.2 at `DSX_PCIE_FRAC=0.22` with 8), inside the 3 to 7% run to run spread.
+  So there is no B-dependent share to ship for B <= 8, and the default stays.
+  The +14.8% at B = 8 above belongs to the larger KV reserve, where far fewer experts are resident and the CPU is the wall.
 - Status: `nvidia/tests/gpu_pcie_offload.rs` runs on both GPUs (6 of 6).
   A lane agrees with the resident store to 6.8e-8 normalised rms (bound 1e-4), and with the CPU kernels to 6.3e-3 (IQ1_S) and 2.9e-3 (IQ2_XXS), which is the int8-activation CPU path against the f16 GPU path.
   The planning logic (no pick lost or computed twice, with and without `DSX_DEFER`, against the real `split_picks`) has unit tests.
+
+### Wave 6B: the B = 8 decode step on Maya-XS (`--parallel 8`)
+
+- Profile (`nsys`, 8 KV slots reserved, 1,930 + 3,066 resident experts).
+  With one prompt on every stream (the pure-GPU ceiling) a step is 68.1 ms and GPU0 is the wall: 52.9 ms of kernels, 77.9% busy, half of it the Q6 GEMMs (26.7 ms).
+  With divergent prompts and a cold tier a step is 184 ms and the CPU pool is busy 89 to 93% of it; once the adaptive placement has settled the CPU picks 13 to 17% of the experts and a step is about 100 ms in the bench (about 120 ms under `nsys`, GPU0 busy 56% of it).
+- The fused Q6 GEMM read 1.3 to 1.5 times the matrix from DRAM.
+  The `hi` (32 B per row and pass) and `sc` (8 B) planes were loaded with the evict-first `ldcs` hint, so every pass fetched a whole 32 B sector again (`ncu`: 51.4 MB read at r32 and 44.5 MB at r16 for the 34.4 MB `q_b`, DRAM at 90% of peak at r32).
+  They now take the normal cache path and only `lo` streams: 36.7 MB read (1.07 times), a cache hint on read-only loads with no change to the arithmetic (the Q6 accuracy and identical-token tests pass; no old-versus-new bit diff was run), and 5 to 35% faster per matrix (isolated test at 8 streams, same rows per block: head 3.3 to 2.6 ms, o_a 140 to 91 us, q_b 118 to 98 us, o_b -7%, kv and q_a -5 to -7%).
+  A prefetch two passes deep on top of that did not help the large matrices and was dropped.
+  What is left is no longer DRAM-bound (61 to 66% of the peak) and has no warp eligible in 65 to 80% of the cycles; the stall reasons (long scoreboard, MIO throttle, barrier, read on the prefetch variant that was not kept) have no single cause.
+- `idx_q_b`, the indexer's query projection, was the one Q6 matrix still run per stream in a batched step: 64 `gemv_q6g4` launches per step at B = 8 (8 streams x 8 indexer layers, 1.34 ms).
+  The layer loop now runs it as one fused GEMM per indexer layer over all rows, with the rope and the fp4 round trip once over all rows too (`rope_pos` and `fake_fp4` do the arithmetic of the per-stream kernels): 160 fewer GPU0 launches per step.
+  Its rows see f16 activations like the other batched Q6 matrices, so a batched run is no longer token-identical to the previous tree at every position: on the confident nothink prompt (one prompt on every stream, adaptation off) stream 0 matched for 30 of 32 tokens at B = 4 and B = 8, and a near-tie flipped at token 31.
+- `q6k_auto_bn`: up to 8 rows of x the host runs r32 from 8192 matrix rows and r16 below, the fastest of the three on all seven shapes in one run each (head 2.25 ms against 2.61 ms at r64; every other shape is ahead of the runner-up by under 4 us, from one run each).
+  It was measured at 8 rows of x; 4 to 7 rows and the verify passes of one stream run the same m16 kernels and were not measured separately.
+- Same day on Maya-XS, 8 KV slots, the warmed tier, base / new / new / base with 90 s cool-downs (two values per cell, aggregate tok/s unless noted):
+
+| | a49afb8 | Wave 6B |
+|---|---|---|
+| B = 1, `-n 64` | 31.6 / 31.4 | 31.5 / 31.4 |
+| B = 4 divergent, `-n 64` | 55.5 / 55.1 (13.8 per stream) | 57.9 / 57.1 (14.4) |
+| B = 8 divergent, `-n 64` | 79.1 / 76.3 (9.7 per stream) | 88.9 / 81.8 (10.7) |
+| B = 8 one prompt on every stream, `-n 32`, offload off | 114.8 / 114.0 (14.3 per stream) | 128.3 / 130.1 (16.2) |
+| `dsx-server --parallel 8`, 8 concurrent Rust requests, median decode step at B = 8 | 84.7 / 84.7 ms | 78.3 / 77.1 ms |
+| the same run, aggregate tok/s with prefill and tail | 52.3 / 52.0 | 53.4 / 51.8 |
+| the same run, median per-stream decode tok/s | 10.7 / 10.7 | 10.9 / 11.3 |
+
+- A step of the Wave 6B tree at B = 8 on GPU0 (`nsys`, steady state): kernel time 69.3 to 61.5 ms, 2,497 to 2,337 kernels, the Q6 GEMMs 26.7 to 21.1 ms.
+- Leads this profile measured and this wave did not take.
+  The IQ1_S fast MoE kernels (`moe_gu_fast`, `moe_down_fast`: 20 ms of the 61 ms of GPU0 kernel time per step, 25 ms on GPU1) reach 117 to 147 GB/s in isolation, 25 to 30% of what the card streams elsewhere.
+  `ncu` puts them at 24.5% of the DRAM peak with `lg_throttle` the first stall (many 2 to 16 byte loads per thread, 162 registers, 31% achieved occupancy), so wider loads in the repacked layout are the next step.
+  Batched attention is 6 ms per step, and `engram_kv` (`gemv_q8_imma75`, 2 calls) 1 ms.
+- PCIe streaming has no B-dependent share to gain at B <= 8 (see the sweep above).
 
 ### Zero-VRAM suffix speculation (`DSX_SERVER_SUFFIX_SPEC=1`)
 

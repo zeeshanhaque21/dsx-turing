@@ -509,6 +509,23 @@ const ACTQ_BYTES: usize = 8 * 32768 * 4;
 /// the most tokens the fused Q6 GEMM takes (4 token tiles of 8 in `q6k_gemm_hmma75_m32_*`): more rows run on the old kernels
 const Q6K_MAX_T: usize = 32;
 
+/// Rows per block of the fused Q6 GEMM (`q6k_gemm_hmma75_*_r{16,32,64}`) for a matrix of `rows` rows with `t` rows of x, before the group check;
+/// `DSX_Q6K_HMMA_BN` overrides it. Up to 8 rows of x: 32 from 8192 rows on, else 16. In-model per call at 8 streams (us, r16 / r32 / r64): head 2285 /
+/// 2252 / 2606, o_a 105 / 85 / 86, q_b 86 / 84 / 86, sh_gate / up 47 / 49 / 50, o_b / sh_down 66 / 67 / 73, q_a 31 / 32 / 40, kv 22 / 26 / 37: that rule is
+/// the fastest of the three on all seven shapes, and 14 percent ahead of the old r64 on the head. More rows of x keep the older rule (64 from 8192 rows,
+/// 32 from 2048, else 16).
+pub fn q6k_auto_bn(rows: usize, t: usize) -> usize {
+    if t <= 8 {
+        if rows >= 8192 { 32 } else { 16 }
+    } else if rows >= 8192 {
+        64
+    } else if rows >= 2048 {
+        32
+    } else {
+        16
+    }
+}
+
 /// the widest activation row a Q6-plane GEMV reads (q_a / kv / head: dim, q_b: q_lora, o_a: n_heads * head_dim, o_b: o_groups * o_lora, sh_down: inter)
 fn q6k_xcols(c: &crate::model::Config) -> usize {
     c.dim.max(c.q_lora).max(c.n_heads * c.head_dim).max(c.o_groups * c.o_lora).max(c.inter)
@@ -2264,7 +2281,7 @@ impl<'m> GpuModel<'m> {
             return Ok(false);
         }
         // rows per block: one x slice per block (rpg % bn == 0, or a single group), and enough blocks to fill the SMs
-        let auto = if rows >= 8192 { 64 } else if rows >= 2048 { 32 } else { 16 };
+        let auto = q6k_auto_bn(rows, t);
         let Some(bn) = [self.q6k_bn.unwrap_or(auto), 32, 16].into_iter().find(|&b| rpg >= rows || rpg % b == 0) else { return Ok(false) };
         let kn = match (t <= 16, bn) {
             (true, 64) => "q6k_gemm_hmma75_m16_r64",
@@ -4261,6 +4278,22 @@ impl crate::tier::ExpertBytes for ModelExperts {
 #[cfg(test)]
 mod verify_q6k_tests {
     use super::*;
+
+    /// the rows per block of the fused Q6 GEMM: up to 8 rows of x r16 below 8192 matrix rows and r32 from there (kv 512 ... head 129280), the older
+    /// rule (64 from 8192, 32 from 2048, else 16) for 9 to 32 rows
+    #[test]
+    fn q6k_rows_per_block_follow_the_measured_table() {
+        for t in [2, 4, 8] {
+            for (rows, bn) in [(512, 16), (1280, 16), (2304, 16), (5120, 16), (8191, 16), (8192, 32), (32768, 32), (129280, 32)] {
+                assert_eq!(q6k_auto_bn(rows, t), bn, "{rows} rows, {t} rows of x");
+            }
+        }
+        for t in [9, 16, 32] {
+            for (rows, bn) in [(512, 16), (2047, 16), (2048, 32), (5120, 32), (8191, 32), (8192, 64), (129280, 64)] {
+                assert_eq!(q6k_auto_bn(rows, t), bn, "{rows} rows, {t} rows of x");
+            }
+        }
+    }
 
     /// verify passes take the fused Q6 GEMM unless DSX_VERIFY_Q6K_HMMA says no; the scratch for MAXT rows of Maya's widest activation row fits `actq`
     #[test]

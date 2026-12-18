@@ -148,6 +148,7 @@ pub struct BatchScratch {
     kv: Buf,      // [rows][hd] f32
     o: Buf,       // [rows][nh * hd] f32
     r: Buf,       // [rows][o_groups * o_lora] f32
+    iq: Buf,      // [rows][idx_heads * idx_dim] f32: the indexer's queries of an indexer layer, every stream's row at once
     mix_a: Buf,   // [rows][24] f32
     /// [2][rows][24] f32: layer `li`'s ffn mixes are half `li % 2` (`mix_f(li)`), so the previous layer's, whose post weights
     /// DSX_DEFER's deferred CPU experts need one layer later, are intact in the other half
@@ -253,8 +254,8 @@ impl BatchScratch {
     pub fn estimate_bytes(m: &Model, rows: usize) -> usize {
         let c = &m.cfg;
         let eng_per = (c.engram_ngram.saturating_sub(1)) * c.engram_heads * c.engram_dim;
-        // per row, in the field order of `new`: h x a qr q kv o r mix_a mix_f pos tokp eng_in eng_kv logits hc_part attn
-        let row = c.hc * c.dim + c.dim + c.dim + c.q_lora + 2 * c.n_heads * c.head_dim + c.head_dim + c.o_groups * c.o_lora + 24 + 2 * 24 + 1 + 256 + eng_per.max(1) + (c.hc + 1) * c.dim + c.vocab + 25 * HC_SPLITS + c.n_layers * std::mem::size_of::<AttnDesc>() / 4;
+        // per row, in the field order of `new`: h x a qr q kv o r iq mix_a mix_f pos tokp eng_in eng_kv logits hc_part attn
+        let row = c.hc * c.dim + c.dim + c.dim + c.q_lora + 2 * c.n_heads * c.head_dim + c.head_dim + c.o_groups * c.o_lora + (c.idx_heads * c.idx_dim).max(1) + 24 + 2 * 24 + 1 + 256 + eng_per.max(1) + (c.hc + 1) * c.dim + c.vocab + 25 * HC_SPLITS + c.n_layers * std::mem::size_of::<AttnDesc>() / 4;
         rows * row * 4
     }
 
@@ -277,6 +278,7 @@ impl BatchScratch {
             kv: fz(rows * c.head_dim)?,
             o: fz(rows * c.n_heads * c.head_dim)?,
             r: fz(rows * c.o_groups * c.o_lora)?,
+            iq: fz(rows * (c.idx_heads * c.idx_dim).max(1))?,
             mix_a: fz(rows * 24)?,
             mix_f: fz(2 * rows * 24)?,
             pos: fz(rows)?,
@@ -292,7 +294,7 @@ impl BatchScratch {
             n_h: rows * c.hc * c.dim,
             eng_host: HostBuf::new(4 * rows * c.engram_layers.len() * eng_per.max(1))?,
         };
-        let got: usize = [&s.h, &s.x, &s.a, &s.qr, &s.q, &s.kv, &s.o, &s.r, &s.mix_a, &s.mix_f, &s.pos, &s.tokp, &s.eng_in, &s.eng_kv, &s.logits, &s.hc_part, &s.attn].iter().map(|b| b.bytes).sum();
+        let got: usize = [&s.h, &s.x, &s.a, &s.qr, &s.q, &s.kv, &s.o, &s.r, &s.iq, &s.mix_a, &s.mix_f, &s.pos, &s.tokp, &s.eng_in, &s.eng_kv, &s.logits, &s.hc_part, &s.attn].iter().map(|b| b.bytes).sum();
         ensure!(got == Self::estimate_bytes(gm.m, rows), "BatchScratch::estimate_bytes ({}) is out of step with what new allocated ({got})", Self::estimate_bytes(gm.m, rows));
         Ok(s)
     }
@@ -612,13 +614,21 @@ impl GpuModel<'_> {
             // loop runs each stream's compression and indexer and collects its KV pointers into descriptors, then three
             // launches (per chunk of MAXT streams for the attention) store every stream's window row and attend; the window
             // store and the compression do not read each other's buffers, so their order across streams does not matter.
+            // The indexer's query projection of every stream, once: idx_q_b is a Q6 matrix, so one fused GEMM reads it once for all B rows
+            // (a gemv_q6g4 launch per stream and indexer layer re-read it B times), then the rope and the fp4 round trip run over the B
+            // rows in one launch each. Rows of streams without a compressed row yet are computed and not read.
+            if is_idx_src && active.iter().any(|&si| (slots[si].pos + 1) / ratio > 0) {
+                let (id, ih) = (c.idx_dim, c.idx_heads);
+                self.gemv_t_b(self.layers[li].idx_q_b.as_ref().unwrap(), scratch.qr.ptr, scratch.iq.ptr, b)?;
+                self.rope_rows(scratch.iq.ptr, ih, id, true, scratch.pos.ptr, b, false)?;
+                self.fake_fp4(scratch.iq.ptr, b * ih * id, 32, false)?;
+            }
             let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
             let (descs, descs_dev) = scratch.attn_stage(li);
             for (bi, &si) in active.iter().enumerate() {
                 let sl = &mut slots[si];
                 let t = sl.pos;
                 let x_i = scratch.x.ptr + (bi * d * 4) as u64;
-                let qr_i = scratch.qr.ptr + (bi * c.q_lora * 4) as u64;
                 let q_i = scratch.q.ptr + (bi * nh * hd * 4) as u64;
                 let kv_i = scratch.kv.ptr + (bi * hd * 4) as u64;
                 let o_i = scratch.o.ptr + (bi * nh * hd * 4) as u64;
@@ -662,7 +672,7 @@ impl GpuModel<'_> {
                         if compress_len == 0 {
                             sl.topk_k = 0;
                         } else {
-                            self.indexer_for_slot(li, sl, t, have_latent, x_i, qr_i, tokp_i)?;
+                            self.indexer_for_slot(li, sl, t, have_latent, x_i, scratch.iq.ptr + (bi * c.idx_heads * c.idx_dim * 4) as u64, tokp_i)?;
                         }
                     }
                     if have_latent {
@@ -853,7 +863,7 @@ impl GpuModel<'_> {
         t: usize,
         have_latent: bool,
         x_i: u64,
-        qr_i: u64,
+        iq_i: u64,
         tokp_i: u64,
     ) -> Result<()> {
         let m = self.m;
@@ -873,9 +883,7 @@ impl GpuModel<'_> {
             }
             sl.idxk_src = li;
         }
-        self.gemv(l.idx_q_b.as_ref().unwrap(), qr_i, self.iq.ptr)?;
-        self.rope(self.iq.ptr, nh, id, true, t, false)?;
-        self.fake_fp4(self.iq.ptr, nh * id, 32, false)?;
+        // this stream's queries (projected, roped and rounded for all streams by the layer loop): iq_i
         self.gemv(l.idx_proj.as_ref().unwrap(), x_i, self.iw.ptr)?;
         let wscale = (id as f32).powf(-0.5) * (nh as f32).powf(-0.5);
         self.g.launch(self.k["scale_bf16"], (1, 1, 1), 32, 0, &[Arg::P(self.iw.ptr), Arg::I(nh as i32), Arg::F(wscale)])?;
@@ -887,7 +895,7 @@ impl GpuModel<'_> {
             ((end as u32).div_ceil(8), 1, 1),
             256,
             0,
-            &[Arg::P(self.iq.ptr), Arg::P(kc), Arg::P(self.iw.ptr), Arg::P(self.score.ptr), Arg::P(nvis), Arg::I(end as i32), Arg::I(nh as i32), Arg::I(id as i32)],
+            &[Arg::P(iq_i), Arg::P(kc), Arg::P(self.iw.ptr), Arg::P(self.score.ptr), Arg::P(nvis), Arg::I(end as i32), Arg::I(nh as i32), Arg::I(id as i32)],
         )?;
         let rows = crate::topk::Rows { scores: self.score.ptr, lds: end, rows: 1, ns: 0, n_max: end };
         if li == c.cand_layer {
