@@ -351,7 +351,8 @@ fn small_bench(nexp: usize, rng: &mut Rng) {
 /// `cpubench ab`: IQ2_XXS, the original kernel forced for every T (old) against the default dispatch (new: `rows_iq2_xxs_v2`
 /// for the token counts where it is faster, the original elsewhere); `cpubench ab iq1s`: IQ1_S, the reference kernel
 /// `rows_iq1_s` (old) against the default dispatch (new: `rows_iq1_s_asm` for 1 to 4 tokens on Haswell/Broadwell,
-/// `rows_iq1_s_v2` otherwise). Alternating in this process so that both see the
+/// `rows_iq1_s_v2` otherwise; CPUB_IQ1S_OLD / CPUB_IQ1S_NEW = ref|v2|asm|t1|auto pick another pair, `asm` against `t1` for the
+/// one-token kernel). Alternating in this process so that both see the
 /// same machine (a shared box's load comes and goes; only the best of many interleaved slices is reported, as load can
 /// only slow a slice down). First one thread on CPUB_CPU with the rows in L2 for T = 1..8, then the pool of each
 /// CPUB_THREADS_LIST entry streaming 64 experts from RAM (6-expert calls, T = 1..8). CPUB_ROUNDS (default 12) slices.
@@ -359,9 +360,19 @@ fn ab_bench(rng: &mut Rng) {
     use dsx::cpu::qdot::{Iq1sKernel, set_iq1s_mode, set_iq2xxs_kernel};
     let iq1s = std::env::args().any(|a| a == "iq1s");
     let (ty, name) = if iq1s { (GType::Iq1S, "IQ1_S") } else { (GType::Iq2Xxs, "IQ2_XXS") };
+    // CPUB_IQ1S_OLD / CPUB_IQ1S_NEW = ref|v2|asm|t1|auto pick the two IQ1_S kernels to compare (default: ref against auto)
+    let pick = |var: &str, dflt: Iq1sKernel| match std::env::var(var).ok().as_deref() {
+        Some("ref") => Iq1sKernel::Reference,
+        Some("v2") => Iq1sKernel::V2,
+        Some("asm") => Iq1sKernel::Asm,
+        Some("t1") => Iq1sKernel::T1,
+        Some("auto") => Iq1sKernel::Auto,
+        _ => dflt,
+    };
+    let (iq1s_old, iq1s_new) = (pick("CPUB_IQ1S_OLD", Iq1sKernel::Reference), pick("CPUB_IQ1S_NEW", Iq1sKernel::Auto));
     let force = |old: bool| {
         if iq1s {
-            set_iq1s_mode(if old { Iq1sKernel::Reference } else { Iq1sKernel::Auto });
+            set_iq1s_mode(if old { iq1s_old } else { iq1s_new });
         } else {
             set_iq2xxs_kernel(if old { Some(false) } else { None });
         }

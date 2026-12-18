@@ -72,12 +72,17 @@ struct Cli {
     overlay: Option<PathBuf>,
     #[arg(long, default_value_t = 4096)]
     chunk: usize,
-    /// GB of routed experts on the main GPU (picked by host-link bandwidth); negative = its free memory minus that
-    #[arg(long = "main-gb", alias = "gpu0-gb", value_name = "GB", default_value_t = -1.5, allow_negative_numbers = true)]
-    gpu0_gb: f64,
-    /// GB of routed experts on each other GPU; negative = its free memory minus that; 0 = main GPU only
-    #[arg(long = "aux-gb", alias = "gpu1-gb", value_name = "GB", default_value_t = -1.0, allow_negative_numbers = true)]
-    gpu1_gb: f64,
+    /// GB of routed experts on the main GPU (picked by host-link bandwidth); negative = its free memory minus that. Default -1.5,
+    /// or -0.85 with `--parallel` above 1: the batched engine reserves its KV slots exactly, so the headroom only has to cover
+    /// what is allocated after the placement, and -0.85 is predicted to leave about 480 (Maya-S) to 560 (Maya-XS) MiB free in
+    /// CUDA's count at 32 slots (-1.5 left 657 / 733 MiB with the KV reserve 469 MB short). `DSX_VRAM_HEADROOM_MB`
+    /// (`<main>[,<aux>]` MiB) overrides both this and --aux-gb in the batched engine: 1431,954 is the old -1.5 / -1.0
+    #[arg(long = "main-gb", alias = "gpu0-gb", value_name = "GB", allow_negative_numbers = true)]
+    gpu0_gb: Option<f64>,
+    /// GB of routed experts on each other GPU; negative = its free memory minus that; 0 = main GPU only. Default -1.0, or -0.45
+    /// with `--parallel` above 1 (predicted about 460 to 540 MiB free at 32 slots; -1.0 left 985 / 1063 MiB)
+    #[arg(long = "aux-gb", alias = "gpu1-gb", value_name = "GB", allow_negative_numbers = true)]
+    gpu1_gb: Option<f64>,
     #[arg(long, default_value_t = 0.0)]
     arena_gb: f64,
     /// expert hotness ranking (rank.json from calibration)
@@ -119,7 +124,7 @@ struct Cli {
     #[arg(long, value_name = "N", default_value_t = 2)]
     loop_passes: usize,
     /// max concurrent sequences for continuous batching (`1` = single-stream fast path, `2..=32` = batched GPU engine; each
-    /// sequence keeps its own KV cache on GPU0, ~58 MB at --ctx 16384, taken from the resident experts' share). Admission
+    /// sequence keeps its own KV cache on GPU0, ~74 MB on the device at --ctx 16384, taken from the resident experts' share). Admission
     /// holds a step's CPU expert reads to a time budget that scales with this (DSX_ADMISSION_SLO_MS overrides it, in ms).
     #[arg(long, default_value_t = 1)]
     parallel: usize,
@@ -233,8 +238,9 @@ fn real(cli: &Cli) -> Result<EngineHandle> {
         overlay: cli.overlay.clone(),
         ctx: cli.ctx,
         chunk: cli.chunk,
-        gpu0_gb: cli.gpu0_gb,
-        gpu1_gb: cli.gpu1_gb,
+        // the batched engine keeps less VRAM free (see the flags' help); the single-stream engine keeps its old headroom
+        gpu0_gb: cli.gpu0_gb.unwrap_or(if cli.parallel > 1 { -0.85 } else { -1.5 }),
+        gpu1_gb: cli.gpu1_gb.unwrap_or(if cli.parallel > 1 { -0.45 } else { -1.0 }),
         arena_gb: cli.arena_gb,
         rank: cli.rank.clone(),
         vision: cli.vision.clone(),

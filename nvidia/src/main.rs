@@ -85,9 +85,13 @@ enum Cmd {
         ctx: usize,
         #[arg(long, default_value_t = 512)]
         chunk: usize,
-        #[arg(long = "main-gb", value_name = "GB", default_value_t = -1.5, allow_negative_numbers = true)]
+        /// GB of VRAM left free on the main GPU once the experts, KV slots and step scratch are in (negative), or a fixed expert
+        /// budget (positive). The KV reserve is exact, so this only covers what is allocated after the placement (lazy kernel
+        /// images, swap stages). `DSX_VRAM_HEADROOM_MB=<main>[,<aux>]` overrides both flags (1431,954 is the old -1.5 / -1.0)
+        #[arg(long = "main-gb", value_name = "GB", default_value_t = -0.85, allow_negative_numbers = true)]
         gpu0_gb: f64,
-        #[arg(long = "aux-gb", value_name = "GB", default_value_t = -1.0, allow_negative_numbers = true)]
+        /// the same per aux GPU
+        #[arg(long = "aux-gb", value_name = "GB", default_value_t = -0.45, allow_negative_numbers = true)]
         gpu1_gb: f64,
         #[arg(long, default_value_t = 0.0)]
         arena_gb: f64,
@@ -639,6 +643,7 @@ fn main() -> Result<()> {
             let scratch_bytes = dsx::gpumodel::BatchScratch::estimate_bytes(&m, max_b);
             let extra_gb = ((max_b * slot_bytes + dsx::gpumodel::BatchScratch::reserve_bytes(&m, max_b)) as f64) / 1e9;
             eprintln!("bench-batch: reserving {extra_gb:.2} GB on GPU0 for {max_b} KV slots ({:.1} MB each at ctx {ctx}) and {:.1} MB of step scratch", slot_bytes as f64 / 1e6, scratch_bytes as f64 / 1e6);
+            let (gpu0_gb, gpu1_gb) = dsx::gpumodel::batch_headroom(gpu0_gb, gpu1_gb)?;
             let adj_gpu0 = if gpu0_gb < 0.0 { gpu0_gb - extra_gb } else { (gpu0_gb - extra_gb).max(0.0) };
             let pl = dsx::gpumodel::Placement { gpu0_gb: adj_gpu0, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank };
             let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, pl)?;
@@ -649,9 +654,13 @@ fn main() -> Result<()> {
                 slots.push(dsx::gpumodel::KvSlot::new(&gm, ctx)?);
             }
             if let (Some(before), Ok((after, _))) = (free_before, gm.g.mem_info()) {
-                // device bytes include cuMemAlloc's rounding to 2 MiB pages, which the packed estimate behind the reserve does not
-                eprintln!("bench-batch: {max_b} KV slots took {:.1} MB on GPU0 ({:.1} MB estimated)", before.saturating_sub(after) as f64 / 1e6, (max_b * slot_bytes) as f64 / 1e6);
+                // device bytes include cuMemAlloc's rounding to 2 MiB pages, which `KvSlot::estimate_bytes` counts per buffer: the
+                // two agree to about 1%, and a wider gap comes out of the headroom
+                let (on_device, estimated) = (before.saturating_sub(after) as f64 / 1e6, (max_b * slot_bytes) as f64 / 1e6);
+                let gap = (on_device - estimated) / estimated.max(1.0);
+                eprintln!("bench-batch: {max_b} KV slots took {on_device:.1} MB on GPU0 ({estimated:.1} MB estimated, {:+.1}%){}", gap * 100.0, if gap.abs() > dsx::gpumodel::KV_GAP_WARN { " WARNING: the estimate is off by more than 2% (KvSlot::estimate_bytes out of step with KvSlot::new)" } else { "" });
             }
+            report_free_vram(&gm, &format!("after experts, {max_b} KV slots and scratch"));
             let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
             let tf: Option<Vec<u32>> = match std::env::var("DSX_BENCH_TF") {
                 Ok(f) => Some(std::fs::read_to_string(f)?.split_whitespace().map(|x| x.parse()).collect::<std::result::Result<_, _>>()?),
@@ -720,6 +729,8 @@ fn main() -> Result<()> {
                     out_toks[0]
                 );
             }
+            // after the sweep: the kernels the decode loaded lazily are in now, so this is the run's real floor
+            report_free_vram(&gm, "after the sweep");
         }
         #[cfg(feature = "cuda")]
         Cmd::SpecDraft { model, engram, mtp, ids, n, ctx, gpu0_gb, gpu1_gb, arena_gb, rank, gpu, check_cpu, spec, chunk } => {
@@ -1516,6 +1527,21 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What each GPU has left to allocate, in CUDA's count (`nvidia-smi`'s total is ~500 MiB per card larger than what a `cuMemAlloc`
+/// can take). A diagnostic: failing to read it is reported, not fatal.
+#[cfg(feature = "cuda")]
+fn report_free_vram(gm: &dsx::gpumodel::GpuModel<'_>, when: &str) {
+    match gm.vram_free() {
+        Ok(gpus) => {
+            for (ordinal, free, total) in gpus {
+                let (line, low) = dsx::gpumodel::free_line(ordinal, free, total);
+                eprintln!("bench-batch: {when}: {line}{}", if low { " (WARNING)" } else { "" });
+            }
+        }
+        Err(e) => eprintln!("bench-batch: {when}: cannot read the free memory: {e:#}"),
+    }
 }
 
 #[cfg(feature = "cuda")]

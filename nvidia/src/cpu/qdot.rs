@@ -220,8 +220,8 @@ pub fn set_iq2xxs_kernel(v2: Option<bool>) {
 
 /// IQ1_S kernel choice: 0 = auto (`rows_iq1_s_asm` on Haswell/Broadwell-class Intel CPUs for 1 to 4 tokens,
 /// `rows_iq1_s_v2` otherwise), 1 = always the reference kernel `rows_iq1_s`, 2 = always `rows_iq1_s_v2`,
-/// 3 = `rows_iq1_s_asm` for 1 to 4 tokens (`rows_iq1_s_v2` beyond).
-/// `DSX_IQ1S_REF=1` pins the reference kernel (A/B speed and parity runs); `DSX_CPU_IQ1S=auto|ref|v2|asm` picks any of them.
+/// 3 = `rows_iq1_s_asm` for 1 to 4 tokens (`rows_iq1_s_v2` beyond), 4 = `rows_iq1_s_t1` for one token (as 3 beyond).
+/// `DSX_IQ1S_REF=1` pins the reference kernel (A/B speed and parity runs); `DSX_CPU_IQ1S=auto|ref|v2|asm|t1` picks any of them.
 #[cfg(target_arch = "x86_64")]
 fn iq1s_mode() -> &'static std::sync::atomic::AtomicU8 {
     static MODE: std::sync::OnceLock<std::sync::atomic::AtomicU8> = std::sync::OnceLock::new();
@@ -242,6 +242,7 @@ fn iq1s_mode_from_env(pin: Option<&str>, kernel: Option<&str>) -> u8 {
         Some("ref") | Some("old") => 1,
         Some("v2") => 2,
         Some("asm") => 3,
+        Some("t1") => 4,
         _ => 0,
     }
 }
@@ -253,15 +254,19 @@ enum Iq1sPick {
     Reference,
     V2,
     Asm,
+    /// `rows_iq1_s_t1`: one token only, never picked for another token count
+    T1,
 }
 
 /// The IQ1_S kernel for `t` tokens under `mode` (see `iq1s_mode`). The asm kernel holds its token sums in 4 ymm registers,
-/// so it is for 1 to 4 tokens; in auto mode only on the cores it was written for (`haswell_broadwell`).
+/// so it is for 1 to 4 tokens; in auto mode only on the cores it was written for (`haswell_broadwell`). The one-token
+/// kernel is opt-in (mode 4) until `cpubench ab iq1s` has timed it against the asm kernel on the target core.
 #[cfg(target_arch = "x86_64")]
 fn iq1s_pick(mode: u8, isa: Isa, t: usize) -> Iq1sPick {
     match mode {
         1 => Iq1sPick::Reference,
-        3 if t <= 4 => Iq1sPick::Asm,
+        4 if t == 1 => Iq1sPick::T1,
+        3 | 4 if t <= 4 => Iq1sPick::Asm,
         0 if t <= 4 && isa == Isa::Avx2 && haswell_broadwell() => Iq1sPick::Asm,
         _ => Iq1sPick::V2,
     }
@@ -279,6 +284,8 @@ pub enum Iq1sKernel {
     V2,
     /// `rows_iq1_s_asm` for 1 to 4 tokens, `rows_iq1_s_v2` beyond
     Asm,
+    /// `rows_iq1_s_t1` for one token (`DSX_CPU_IQ1S=t1`), else as `Asm`
+    T1,
 }
 
 /// Force an IQ1_S kernel (or `Auto`) for the calls that follow, for A/B runs inside one process. Not for use while
@@ -291,6 +298,7 @@ pub fn set_iq1s_mode(k: Iq1sKernel) {
             Iq1sKernel::Reference => 1,
             Iq1sKernel::V2 => 2,
             Iq1sKernel::Asm => 3,
+            Iq1sKernel::T1 => 4,
         },
         std::sync::atomic::Ordering::Relaxed,
     );
@@ -676,6 +684,7 @@ fn dot_rows_isa(isa: Isa, ty: GType, rows: &[u8], cols: usize, act: &QAct, toks:
             GType::Iq2Xxs => go!(rows_iq2_xxs),
             GType::Iq1S => match iq1s_pick(iq1s_mode().load(std::sync::atomic::Ordering::Relaxed), isa, tc.len()) {
                 Iq1sPick::Asm => go!(rows_iq1_s_asm),
+                Iq1sPick::T1 => go!(rows_iq1_s_t1),
                 Iq1sPick::V2 => go!(rows_iq1_s_v2),
                 Iq1sPick::Reference => go!(rows_iq1_s),
             },
@@ -2026,6 +2035,94 @@ macro_rules! isa_kernels {
                 }
             }
 
+            /// IQ1_S for one token on Haswell/Broadwell-class AVX2 CPUs (`DSX_CPU_IQ1S=t1`; other token counts run
+            /// `rows_iq1_s_asm`): the arithmetic of `rows_iq1_s_asm::<1>`, bit for bit, with two changes that follow
+            /// from where the time goes. llvm-mca's Broadwell model puts the compiled `rows_iq1_s_asm::<1>` at 187 uops per
+            /// 256-weight block in the main loop plus 51 in `iq1s_prep`, 3.97 uops per cycle: it is bound by the 4-wide
+            /// issue (the 80 loads per block are 40 cycles on two ports, the issue is 59.5), not by a port or by the
+            /// registers (it leaves 8 of 16 ymm unused, which is irrelevant at this IPC), so a second row sharing the
+            /// activation load would save 1 uop in 18. What is not the sub-block work is 35 uops per block there
+            /// (vinsertps/vshufps/vmovss assembling a 4-lane scale vector for one token, the scale stored and read back
+            /// through memory, a generic hadd fold of three zero token lanes), and this kernel takes them out:
+            ///  - the block's epilogue and its +-1/8 shift term are in the asm block: `float(sum)` fused into the
+            ///    accumulator by the scale `dd` (one `vbroadcastss` from the register it is passed in), and the shift
+            ///    term as one `madd` against `Iq1Blk::cd`, the eight lanes summed by a three-step shuffle ladder, then
+            ///    `accd += (dd * 0.125) * float(sum)` as the same three scalar ops, in the same order and operands, as
+            ///    `iq1s_shift` (no fusing), `accd` and `0.125` living in xmm13 and xmm15;
+            ///  - the 800 bytes of weights after this chunk (14 lines, from any alignment) are software-prefetched before
+            ///    this chunk is prepared and consumed, so the pool's streams do not wait for the hardware prefetcher to
+            ///    restart at every 4 KB page (it does not cross one; a page holds 82 blocks of 50 bytes, 5 chunks).
+            ///
+            /// The integer sums and every float step are the reference kernel's, so the result is bit-identical (test
+            /// `iq1s_kernels_bit_identical_to_reference`). Modelled, not measured: `cpubench ab iq1s` with
+            /// `CPUB_IQ1S_OLD=asm CPUB_IQ1S_NEW=t1` is the A/B.
+            #[target_feature(enable = $feat)]
+            pub(super) unsafe fn rows_iq1_s_t1<const T: usize>(w: &[u8], nr: usize, cols: usize, tp: &[Tok; MAX_T], out: *mut f32, os: usize) {
+                if T != 1 {
+                    return unsafe { rows_iq1_s_asm::<T>(w, nr, cols, tp, out, os) };
+                }
+                const NBC: usize = 16; // blocks prepared at once (4096 columns; longer rows go in chunks)
+                const PF_LINES: usize = (NBC * 50).div_ceil(64) + 1; // cache lines 800 bytes span from any alignment
+                let grid = crate::iqgrid::IQ1S_GRID.as_ptr();
+                let (rb, nb) = (cols / 256 * 50, cols / 256);
+                let mut scr = std::mem::MaybeUninit::<[Iq1Blk; NBC]>::uninit();
+                let sp = scr.as_mut_ptr() as *mut Iq1Blk;
+                let t0 = &tp[0];
+                for r in 0..nr {
+                    let row = unsafe { w.as_ptr().add(r * rb) };
+                    // bound to ymm12 / xmm13 by the asm operands: nothing for the compiler to move through the stack
+                    let mut a0 = _mm256_setzero_ps();
+                    let mut accd = 0f32;
+                    let mut c0 = 0;
+                    while c0 < nb {
+                        let nbc = (nb - c0).min(NBC);
+                        // the 16 blocks after this chunk: this row's next chunk, or past the row's end whatever follows it (the
+                        // next row's start when the row is a multiple of 16 blocks long; a prefetch of an unmapped address is
+                        // dropped); wrapping_add, as the address may leave `w`
+                        let next = row.wrapping_add(50 * (c0 + NBC));
+                        for k in 0..PF_LINES {
+                            _mm_prefetch::<_MM_HINT_T0>(next.wrapping_add(64 * k) as *const i8);
+                        }
+                        unsafe { iq1s_prep(row.add(50 * c0), nbc, sp) };
+                        for i in 0..nbc {
+                            unsafe {
+                                let blk = c0 + i;
+                                let sb = sp.add(i);
+                                let dd = f16_ld(row.add(50 * blk)) * *t0.d.add(blk);
+                                asm!("vpxor ymm5, ymm5, ymm5\n", iq2x_block!(iq1s_g1),
+                                    // float(sum) * dd into the accumulator
+                                    "vcvtdq2ps ymm5, ymm5\n",
+                                    "vbroadcastss ymm0, xmm4\n",
+                                    "vfmadd231ps ymm12, ymm5, ymm0\n",
+                                    // the shift term: sum over the 8 sub-blocks of cd x (the two per-16 activation sums), the
+                                    // 8 lanes added by shuffles (all four lanes of xmm1 end up holding the total), then
+                                    // accd += (dd * 0.125) * float(total)
+                                    "vmovdqa ymm1, ymmword ptr [{sb} + 96]\n",
+                                    "vpmaddwd ymm1, ymm1, ymmword ptr [{ssum}]\n",
+                                    "vextracti128 xmm2, ymm1, 1\n",
+                                    "vpaddd xmm1, xmm1, xmm2\n",
+                                    "vpshufd xmm2, xmm1, 0x4E\n",
+                                    "vpaddd xmm1, xmm1, xmm2\n",
+                                    "vpshufd xmm2, xmm1, 0xB1\n",
+                                    "vpaddd xmm1, xmm1, xmm2\n",
+                                    "vcvtdq2ps xmm1, xmm1\n",
+                                    "vmulss xmm2, xmm4, xmm15\n",
+                                    "vmulss xmm1, xmm2, xmm1\n",
+                                    "vaddss xmm13, xmm13, xmm1\n",
+                                    sb = in(reg) sb, grid = in(reg) grid, ssum = in(reg) t0.s.add(16 * blk), x0 = in(reg) t0.x.add(256 * blk),
+                                    i0 = out(reg) _, i1 = out(reg) _,
+                                    in("xmm4") dd, in("xmm15") 0.125f32,
+                                    inout("ymm12") a0, inout("xmm13") accd,
+                                    out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm5") _,
+                                    options(nostack, readonly));
+                            }
+                        }
+                        c0 += nbc;
+                    }
+                    unsafe { *out.add(r) = hsum(a0) + accd };
+                }
+            }
+
             /// IQ2_XS: 4 KB L1d grid + 1 KB L1d sign-byte mask table (eliminating 6 vector sign-expansion ops/sub-block)
             /// and 2-row register-blocked inner loop.
             #[target_feature(enable = $feat)]
@@ -2596,6 +2693,9 @@ pub mod tests {
             assert_eq!(iq1s_pick(1, Isa::Vnni, t), Iq1sPick::Reference);
             assert_eq!(iq1s_pick(2, Isa::Avx2, t), Iq1sPick::V2);
             assert_eq!(iq1s_pick(3, Isa::Avx2, t), if t <= 4 { Iq1sPick::Asm } else { Iq1sPick::V2 });
+            // `t1` is the one-token kernel and the asm kernel for 2 to 4 tokens; it is never what auto picks
+            assert_eq!(iq1s_pick(4, Isa::Avx2, t), match t { 1 => Iq1sPick::T1, 2..=4 => Iq1sPick::Asm, _ => Iq1sPick::V2 });
+            assert_ne!(iq1s_pick(0, Isa::Avx2, t), Iq1sPick::T1);
             assert_eq!(iq1s_pick(0, Isa::Vnni, t), Iq1sPick::V2);
             assert_eq!(iq1s_pick(0, Isa::Vnni512, t), Iq1sPick::V2);
             if t > 4 {
@@ -2612,12 +2712,35 @@ pub mod tests {
         assert_eq!(iq1s_mode_from_env(Some("0"), None), 0);
         assert_eq!(iq1s_mode_from_env(Some(""), Some("asm")), 3);
         assert_eq!(iq1s_mode_from_env(Some("1"), Some("asm")), 1);
-        for (name, mode) in [("auto", 0), ("ref", 1), ("old", 1), ("v2", 2), ("asm", 3), ("junk", 0)] {
+        for (name, mode) in [("auto", 0), ("ref", 1), ("old", 1), ("v2", 2), ("asm", 3), ("t1", 4), ("junk", 0)] {
             assert_eq!(iq1s_mode_from_env(None, Some(name)), mode, "{name}");
         }
     }
 
-    /// The IQ1_S kernels `rows_iq1_s_v2` and `rows_iq1_s_asm` must reproduce the reference `rows_iq1_s` bit for bit (the
+    /// `DSX_CPU_IQ1S=t1` end to end: `dot_rows` runs the one-token kernel for one token and the asm / v2 kernels for the other
+    /// token counts, all to the reference kernel's bits. Every kernel agrees to the bit, so flipping the global mode while the
+    /// other tests run cannot change what they see.
+    #[test]
+    fn iq1s_t1_mode_dispatch() {
+        let mut rng = Rng(0x7131_c0de_0001_0001);
+        let (cols, nr) = (2560usize, 9usize);
+        let rows = rand_rows(GType::Iq1S, nr, cols, &mut rng);
+        for t in 1..=MAX_T {
+            let x: Vec<f32> = (0..t * cols).map(|_| rng.normal()).collect();
+            let act = QAct::new(&x, t, cols, &[GType::Iq1S]);
+            let (mut a, mut b) = (vec![0f32; t * nr], vec![0f32; t * nr]);
+            set_iq1s_mode(Iq1sKernel::Reference);
+            dot_rows(GType::Iq1S, &rows, cols, &act, &mut a);
+            set_iq1s_mode(Iq1sKernel::T1);
+            dot_rows(GType::Iq1S, &rows, cols, &act, &mut b);
+            set_iq1s_mode(Iq1sKernel::Auto);
+            for i in 0..t * nr {
+                assert_eq!(a[i].to_bits(), b[i].to_bits(), "T {t} i {i}: {} vs {}", a[i], b[i]);
+            }
+        }
+    }
+
+    /// The IQ1_S kernels `rows_iq1_s_v2`, `rows_iq1_s_asm` and `rows_iq1_s_t1` must reproduce the reference `rows_iq1_s` bit for bit (the
     /// integer sums are the same, the float steps are the same operations in the same order): random rows, saturated and
     /// zero codes, negative d, extreme activations, an all-zero token, every T, odd and even row counts, rows shorter than,
     /// equal to and past one prep chunk (16 blocks), an output stride that is not the row count (the padding must stay
@@ -2655,12 +2778,13 @@ pub mod tests {
                         for (j, p) in tp.iter_mut().enumerate().take(t) {
                             *p = act.tok(j, GType::Iq1S);
                         }
-                        let (mut a, mut b, mut c) = (vec![0f32; t * os], vec![0f32; t * os], vec![0f32; t * os]);
+                        let (mut a, mut b, mut c, mut d) = (vec![0f32; t * os], vec![0f32; t * os], vec![0f32; t * os], vec![0f32; t * os]);
                         macro_rules! all3 {
                             ($m:ident, $n:literal) => { unsafe {
                                 $m::rows_iq1_s::<$n>(&rows, nr, cols, &tp, a.as_mut_ptr(), os);
                                 $m::rows_iq1_s_v2::<$n>(&rows, nr, cols, &tp, b.as_mut_ptr(), os);
                                 $m::rows_iq1_s_asm::<$n>(&rows, nr, cols, &tp, c.as_mut_ptr(), os);
+                                $m::rows_iq1_s_t1::<$n>(&rows, nr, cols, &tp, d.as_mut_ptr(), os);
                             } };
                         }
                         macro_rules! by_t {
@@ -2677,6 +2801,7 @@ pub mod tests {
                             for i in 0..t * os {
                                 assert_eq!(a[i].to_bits(), b[i].to_bits(), "v2 {isa:?} bmi2 {bmi2} mode {mode} cols {cols} nr {nr} os {os} T {t} i {i}: {} vs {}", a[i], b[i]);
                                 assert_eq!(a[i].to_bits(), c[i].to_bits(), "asm {isa:?} bmi2 {bmi2} mode {mode} cols {cols} nr {nr} os {os} T {t} i {i}: {} vs {}", a[i], c[i]);
+                                assert_eq!(a[i].to_bits(), d[i].to_bits(), "t1 {isa:?} bmi2 {bmi2} mode {mode} cols {cols} nr {nr} os {os} T {t} i {i}: {} vs {}", a[i], d[i]);
                             }
                         }
                     }

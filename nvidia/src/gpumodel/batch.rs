@@ -113,21 +113,14 @@ impl KvSlot {
         })
     }
 
-    /// Estimate GPU0 VRAM bytes needed for one slot at `max_ctx`.
+    /// GPU0 VRAM one slot takes at `max_ctx`, as the device counts it: every buffer `new` allocates, each rounded as `cuMemAlloc`
+    /// rounds it (`vram::dev_alloc`). The packed sum was 24.5% low at 32 slots (1913.7 against 2382.4 MB), and the reserve sized
+    /// from it came out of the headroom.
     pub fn estimate_bytes(m: &crate::model::Model, max_ctx: usize) -> usize {
         let c = &m.cfg;
-        let mut bytes = 0usize;
-        for (li, l) in m.layers.iter().enumerate() {
-            let ratio = l.ratio.max(1);
-            bytes += c.window * c.head_dim * 2;
-            if c.kv_sources.contains(&li) {
-                bytes += (max_ctx / ratio + 1) * (c.head_dim + c.idx_dim) * 2;
-                if ratio > 1 {
-                    bytes += 2 * ratio * c.head_dim * 4;
-                }
-            }
-        }
-        bytes + c.idx_topk * 4 + (max_ctx / c.cand_block + 1) + (2 << 20)
+        let ratios: Vec<usize> = m.layers.iter().map(|l| l.ratio).collect();
+        super::vram::SlotShape { window: c.window, head_dim: c.head_dim, idx_dim: c.idx_dim, idx_topk: c.idx_topk, cand_block: c.cand_block, ratios: &ratios, sources: &c.kv_sources }
+            .device_bytes(max_ctx)
     }
 
     /// Reset sequence counters so this slot can serve a new request without reallocating VRAM.

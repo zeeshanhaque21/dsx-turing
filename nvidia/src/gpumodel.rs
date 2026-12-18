@@ -14,9 +14,11 @@ mod looped;
 mod prefill;
 mod tp2;
 mod vision;
+mod vram;
 pub use batch::{BatchScratch, KvSlot};
 pub use dspark::DsparkGpu;
 pub use vision::{VisionWeights, encode_image};
+pub use vram::{HEADROOM_ENV, KV_GAP_WARN, LOW_FREE_MIB, batch_headroom, free_line};
 pub use prefill::PrefillBufs;
 use std::collections::HashMap;
 
@@ -2237,6 +2239,13 @@ impl<'m> GpuModel<'m> {
                 (s1 as f64 / n1 / 1e3, d[0] as i64 as f64 / (d[1].max(1) as f64) / 1e3)
             })
             .collect()
+    }
+
+    /// (ordinal, free, total) bytes of the main GPU and then each aux GPU, as `cuMemGetInfo` counts them: what an allocation
+    /// can still take. The engines log it once everything (experts, KV slots, scratch) is allocated, so the headroom that is
+    /// really left is read off a run, not worked out from the placement's flags.
+    pub fn vram_free(&self) -> Result<Vec<(i32, usize, usize)>> {
+        std::iter::once(&self.g).chain(self.aux.iter().map(|a| &a.g)).map(|g| g.mem_info().map(|(free, total)| (g.ordinal, free, total))).collect()
     }
 
     /// routed picks so far and how many the CPU computed
