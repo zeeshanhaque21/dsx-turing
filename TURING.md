@@ -40,7 +40,11 @@ On other architectures the kernels exist as `__trap()` stubs and the host only s
 - `rows_iq1_s_asm` and `rows_iq1_s_v2` in `qdot.rs` (IQ1_S, the Maya-XS expert format): an inline-asm kernel for Haswell and Broadwell AVX2 CPUs (1 to 4 tokens) and an intrinsics kernel for 1 to 8 tokens (every other case).
   Both decode the 8 sub-blocks of a 256-weight block at once in ymm (indices, scales, shift signs) and add the +-1/8 shift term with one `madd` per token instead of a scalar loop, so each 32 weights cost 13 decode instructions plus 5 per token in the asm block, which touches no stack (the block loop around it still reloads a few loop variables per 256 weights).
   They are bit-identical to the reference kernel `rows_iq1_s` in the unit tests (run under x86 emulation, so no speed was measured there); `cpubench ab iq1s` is the interleaved speed A/B.
-  `DSX_IQ1S_REF=1` pins the reference kernel, `DSX_CPU_IQ1S=auto|ref|v2|asm` picks any of them.
+  `DSX_IQ1S_REF=1` pins the reference kernel, `DSX_CPU_IQ1S=auto|ref|v2|asm|t1` picks any of them.
+- `rows_iq1_s_t1` (`DSX_CPU_IQ1S=t1`, opt-in, one token only, the asm kernel for 2 to 4 tokens): the same arithmetic as `rows_iq1_s_asm::<1>`, bit for bit, with the block epilogue and the +-1/8 shift term inside the asm block and the next chunk of weights software-prefetched.
+  llvm-mca's Broadwell model puts the compiled `rows_iq1_s_asm::<1>` at 238 uops per 256 weights (3.97 per cycle, so it is bound by the 4-wide issue, not by a load port or by registers) and `rows_iq1_s_t1` at 212, 60.2 against 53.7 cycles per block.
+  That is a model: nothing was timed, and the prefetch is not in it.
+  `CPUB_IQ1S_OLD=asm CPUB_IQ1S_NEW=t1 cpubench ab iq1s` is the interleaved A/B on the rig, and auto does not pick `t1` until it has won there.
 
 ### Hybrid Dense-TP2 (`DSX_DENSE_TP2=1`)
 
@@ -54,8 +58,15 @@ After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with
 
 `nvidia/src/gpumodel/batch.rs` and `nvidia/src/server/batch_sched.rs`:
 
-- Each request owns a KV slot (about 58 MB per 16K-context slot, so about 1.8 GB for 32) and slot swaps are O(1) pointer swaps.
+- Each request owns a KV slot (about 74 MB on the device per 16K-context slot, 58 MB of it packed, so about 2.4 GB for 32) and slot swaps are O(1) pointer swaps.
   The slots are reserved on GPU0 before the experts are placed, so every slot costs resident experts.
+  `KvSlot::estimate_bytes` counts every buffer as `cuMemAlloc` rounds it (above 1 MiB to a multiple of 2 MiB), so the reserve matches the device; the packed sum was 24.5% low at 32 slots (1913.7 against 2382.4 MB).
+  The engines log the KV slots' device bytes against the estimate (a warning beyond 2%; runs of the same 32 slots differ by about 0.7%) and, once everything is allocated, the free VRAM of every GPU in CUDA's count.
+  That count is about 497 MiB per 2080 Ti below `nvidia-smi`'s 22528 MiB total, memory the driver keeps, so "22528 minus used" overstates the free VRAM by that much.
+- The VRAM left free after the experts is `--main-gb` / `--aux-gb` (negative: free memory minus that), now -0.85 and -0.45 for `bench-batch` and for `dsx-server` with `--parallel` above 1 (the single-stream engine and every other command keep -1.5 and -1.0).
+  `DSX_VRAM_HEADROOM_MB=<main>[,<aux>]` overrides both flags, `1431,954` being the old values.
+  The new values are derived from the stage 2 peaks (733 and 1063 MiB free at 32 slots with the old ones, in CUDA's count) and predict about 480 to 560 MiB free on the main GPU and 460 to 540 MiB on the aux GPU at 32 slots.
+  That prediction has not been run on a GPU: the first run logs the real figure, and a GPU below 256 MiB free gets a warning.
 - Dense GEMMs read the weights once for all B streams up to B = 8, and once per tile of 8 streams beyond that.
   The kernels hold 8 per-token accumulators in registers (`handoff::MAXT`), so a larger batch runs in tiles of 8 rows (`GpuModel::for_token_tiles`).
   Every row is the same dot by the same kernel in any tile, so a row does not depend on where the tiles fall.

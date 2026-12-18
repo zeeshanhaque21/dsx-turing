@@ -16,6 +16,7 @@ use std::collections::HashMap;
 
 use anyhow::{Result, ensure};
 
+use super::vram::dev_alloc;
 use super::{ATTN_SPLITS, DLayer, DMat, repack_q8};
 use crate::gguf::GType;
 use crate::gpu::{Arg, Buf, Gpu, HostBuf, Kernel};
@@ -100,21 +101,6 @@ pub(crate) fn supported(m: &Model) -> bool {
             && matches!(l.sh_gate.ty, GType::Q5K | GType::Q6K | GType::Q8_0 | GType::F16 | GType::BF16 | GType::F32)
             && matches!(l.sh_up.ty, GType::Q5K | GType::Q6K | GType::Q8_0 | GType::F16 | GType::BF16 | GType::F32)
     })
-}
-
-/// What `cuMemAlloc` takes from the device for one buffer of `n` bytes. Measured on the 2080 Ti (CUDA 13.5, 100 buffers per size
-/// through cuMemGetInfo): up to 512 KiB they share pages (about n each), (512 KiB, 1 MiB] costs 1 MiB (a 0.8 MiB buffer measured
-/// exactly 1 MiB, a 0.6 MiB one 0.68), above 1 MiB it is a whole number of 2 MiB pages (1 MiB + 1 B costs 2 MiB, 2 MiB + 1 B costs 4,
-/// 3 MiB + 5 B costs 4, 20 MiB + 123 B costs 22). The mirror is ~25 buffers per layer, so the rounding is ~0.26 GB on the
-/// AtomicChat IQ2_XS model: it has to be in the reserve.
-fn dev_alloc(n: usize) -> usize {
-    if n > (1 << 20) {
-        n.next_multiple_of(2 << 20)
-    } else if n > (512 << 10) {
-        1 << 20
-    } else {
-        n
-    }
 }
 
 /// Bytes of each device buffer `upload_rows` / `upload_cols` allocate for a `rows` x `k` slice of a `ty` matrix (keep in step with them).
@@ -735,19 +721,6 @@ impl Tp2State {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dev_alloc_rounds_big_buffers_to_2mib_pages() {
-        assert_eq!(dev_alloc(4), 4);
-        assert_eq!(dev_alloc(512 << 10), 512 << 10);
-        assert_eq!(dev_alloc(700 << 10), 1 << 20);
-        assert_eq!(dev_alloc(1 << 20), 1 << 20);
-        assert_eq!(dev_alloc((1 << 20) + 1), 2 << 20);
-        assert_eq!(dev_alloc(2 << 20), 2 << 20);
-        assert_eq!(dev_alloc((2 << 20) + 1), 4 << 20);
-        assert_eq!(dev_alloc((3 << 20) + 5), 4 << 20);
-        assert_eq!(dev_alloc((20 << 20) + 123), 22 << 20);
-    }
 
     #[test]
     fn plane_sizes_match_the_upload_layouts() {

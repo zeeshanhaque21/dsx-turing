@@ -1362,14 +1362,16 @@ pub fn real_batch_engine(args: &RealEngineArgs) -> Result<Box<dyn BatchEngine>> 
     let slot_bytes = crate::gpumodel::KvSlot::estimate_bytes(m, args.ctx);
     let scratch_bytes = crate::gpumodel::BatchScratch::estimate_bytes(m, max_slots);
     let extra_gb = ((max_slots * slot_bytes + crate::gpumodel::BatchScratch::reserve_bytes(m, max_slots)) as f64) / 1e9;
-    let gpu0_gb = if args.gpu0_gb < 0.0 {
-        args.gpu0_gb - extra_gb
+    // --main-gb / --aux-gb, or DSX_VRAM_HEADROOM_MB (MiB, `<main>[,<aux>]`) over both
+    let (main_gb, aux_gb) = crate::gpumodel::batch_headroom(args.gpu0_gb, args.gpu1_gb)?;
+    let gpu0_gb = if main_gb < 0.0 {
+        main_gb - extra_gb
     } else {
-        (args.gpu0_gb - extra_gb).max(0.0)
+        (main_gb - extra_gb).max(0.0)
     };
     let pl = Placement {
         gpu0_gb,
-        aux_gb: args.gpu1_gb,
+        aux_gb,
         arena_gb: args.arena_gb,
         prefill_chunk: args.chunk,
         rank: args.rank.clone(),
@@ -1384,14 +1386,33 @@ pub fn real_batch_engine(args: &RealEngineArgs) -> Result<Box<dyn BatchEngine>> 
         free_slots.push(max_slots - 1 - i);
     }
     let total_slot_mb: f64 = slots.iter().map(|s| s.vram_bytes).sum::<usize>() as f64 / 1e6;
-    // what the slots really took on GPU0 (cuMemAlloc rounds a buffer over 1 MiB up to 2 MiB pages, which the packed estimate
-    // behind the reserve does not count): if this is well above the reserve, the default GPU0 headroom is what absorbed it
+    // what the slots really took on GPU0 against the reserve (`KvSlot::estimate_bytes` counts cuMemAlloc's rounding per buffer,
+    // so the two agree to about 1%: a wider gap means the allocation and the estimate have drifted apart, and the
+    // difference comes out of the headroom)
     if let (Some(before), Ok((after, _))) = (free_before, gm.g.mem_info()) {
-        tracing::info!(
-            kv_pool_on_device_mb = format_args!("{:.1}", before.saturating_sub(after) as f64 / 1e6),
-            kv_pool_estimated_mb = format_args!("{:.1}", (max_slots * slot_bytes) as f64 / 1e6),
-            "KV slots allocated on GPU0 (device bytes include allocator rounding)"
-        );
+        let (on_device, estimated) = (before.saturating_sub(after) as f64 / 1e6, (max_slots * slot_bytes) as f64 / 1e6);
+        let gap = (on_device - estimated) / estimated.max(1.0);
+        let (on_device, estimated) = (format_args!("{on_device:.1}"), format_args!("{estimated:.1}"));
+        if gap.abs() > crate::gpumodel::KV_GAP_WARN {
+            tracing::warn!(kv_pool_on_device_mb = on_device, kv_pool_estimated_mb = estimated, gap_percent = format_args!("{:.1}", gap * 100.0), "KV slots on GPU0: the estimate is off by more than 2% (KvSlot::estimate_bytes out of step with KvSlot::new)");
+        } else {
+            tracing::info!(kv_pool_on_device_mb = on_device, kv_pool_estimated_mb = estimated, "KV slots allocated on GPU0 (device bytes include allocator rounding)");
+        }
+    }
+    // what the headroom really left, in CUDA's count (nvidia-smi's total is ~500 MiB per card larger than what is allocatable);
+    // a diagnostic: failing to read it must not stop the engine
+    match gm.vram_free() {
+        Ok(gpus) => {
+            for (ordinal, free, total) in gpus {
+                let (line, low) = crate::gpumodel::free_line(ordinal, free, total);
+                if low {
+                    tracing::warn!("VRAM after experts, {max_slots} KV slots and scratch: {line}");
+                } else {
+                    tracing::info!("VRAM after experts, {max_slots} KV slots and scratch: {line}");
+                }
+            }
+        }
+        Err(e) => tracing::warn!("VRAM after experts, {max_slots} KV slots and scratch: cannot read the free memory: {e:#}"),
     }
     let expert_bytes = m.layers.first().and_then(|l| l.experts.first()).map_or(9_200_000.0, |e| {
         (e.gate.bytes().len() + e.up.bytes().len() + e.down.bytes().len()) as f64
