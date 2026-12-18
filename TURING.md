@@ -47,6 +47,15 @@ On other architectures the kernels exist as `__trap()` stubs and the host only s
   That is a model, and the prefetch is not in it.
   Timed on the rig with `CPUB_IQ1S_OLD=asm CPUB_IQ1S_NEW=t1 cpubench ab iq1s` (interleaved), `t1` read 9% faster in cache and 8% / 11% faster with the 18 / 20 thread pool, but only 3% faster at 36 threads (26.9 to 27.7 GB/s), where DRAM is the limit.
   End to end at B = 32 on Maya-XS both kernels gave 98.9 tok/s (mean over both run orders), so `auto` keeps `asm` and `t1` stays opt-in.
+- `rows_iq1_s_r2` and the 2-bit shadow (`nvidia/src/cpu/iq1s_shadow.rs`, `DSX_IQ1S_REPACK=0|1|auto`, default `auto`): every IQ1_S weight is `d (2 s + 1) (g + delta)` with g in {-1, 0, +1}, so the codebook can be unpacked once at start-up into 2 bits per weight with no lookup at run time.
+  The R2 block is 74 bytes per 256 weights (fp16 d, 8 meta bytes, 64 code bytes) against 50, and a start-up pass copies the experts the CPU computes (the ones no GPU holds, hottest first) into one 2 MiB-aligned huge-page buffer next to the pinned arena, which stays as it is.
+  The kernel turns a plane of codes into weight bytes `15 + (2 s + 1) g` with one `vpshufb`, multiplies with the int8 activations by `vpmaddubsw`, sums four sub-blocks as i16 and removes the bias with an exact per-lane `-15 * sum(x)`, so every output is bit-identical to `rows_iq1_s` (unit tests under x86 emulation, plus end to end through `CpuMoe`).
+  llvm-mca's Broadwell model: 25.1 cycles and 100 uops per block at one token against 60.1 / 238 for `rows_iq1_s_asm` and 53.6 / 212 for `rows_iq1_s_t1`, and 65 against 101 cycles at four tokens, 115 against 183 at eight.
+  That is a model; `cpubench ab iq1s-r2` (try `CPUB_THREADS_LIST=1,18,20,36`) is the interleaved A/B on the rig, and it prints ms per call and GB/s of IQ1_S bytes for both sides.
+  The shadow costs 1.48x the IQ1_S bytes of the experts it covers.
+  It takes at most `tier::ram_headroom()` (MemAvailable and the memory cgroup, less their reserves: 16 GiB and 4 GiB) and `DSX_IQ1S_REPACK_MAX_GB`, shadowing the hottest experts first, and logs `iq1s repack: N/M CPU experts -> X GB in Ys, 2 MiB pages Z%`.
+  Experts without an entry (an expert an adaptive store hands back later, one tiering moved into the arena, a file-backed one) run the IQ1_S kernels, which give the same bits.
+  A pinned IQ1_S kernel (`DSX_IQ1S_REF`, `DSX_CPU_IQ1S`) turns it off, and `DSX_IQ1S_REPACK=0` allocates nothing.
 
 ### Hybrid Dense-TP2 (`DSX_DENSE_TP2=1`)
 

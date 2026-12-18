@@ -1138,6 +1138,16 @@ impl<'m> GpuModel<'m> {
                 None
             };
             gm.arena = arena;
+            // the IQ1_S experts the CPU computes get a 2-bit shadow copy to compute from (cpu::iq1s_shadow, DSX_IQ1S_REPACK=0 for
+            // none): only those no GPU holds now, hottest first. An expert an adaptive store hands back later has none and runs
+            // on the arena's IQ1_S bytes, to the same bits.
+            if let Some(a) = arena {
+                let order: Vec<(usize, usize)> = rank.clone().unwrap_or_else(|| (0..c.n_experts).flat_map(|e| (0..c.n_layers).map(move |l| (l, e))).collect());
+                crate::cpu::iq1s_shadow::setup(order.into_iter().filter(|&(l, e)| on_cpu[l][e]).filter_map(|(l, e)| {
+                    let x = &m.layers[l].experts[e];
+                    a.get(l, e).map(|w| crate::cpu::iq1s_shadow::Src { gu: x.gate.ty, dn: x.down.ty, w })
+                }));
+            }
             // before the CPU worker starts: it counts picks into the process-wide tier state when there is one
             let tier = tier_on.then(|| crate::tier::Tier::init(c.n_layers, c.n_experts));
             // PCIe streaming of CPU experts (DSX_PCIE_OFFLOAD=0|gpu1|both, default gpu1): the lanes DMA a share of each layer's
@@ -1954,7 +1964,13 @@ impl<'m> GpuModel<'m> {
                         a.g.sync()?;
                         a.g.side_sync()?;
                     }
+                    // the victim's slot holds the new expert's bytes from here on, so the victim's 2-bit shadow
+                    // (cpu::iq1s_shadow) is of other weights: forget it while the CPU worker is idle (this pause)
+                    let victim_gate = arena.get(vl, ve).map(|p| p[0]);
                     done = arena.replace((vl, ve), (l, e), raw);
+                    if let (true, Some(g)) = (done, victim_gate) {
+                        crate::cpu::iq1s_shadow::forget(g);
+                    }
                 }
             }
             if done {
