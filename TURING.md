@@ -44,8 +44,9 @@ On other architectures the kernels exist as `__trap()` stubs and the host only s
   `DSX_IQ1S_REF=1` pins the reference kernel, `DSX_CPU_IQ1S=auto|ref|v2|asm|t1` picks any of them.
 - `rows_iq1_s_t1` (`DSX_CPU_IQ1S=t1`, opt-in, one token only, the asm kernel for 2 to 4 tokens): the same arithmetic as `rows_iq1_s_asm::<1>`, bit for bit, with the block epilogue and the +-1/8 shift term inside the asm block and the next chunk of weights software-prefetched.
   llvm-mca's Broadwell model puts the compiled `rows_iq1_s_asm::<1>` at 238 uops per 256 weights (3.97 per cycle, so it is bound by the 4-wide issue, not by a load port or by registers) and `rows_iq1_s_t1` at 212, 60.2 against 53.7 cycles per block.
-  That is a model: nothing was timed, and the prefetch is not in it.
-  `CPUB_IQ1S_OLD=asm CPUB_IQ1S_NEW=t1 cpubench ab iq1s` is the interleaved A/B on the rig, and auto does not pick `t1` until it has won there.
+  That is a model, and the prefetch is not in it.
+  Timed on the rig with `CPUB_IQ1S_OLD=asm CPUB_IQ1S_NEW=t1 cpubench ab iq1s` (interleaved), `t1` read 9% faster in cache and 8% / 11% faster with the 18 / 20 thread pool, but only 3% faster at 36 threads (26.9 to 27.7 GB/s), where DRAM is the limit.
+  End to end at B = 32 on Maya-XS both kernels gave 98.9 tok/s (mean over both run orders), so `auto` keeps `asm` and `t1` stays opt-in.
 
 ### Hybrid Dense-TP2 (`DSX_DENSE_TP2=1`)
 
@@ -62,12 +63,16 @@ After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with
 - Each request owns a KV slot (about 74 MB on the device per 16K-context slot, 58 MB of it packed, so about 2.4 GB for 32) and slot swaps are O(1) pointer swaps.
   The slots are reserved on GPU0 before the experts are placed, so every slot costs resident experts.
   `KvSlot::estimate_bytes` counts every buffer as `cuMemAlloc` rounds it (above 1 MiB to a multiple of 2 MiB), so the reserve matches the device; the packed sum was 24.5% low at 32 slots (1913.7 against 2382.4 MB).
+  On the rig 32 slots took 2380.3 MB against an estimate of 2383.3 MB (-0.1%).
   The engines log the KV slots' device bytes against the estimate (a warning beyond 2%; runs of the same 32 slots differ by about 0.7%) and, once everything is allocated, the free VRAM of every GPU in CUDA's count.
   That count is about 497 MiB per 2080 Ti below `nvidia-smi`'s 22528 MiB total, memory the driver keeps, so "22528 minus used" overstates the free VRAM by that much.
 - The VRAM left free after the experts is `--main-gb` / `--aux-gb` (negative: free memory minus that), now -0.85 and -0.45 for `bench-batch` and for `dsx-server` with `--parallel` above 1 (the single-stream engine and every other command keep -1.5 and -1.0).
   `DSX_VRAM_HEADROOM_MB=<main>[,<aux>]` overrides both flags, `1431,954` being the old values.
-  The new values are derived from the stage 2 peaks (733 and 1063 MiB free at 32 slots with the old ones, in CUDA's count) and predict about 480 to 560 MiB free on the main GPU and 460 to 540 MiB on the aux GPU at 32 slots.
-  That prediction has not been run on a GPU: the first run logs the real figure, and a GPU below 256 MiB free gets a warning.
+  The new values are derived from the stage 2 peaks (733 and 1063 MiB free at 32 slots with the old ones, in CUDA's count) and predicted about 480 to 560 MiB free on the main GPU and 460 to 540 MiB on the aux GPU at 32 slots.
+  Measured on Maya-XS at 32 slots: 538 and 503 MiB free (both inside the prediction), a peak `nvidia-smi` use of 21478 and 21496 of 22528 MiB, and no out-of-memory in 5 of 5 runs.
+  A GPU below 256 MiB free still gets a warning.
+  The larger KV reserve (2.43 GB at 32 slots, 74.5 MB per slot) is repaid by the lower headroom: 4757 experts stay resident (1675 on the main GPU, 3082 on the aux GPU) against 4654 before, 103 more.
+  That did not move throughput: divergent streams at B = 8 / 16 / 32 gave 74.9 / 88.2 / 98.9 tok/s against 76.4 / 84.2 / 104.8 before, which is parity within the 5% a second run of an A/B pair loses, since 103 experts are about 1% of the CPU's expert reads and the CPU pool is 92 to 95% busy at B = 32.
 - Dense GEMMs read the weights once for all B streams up to B = 8, and once per tile of 8 streams beyond that.
   The kernels hold 8 per-token accumulators in registers (`handoff::MAXT`), so a larger batch runs in tiles of 8 rows (`GpuModel::for_token_tiles`).
   Every row is the same dot by the same kernel in any tile, so a row does not depend on where the tiles fall.
@@ -98,7 +103,7 @@ After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with
 - Only batched decode steps stream (the main GPU's host side flags them in the exchange like `DSX_DEFER`'s flag), so B=1 and the verify passes of one stream (MTP, DSpark) are untouched.
   A streamed expert goes through the GPU kernels where the CPU's kernels would have run it, and which experts stream depends on what the other rows of the step picked, so a row's last bits depend on its batch.
   Runs that compare B=1 with B>=2 or batch compositions bit for bit need `DSX_PCIE_OFFLOAD=0`, like `DSX_DEFER`.
-- Per layer the CPU worker picks the experts routed to the most tokens (a streamed expert costs the same link time whatever its token count), `DSX_PCIE_FRAC` of them (default 0.30 with `gpu1`, 0.45 with `both`, split between the lanes alternately), and posts them to the lanes.
+- Per layer the CPU worker picks the experts routed to the most tokens (a streamed expert costs the same link time whatever its token count), `DSX_PCIE_FRAC` of them (default 0.15 with `gpu1`, 0.45 with `both`, split between the lanes alternately), and posts them to the lanes.
   Nothing is streamed for fewer than `DSX_PCIE_MIN_TOKENS` rows (default 2, so B=1 is untouched) or fewer than `DSX_PCIE_MIN_EXPERTS` CPU experts in the layer (default 3), and one lane takes at most `DSX_PCIE_MAX_PER_GPU` per half of a handoff (default 12).
 - A lane has its own `Gpu` handle on the device, so it never touches the model's streams.
   The DMA copies raw GGUF bytes from the arena into one of two staging buffers while the compute stream repacks the previous one (`repack_expert`, about a ninth of the DMA time) and runs the resident store's own `moe_gu_fast` / `moe_down_fast` kernels on one of two repacked slots.
@@ -108,13 +113,28 @@ After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with
   Under `DSX_DEFER=R` a handoff's two halves (picks ranked below R, and the rest added a layer late) each stream their own experts into their own sum, so every pick is computed exactly once.
 - A lane that fails (no VRAM, a missing kernel, an expert outside the arena) switches streaming off and the CPU computes that layer's streamed experts itself; a lane that has not answered after 20 s aborts the process like the pool's workers do.
   `DSX_PCIE_OFFLOAD=0` allocates nothing and starts no thread.
-- Each lane takes about 50 MB of VRAM at dim 5120 (IQ1_S; about 60 MB with IQ2_XXS): two raw buffers, two repacked slots and the one-call scratch of the fast kernels.
+- Each lane takes 54.5 MB of VRAM at dim 5120 with IQ1_S (estimate 53.4 MB) and 60.8 MB with IQ2_XXS (estimate 59.6 MB): two raw buffers, two repacked slots and the one-call scratch of the fast kernels.
   The engine logs the estimate against the measured bytes at start, and with `both` `BatchScratch::reserve_bytes` reserves the main GPU's lane before the experts are placed.
   The aux GPU's lane is taken from its headroom.
+  A `gpu1` lane cost 2 resident experts on the main GPU and 6 on the aux GPU (Maya-XS), and `both` 7 and 8.
+- Two deadlocks that the unit tests could not see were found on the rig and fixed.
+  The lane shares the GPU's primary context with the engine, whose streams sit in `cuStreamWaitValue32` for the CPU worker, while the worker waits for the lane.
+  A first use inside the driver (a lazily loaded kernel, pageable copy staging) cannot finish behind such a wait, so `Streamer::new` runs a throw-away job per streamed type pair at startup.
+  And a `cuModuleGetFunction` per job on the main GPU's lane blocked on the driver lock that the engine's `cuLaunchKernel` held, so the lane resolves its repack kernel once.
+  The regression test is `a_lane_runs_while_another_stream_waits_for_the_host`.
 - `DSX_BATCH_PROF=1` adds the experts streamed, their picks and layers, the lane results the CPU had to recompute and the time the CPU waited for the lanes.
-- Status: type-checked on a host without CUDA; the planning logic (no pick lost or computed twice, with and without `DSX_DEFER`, against the real `split_picks`) has unit tests that ran there.
-  `nvidia/tests/gpu_pcie_offload.rs` checks the lane against a resident store (1e-4 normalised rms) and prints its throughput; it and the whole lane have not run on a GPU.
-  No speedup has been measured.
+- Measured on 2x RTX 2080 Ti with the DRAM at 55 GB/s, on divergent prompts of 64 tokens each, with 0 lane fallbacks in every step.
+  A lane moves 7.3 to 7.5 GB/s of expert bytes end to end (62 to 64% of the 11.7 GB/s the link carries alone), and about 5.9 GB/s while the pool reads the same DRAM (1.2 ms per IQ1_S expert, 1.7 ms per IQ2_XXS expert).
+  So the lane, not the CPU, sets the step time once it is given more than about a sixth of the experts, and the first default share of 0.30 was a net loss against `DSX_PCIE_OFFLOAD=0`: -4.4 / -21.7 / -28.1% at B = 8 / 16 / 32 on Maya-XS and -23.5 / -35.3 / -32.3% on Maya-S.
+  `gpu1` with `DSX_PCIE_FRAC=0.15` is the share that won, and it is the default: Maya-XS 71.8 tok/s at B = 8 (+14.8%) and 105.2 at B = 32 (+7.5%) against 62.6 and 97.9 with streaming off (the mean of two controls that were 2 to 7% apart), and -2.0% at B = 16, which is inside that spread.
+  On Maya-S the same share gave +6.6 / +1.3 / +2.9% at B = 8 / 16 / 32, because its CPU pool stays 95% busy and the lane costs 1.7 ms per expert.
+  `both` lost at B = 32 at every share tried (0.25: -4.1%, 0.35: -6.4%, 0.45: -20.9%) because the main GPU already carries the dense Q6 GEMMs there, so it stays opt-in.
+  With one prompt on every stream (`DSX_BENCH_SAME=1`) a layer almost never has 3 CPU experts to give, the lanes got 0 experts per step, and B = 32 stayed at the Wave 4C 204 tok/s.
+  Each share was run once, so read a gain under about 5% as noise.
+  The balanced share falls with B (about 0.26 at B = 8 and 0.16 at B = 32, a first-order estimate from the lane-limited runs), so a share that depends on B is the follow-up, and nothing here measured it.
+- Status: `nvidia/tests/gpu_pcie_offload.rs` runs on both GPUs (6 of 6).
+  A lane agrees with the resident store to 6.8e-8 normalised rms (bound 1e-4), and with the CPU kernels to 6.3e-3 (IQ1_S) and 2.9e-3 (IQ2_XXS), which is the int8-activation CPU path against the f16 GPU path.
+  The planning logic (no pick lost or computed twice, with and without `DSX_DEFER`, against the real `split_picks`) has unit tests.
 
 ### Zero-VRAM suffix speculation (`DSX_SERVER_SUFFIX_SPEC=1`)
 

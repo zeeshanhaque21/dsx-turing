@@ -13,9 +13,10 @@ pub const ENV_MIN_EXPERTS: &str = "DSX_PCIE_MIN_EXPERTS";
 pub const ENV_MIN_TOKENS: &str = "DSX_PCIE_MIN_TOKENS";
 pub const ENV_MAX_PER_GPU: &str = "DSX_PCIE_MAX_PER_GPU";
 
-/// share of a layer's CPU experts streamed when one GPU does it: the PCIe link moves an expert in about twice the time the
-/// pool reads it, so one link balances at about a third of the work
-pub const DEFAULT_FRAC_GPU1: f32 = 0.30;
+/// share of a layer's CPU experts streamed when one GPU does it. The lane moves an expert in about twice the time the pool
+/// reads it (measured 7.3-7.5 GB/s end to end against 11.7 GB/s for the link alone), so a third overshoots: on hardware 0.30
+/// lost 4 to 35% against streaming off, and 0.15 was the one share that won (+15% at B=8, +7.5% at B=32 on Maya-XS)
+pub const DEFAULT_FRAC_GPU1: f32 = 0.15;
 /// ... and two links at about 45%
 pub const DEFAULT_FRAC_BOTH: f32 = 0.45;
 /// fewer CPU experts than this in a layer (or half of it) are left alone: the handoff costs more than it saves
@@ -304,7 +305,7 @@ mod tests {
     #[test]
     fn defaults_follow_the_mode() {
         let c = Config::parse(None, None, None, None, None).unwrap();
-        assert_eq!(c, Config { mode: Mode::Gpu1, frac: 0.30, min_experts: 3, min_tokens: 2, max_per_gpu: 12 });
+        assert_eq!(c, Config { mode: Mode::Gpu1, frac: 0.15, min_experts: 3, min_tokens: 2, max_per_gpu: 12 });
         let c = Config::parse(Some("both"), None, None, None, None).unwrap();
         assert_eq!((c.mode, c.frac), (Mode::Both, 0.45));
         let c = Config::parse(Some("gpu1"), Some("0.6"), Some("4"), Some("1"), Some("5")).unwrap();
@@ -344,10 +345,13 @@ mod tests {
         assert!(untouched(&split_set(&cfg(Mode::Both), 1, &w[..10], &all)));
         // two experts: below min_experts
         assert!(untouched(&split_set(&cfg(Mode::Both), 8, &w[..16], &all[..2])));
-        // 3 experts and 2 tokens is the smallest set that engages
+        // 3 experts and 2 tokens pass min_experts, but the default share rounds to nothing: round(0.15 * 3) = 0
         let (_, w3) = random_set(&mut r, 3, 2);
-        let s = split_set(&cfg(Mode::Gpu1), 2, &w3, &[true; 3]);
-        assert_eq!(s.gpu[0].len(), 1, "round(0.3 * 3) = 1");
+        assert!(untouched(&split_set(&cfg(Mode::Gpu1), 2, &w3, &[true; 3])));
+        // 4 experts and 2 tokens is the smallest set that engages: round(0.15 * 4) = 1
+        let (_, w4) = random_set(&mut r, 4, 2);
+        let s = split_set(&cfg(Mode::Gpu1), 2, &w4, &[true; 4]);
+        assert_eq!(s.gpu[0].len(), 1, "round(0.15 * 4) = 1");
     }
 
     /// no pick is lost or duplicated, whatever the mode, token count, set size or which experts can stream
