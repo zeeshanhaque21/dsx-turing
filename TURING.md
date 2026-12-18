@@ -52,7 +52,10 @@ On other architectures the kernels exist as `__trap()` stubs and the host only s
   The kernel turns a plane of codes into weight bytes `15 + (2 s + 1) g` with one `vpshufb`, multiplies with the int8 activations by `vpmaddubsw`, sums four sub-blocks as i16 and removes the bias with an exact per-lane `-15 * sum(x)`, so every output is bit-identical to `rows_iq1_s` (unit tests under x86 emulation, plus end to end through `CpuMoe`).
   llvm-mca's Broadwell model: 25.1 cycles and 100 uops per block at one token against 60.1 / 238 for `rows_iq1_s_asm` and 53.6 / 212 for `rows_iq1_s_t1`, and 65 against 101 cycles at four tokens, 115 against 183 at eight.
   That is a model; `cpubench ab iq1s-r2` (try `CPUB_THREADS_LIST=1,18,20,36`) is the interleaved A/B on the rig, and it prints ms per call and GB/s of IQ1_S bytes for both sides.
-  The shadow costs 1.48x the IQ1_S bytes of the experts it covers.
+  Measured, bit-identical outputs checked first: in cache on one thread the new kernel is 2.01x at one token (0.029 to 0.015 ms per 64 rows), 1.70x at two, 1.50x at four and 1.54x at eight, so the model's 2.39x at one token was optimistic.
+  Streamed from RAM with 18 to 36 threads it is 1.16 to 1.50x (one thread: 2.09x at one token, 1.28x at eight): at 36 threads 26.6 to 32.6 GB/s of IQ1_S bytes at one token (1.23x), 1.39x at two, 1.44x at four and 1.42x at eight; at 18 threads 1.34x, 1.33x, 1.40x, 1.16x.
+  At 36 threads and one token the new side already reads 48.2 GB/s of its own larger blocks out of the 55 GB/s DRAM ceiling, so more compute savings cannot show up there.
+  The shadow costs 1.48x the IQ1_S bytes of the experts it covers: 95.1 GB for all 10,349 CPU experts of Maya-XS, built in 8.4 to 8.6 s, 100% in 2 MiB pages.
   It takes at most `tier::ram_headroom()` (MemAvailable and the memory cgroup, less their reserves: 16 GiB and 4 GiB) and `DSX_IQ1S_REPACK_MAX_GB`, shadowing the hottest experts first, and logs `iq1s repack: N/M CPU experts -> X GB in Ys, 2 MiB pages Z%`.
   Experts without an entry (an expert an adaptive store hands back later, one tiering moved into the arena, a file-backed one) run the IQ1_S kernels, which give the same bits.
   A pinned IQ1_S kernel (`DSX_IQ1S_REF`, `DSX_CPU_IQ1S`) turns it off, and `DSX_IQ1S_REPACK=0` allocates nothing.
@@ -185,6 +188,39 @@ After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with
   `ncu` puts them at 24.5% of the DRAM peak with `lg_throttle` the first stall (many 2 to 16 byte loads per thread, 162 registers, 31% achieved occupancy), so wider loads in the repacked layout are the next step.
   Batched attention is 6 ms per step, and `engram_kv` (`gemv_q8_imma75`, 2 calls) 1 ms.
 - PCIe streaming has no B-dependent share to gain at B <= 8 (see the sweep above).
+
+### Wave 6A on Wave 6B: the IQ1_S R2 shadow end to end (Maya-XS, `--parallel 8`)
+
+- One binary (the merged tree), 8 KV slots, the warmed tier restored before and after every run, `--streams 1,4,8 -n 64`, `DSX_PCIE_OFFLOAD=0`, in the order `DSX_IQ1S_REPACK=0` / `auto` / `auto` / `0` with 90 s cool-downs, and a 36-thread DRAM read of 55.1 to 55.2 GB/s before every run.
+  Two values per cell, in run order:
+
+| | `DSX_IQ1S_REPACK=0` | `auto` | change |
+|---|---|---|---|
+| B = 1, aggregate tok/s | 30.4 / 30.7 | 30.9 / 31.0 | +1.3% |
+| B = 4 divergent, aggregate tok/s | 59.3 / 58.8 (14.8 / 14.7 per stream) | 62.4 / 62.8 (15.6 / 15.7) | +6.0% |
+| B = 8 divergent, aggregate tok/s | 80.7 / 79.0 (10.1 / 9.9) | 90.9 / 82.8 (11.4 / 10.4) | +8.8% |
+| B = 4, median step of the last 32 steps | 62.5 / 63.1 ms | 60.6 / 61.4 ms | +3.1% tok/s |
+| B = 8, median step of the last 32 steps | 88.5 / 85.5 ms | 83.2 / 83.0 ms | +4.7% tok/s |
+| B = 4, CPU busy per step (median of the last 32) | 33.4 / 36.2 ms | 28.5 / 24.2 ms | -24% |
+| B = 8, CPU busy per step (median of the last 32) | 61.6 / 57.0 ms | 50.8 / 49.2 ms | -16% |
+| B = 8 one prompt on every stream, `-n 32`, aggregate tok/s (off first, `auto` second) | 127.1 | 133.6 | +5.1% |
+| the same run, CPU busy per step | 21.6 ms | 16.4 ms | -24% |
+
+- The 64-step totals include the cold first steps and are the noisy figure: the two `auto` runs differ by 9.9% at B = 8 (90.9 and 82.8) and the two `0` runs by 2.1%.
+  The steady state (the last 32 steps) is tighter, with the two `auto` medians 0.2% apart at B = 8 (83.2 and 83.0 ms) and the two `0` medians 3.5% apart, and it gains about half as much as the totals.
+  `auto` was ahead in each pair on both measures: by 5.2% and 6.8% at B = 4 and 12.7% and 4.8% at B = 8 in the totals.
+  CPU busy time fell 16 to 24% but the step shortened by 3 to 5%, so the step is no longer limited by the CPU pool alone; this run was not profiled (in the Wave 6B profile GPU0 was the other wall).
+  B = 1 moved +1.7% and +0.9% in the two pairs, small and in the same direction both times; the B = 1 path logs no per-step lines, so it has no steady-state figure.
+  Each pair is one run per side, and the shared-prompt B = 8 row is a single pair.
+- The shadow's cost, from `iq1s repack: 10349/10349 CPU experts -> 95.1 GB in 8.6s, 2 MiB pages 100% (memory headroom 136 GB, cap 136 GB)`: 8.4 to 8.6 s at start-up, next to a 109.7 GB host buffer, and `MemAvailable` (sampled every 5 s from the second shadow run on) fell to 53 GiB of 251 GiB at its lowest.
+  By design it shadows only the hottest experts that fit in `tier::ram_headroom()`, so a box with less memory gets a partial shadow, not an out-of-memory.
+  `dsx-server --parallel 8` was ready after 86 s.
+  `auto` stays the default: ahead in every pair, up to 8.6 s of start-up, and it turns itself off on cores the kernel was not written for.
+- PCIe streaming on top, one run (the fifth, covering 10,356 experts) with `DSX_PCIE_OFFLOAD=gpu1` (share 0.15) and the shadow: B = 1 31.7, B = 4 60.8, B = 8 83.8 tok/s against 31.0, 62.6 and 86.9 with it off, so 2.4% higher at B = 1 and 2.9% and 3.5% lower at B = 4 and B = 8 in the totals, while its steady median step at B = 8 is 80.5 ms against 83.1 ms, about 3% shorter.
+  The two measures disagree and there is one run, so this is inconclusive; Wave 6B found no gain from the lane at 8 KV slots (see the sweep above) and it stays off here.
+- `dsx-server --parallel 8`, 8 concurrent Rust requests, `max_tokens` 128, shadow on, offload off: 8 of 8 HTTP 200 and each answer contains a Rust `fn` (a check on the text).
+  Median decode step at B = 8 76.4 ms from 16 steps (the Wave 6B tree measured 77.1 and 78.3 ms, so 0.9 to 2.4% less, one run), median per-stream decode 11.6 tok/s (8.7 to 13.3), median time to first token 2.5 s (p95 4.7 s).
+  Aggregate 56.8 tok/s with prefill and tail, over 667 tokens because some answers stopped before 128, so it does not compare with the Wave 6B rows.
 
 ### Zero-VRAM suffix speculation (`DSX_SERVER_SUFFIX_SPEC=1`)
 
