@@ -24,7 +24,7 @@
 //!     under `DSX_DEFER=R` once per set, the experts of ranks below R and the deferred ones are two `forward` calls, so an
 //!     expert picked at both kinds of rank is read twice).
 //!   - No host sync inside the pass: step inputs are staged in pinned memory and uploaded asynchronously, and the Engram
-//!     rows of all streams are gathered by a helper thread while layer 0 runs (the only sync is the logits download).
+//!     rows of all streams are gathered by a helper thread while layer 0 runs (the only sync is the readback: 8 bytes a stream, or a logits row for a stream that wants it; `decode_batch_step_read`).
 //!
 //! Parity: row `i` of a batch is bit-identical to the single-token `step` of the same stream (same placement, same
 //! kernels per row, and the hyper-connection dots reduced in the decode order: see `hc_mixes_dec`). The one exception is
@@ -162,6 +162,10 @@ pub struct BatchScratch {
     /// [n_layers][rows] [`AttnDesc`]: layer `li`'s per-stream attention descriptors (the batched attention kernels' view of
     /// every stream's KV slot), uploaded from `attn_host` once per layer
     attn: Buf,
+    /// [rows] [`SampleDraw`], then [rows][2] u32 (token, non-finite flag): the device side of `sample_f32_batch` (draws up, picks back)
+    samp: Buf,
+    /// pinned: `samp`'s layout again, the draws the host writes and the picks it reads
+    samp_host: HostBuf,
     /// pinned: `attn`'s staging, one region per layer so the async uploads of a step never see a later layer's writes
     attn_host: HostBuf,
     /// pinned: the step's inputs, laid out as [`Stage`]
@@ -201,6 +205,62 @@ fn batch_fuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DSX_BATCH_FUSE").map_or(true, |v| v != "0"))
 }
+
+/// DSX_GPU_SAMPLE (read once): how a batched step reads its next tokens back. `1` (default): the device reduces each stream's logits row to its
+/// token (`sample_f32_batch`: a greedy stream's argmax, an untruncated temperature stream's categorical draw) and 8 bytes a stream reach the host in
+/// place of the vocabulary (4.1 MB at 8 streams, copied and scanned on the host: ~3 ms a step); `greedy`: the argmax only (a sampled stream downloads
+/// its logits as before); `0`: every stream downloads its logits (the A/B baseline).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GpuSample {
+    Off,
+    Greedy,
+    On,
+}
+
+fn gpu_sample() -> GpuSample {
+    static M: std::sync::OnceLock<GpuSample> = std::sync::OnceLock::new();
+    *M.get_or_init(|| match std::env::var("DSX_GPU_SAMPLE").as_deref() {
+        Ok("0") => GpuSample::Off,
+        Ok("greedy") => GpuSample::Greedy,
+        _ => GpuSample::On,
+    })
+}
+
+/// Whether DSX_GPU_SAMPLE lets the device draw a temperature stream's token (`RowRead::Sample`): a caller takes the stream's `uniform_draw` only
+/// then, so with the switch off (or `greedy`) the sampler's random stream is the CPU path's, draw for draw.
+pub fn device_sampling() -> bool {
+    gpu_sample() == GpuSample::On
+}
+
+/// What a stream of a batched step needs of its logits (`GpuModel::decode_batch_step_read`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RowRead {
+    /// the argmax: the lowest id among equal logits, a NaN never wins (the CPU's `sample::argmax`, bit for bit)
+    Greedy,
+    /// one draw from the untruncated softmax at `temperature` (> 0, finite) with the stream's `uniform` in [0, 1) (`Sampler::uniform_draw`): the
+    /// CPU sampler's distribution at top_p >= 1, not its bits (f32 weights)
+    Sample { temperature: f32, uniform: f64 },
+    /// the whole logits row (top_p < 1, logit penalties, a caller that wants the numbers)
+    Full,
+}
+
+/// A stream's result of a batched step: the token of a `Greedy` / `Sample` read, the logits of a `Full` one.
+pub enum RowOut {
+    Token(u32),
+    Logits(Vec<f32>),
+}
+
+/// One stream's draw for `sample_f32_batch`: `SampleDraw` in sample.cuh (same layout, 16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SampleDraw {
+    temperature: f32,
+    active: i32,
+    uniform: f64,
+}
+const _: () = assert!(std::mem::size_of::<SampleDraw>() == 16);
+/// Bytes of `BatchScratch::samp` a stream takes: its draw (16) and its pick (token + non-finite flag, 2 x u32)
+const SAMP_ROW_BYTES: usize = std::mem::size_of::<SampleDraw>() + 8;
 
 /// One stream's view of its KV slot for one layer: `BatchAttn` in batch32_kernels.cuh (same layout, 40 bytes).
 #[repr(C)]
@@ -268,8 +328,8 @@ impl BatchScratch {
     pub fn estimate_bytes(m: &Model, rows: usize) -> usize {
         let c = &m.cfg;
         let eng_per = (c.engram_ngram.saturating_sub(1)) * c.engram_heads * c.engram_dim;
-        // per row, in the field order of `new`: h x a qr q kv o r iq mix_a mix_f pos tokp eng_in eng_kv logits hc_part attn
-        let row = c.hc * c.dim + c.dim + c.dim + c.q_lora + 2 * c.n_heads * c.head_dim + c.head_dim + c.o_groups * c.o_lora + (c.idx_heads * c.idx_dim).max(1) + 24 + 2 * 24 + 1 + 256 + eng_per.max(1) + (c.hc + 1) * c.dim + c.vocab + 25 * HC_SPLITS + c.n_layers * std::mem::size_of::<AttnDesc>() / 4;
+        // per row, in the field order of `new`: h x a qr q kv o r iq mix_a mix_f pos tokp eng_in eng_kv logits hc_part attn samp
+        let row = c.hc * c.dim + c.dim + c.dim + c.q_lora + 2 * c.n_heads * c.head_dim + c.head_dim + c.o_groups * c.o_lora + (c.idx_heads * c.idx_dim).max(1) + 24 + 2 * 24 + 1 + 256 + eng_per.max(1) + (c.hc + 1) * c.dim + c.vocab + 25 * HC_SPLITS + c.n_layers * std::mem::size_of::<AttnDesc>() / 4 + SAMP_ROW_BYTES / 4;
         rows * row * 4
     }
 
@@ -302,13 +362,15 @@ impl BatchScratch {
             logits: fz(rows * c.vocab)?,
             hc_part: fz(rows * 25 * HC_SPLITS)?,
             attn: g.alloc_zeroed(c.n_layers * rows * std::mem::size_of::<AttnDesc>())?,
+            samp: g.alloc_zeroed(rows * SAMP_ROW_BYTES)?,
+            samp_host: HostBuf::new(rows * SAMP_ROW_BYTES)?,
             attn_host: HostBuf::new(c.n_layers * rows * std::mem::size_of::<AttnDesc>())?,
             stage: HostBuf::new(4 * rows * (c.hc * c.dim + 24 + 1 + 256))?,
             rows,
             n_h: rows * c.hc * c.dim,
             eng_host: HostBuf::new(4 * rows * c.engram_layers.len() * eng_per.max(1))?,
         };
-        let got: usize = [&s.h, &s.x, &s.a, &s.qr, &s.q, &s.kv, &s.o, &s.r, &s.iq, &s.mix_a, &s.mix_f, &s.pos, &s.tokp, &s.eng_in, &s.eng_kv, &s.logits, &s.hc_part, &s.attn].iter().map(|b| b.bytes).sum();
+        let got: usize = [&s.h, &s.x, &s.a, &s.qr, &s.q, &s.kv, &s.o, &s.r, &s.iq, &s.mix_a, &s.mix_f, &s.pos, &s.tokp, &s.eng_in, &s.eng_kv, &s.logits, &s.hc_part, &s.attn, &s.samp].iter().map(|b| b.bytes).sum();
         ensure!(got == Self::estimate_bytes(gm.m, rows), "BatchScratch::estimate_bytes ({}) is out of step with what new allocated ({got})", Self::estimate_bytes(gm.m, rows));
         Ok(s)
     }
@@ -346,6 +408,27 @@ impl BatchScratch {
         let off = li * self.rows;
         let host = unsafe { std::slice::from_raw_parts_mut((self.attn_host.host_ptr() as *mut AttnDesc).add(off), self.rows) };
         (host, self.attn.ptr + (off * std::mem::size_of::<AttnDesc>()) as u64)
+    }
+
+    /// The pinned draws of the step (`rows` of them, uploaded to `samp`). One step at a time writes them, and the GPU's read (the async upload)
+    /// is complete when the step returns (its readback is a stream sync).
+    #[allow(clippy::mut_from_ref)]
+    fn draws_stage(&self) -> &mut [SampleDraw] {
+        unsafe { std::slice::from_raw_parts_mut(self.samp_host.host_ptr() as *mut SampleDraw, self.rows) }
+    }
+
+    /// Where `sample_f32_batch`'s picks live: the pinned destination of their copy back, and their device address (after the draws)
+    fn picks_host(&self) -> *mut u8 {
+        unsafe { self.samp_host.host_ptr().add(self.rows * std::mem::size_of::<SampleDraw>()) }
+    }
+
+    fn picks_dev(&self) -> u64 {
+        self.samp.ptr + (self.rows * std::mem::size_of::<SampleDraw>()) as u64
+    }
+
+    /// The last step's picks of its first `b` streams, [b][2] u32 (token, non-finite flag): valid once the step's readback has synced
+    fn picks(&self, b: usize) -> &[u32] {
+        unsafe { std::slice::from_raw_parts(self.picks_host() as *const u32, 2 * b) }
     }
 }
 
@@ -546,7 +629,32 @@ impl GpuModel<'_> {
         active: &[usize],
         tokens: &[u32],
     ) -> Result<Vec<Vec<f32>>> {
-        let r = self.decode_batch_step_inner(scratch, slots, active, tokens);
+        let read = vec![RowRead::Full; active.len()];
+        let rows = self.decode_batch_step_read(scratch, slots, active, tokens, &read)?;
+        Ok(rows.into_iter().map(|r| if let RowOut::Logits(l) = r { l } else { unreachable!("a Full read returns its logits") }).collect())
+    }
+
+    /// `decode_batch_step` reading back what each stream asked for (`read`, one per active stream): a `Greedy` or `Sample` stream's next token is
+    /// chosen on GPU0 right after the head (`sample_f32_batch`) and 8 bytes of it reach the host; a `Full` stream's logits row is downloaded,
+    /// and only its row. The step's layers, adaptive placement and tiering are `decode_batch_step`'s, bit for bit; DSX_GPU_SAMPLE=0 reads every
+    /// stream as `Full`, `greedy` reads a `Sample` stream as `Full`.
+    pub fn decode_batch_step_read(
+        &mut self,
+        scratch: &BatchScratch,
+        slots: &mut [KvSlot],
+        active: &[usize],
+        tokens: &[u32],
+        read: &[RowRead],
+    ) -> Result<Vec<RowOut>> {
+        ensure!(read.len() == active.len(), "decode_batch_step_read: {} reads for {} streams", read.len(), active.len());
+        let read: Vec<RowRead> = read
+            .iter()
+            .map(|&r| match (gpu_sample(), r) {
+                (GpuSample::Off, _) | (GpuSample::Greedy, RowRead::Sample { .. }) => RowRead::Full,
+                (_, r) => r,
+            })
+            .collect();
+        let r = self.decode_batch_step_inner(scratch, slots, active, tokens, &read);
         // GPU1's plan is handed to the aux-enqueue thread: it is joined whichever way the step ended, before anything
         // else (an inline enqueue, another step) uses GPU1's streams
         let joined = self.aux_join();
@@ -561,14 +669,16 @@ impl GpuModel<'_> {
         slots: &mut [KvSlot],
         active: &[usize],
         tokens: &[u32],
-    ) -> Result<Vec<Vec<f32>>> {
+        read: &[RowRead],
+    ) -> Result<Vec<RowOut>> {
         let b = active.len();
         ensure!(b >= 1 && b <= scratch.rows && tokens.len() == b, "decode_batch_step: batch size {b} (tokens {}) outside 1..={} (the scratch's rows)", tokens.len(), scratch.rows);
         pin_issue_thread();
         if b == 1 {
             let si = active[0];
             self.swap_slot(&mut slots[si]);
-            let r = self.step(tokens[0]);
+            // a greedy stream takes argmax_f32's 8 bytes (`step_argmax`); the others the whole logits (`step`)
+            let r = if read[0] == RowRead::Greedy { self.step_argmax(tokens[0]).map(RowOut::Token) } else { self.step(tokens[0]).map(RowOut::Logits) };
             self.swap_slot(&mut slots[si]);
             return Ok(vec![r?]);
         }
@@ -927,9 +1037,17 @@ impl GpuModel<'_> {
         // 5. Batched out_norm + head logits across all B streams (head read ONCE!).
         self.hc_pre_rms_rows(scratch, scratch.mix_f(c.n_layers - 1), &self.out_norm, false, b)?;
         self.gemv_t_b(&self.head, scratch.x.ptr, scratch.logits.ptr, b)?;
+        if read.iter().any(|r| *r != RowRead::Full) {
+            self.enqueue_sample(scratch, read)?;
+        }
         let t_enq = t_step.elapsed();
         // the step's only host sync (it also completes every async copy out of the pinned staging above)
-        let all: Vec<f32> = self.g.download(scratch.logits.ptr, b * c.vocab)?;
+        let out = self.read_rows(scratch, read)?;
+        // sample_f32_batch's second word per stream: any non-finite logit (the single-token step's warning, once)
+        if !self.warned_nan && read.iter().any(|r| *r != RowRead::Full) && scratch.picks(b).chunks(2).any(|p| p[1] != 0) {
+            self.warned_nan = true;
+            eprintln!("warning: non-finite logits in a batched step of {b} streams; the routers fall back to valid experts");
+        }
         // GPU0 is done, so GPU1's plan is fully enqueued; this only collects the aux thread's result
         self.aux_join()?;
         drop(gather);
@@ -971,7 +1089,44 @@ impl GpuModel<'_> {
         if batch_prof() {
             eprintln!("  host: after_pass (expert replacements, tiering) {:.2} ms", t_after.elapsed().as_secs_f64() * 1e3);
         }
-        Ok(all.chunks(c.vocab).map(|r| r.to_vec()).collect())
+        Ok(out)
+    }
+
+    /// Queue the device's reduction of the head's logits after the head: the draws up (`Greedy` and `Full` streams `active = 0`: they get the
+    /// argmax, a `Full` stream's is ignored), `sample_f32_batch` over all `read.len()` rows, and 8 bytes a stream back into the pinned picks.
+    fn enqueue_sample(&self, scratch: &BatchScratch, read: &[RowRead]) -> Result<()> {
+        let (b, vocab) = (read.len(), self.m.cfg.vocab);
+        let draws = if read.iter().any(|r| matches!(r, RowRead::Sample { .. })) {
+            for (d, r) in scratch.draws_stage().iter_mut().zip(read) {
+                *d = match *r {
+                    RowRead::Sample { temperature, uniform } => SampleDraw { temperature, active: 1, uniform },
+                    _ => SampleDraw::default(),
+                };
+            }
+            self.g.htod_ptr(scratch.samp.ptr, scratch.samp_host.host_ptr(), b * std::mem::size_of::<SampleDraw>())?;
+            scratch.samp.ptr
+        } else {
+            0 // every stream is greedy: the kernel reads no draws
+        };
+        self.g.launch(self.k["sample_f32_batch"], (b as u32, 1, 1), 1024, 0, &[Arg::P(scratch.logits.ptr), Arg::I(vocab as i32), Arg::I(vocab as i32), Arg::P(draws), Arg::P(scratch.picks_dev())])?;
+        self.g.dtoh_ptr(scratch.picks_host(), scratch.picks_dev(), b * 8)
+    }
+
+    /// The step's one host sync, then every stream's result: the token `sample_f32_batch` left in the pinned picks, or a `Full` stream's logits row
+    /// (its own download: the streams that asked for a token never copy their logits).
+    fn read_rows(&self, scratch: &BatchScratch, read: &[RowRead]) -> Result<Vec<RowOut>> {
+        let (b, vocab) = (read.len(), self.m.cfg.vocab);
+        self.g.sync()?;
+        let picks = scratch.picks(b);
+        read.iter()
+            .enumerate()
+            .map(|(bi, r)| -> Result<RowOut> {
+                match r {
+                    RowRead::Full => Ok(RowOut::Logits(self.g.download::<f32>(scratch.logits.ptr + (bi * vocab * 4) as u64, vocab)?)),
+                    _ => Ok(RowOut::Token(picks[2 * bi])),
+                }
+            })
+            .collect()
     }
 
     /// `hc_pre` of `b` rows of `scratch.h` with the 4 pre weights at `mix` ([b][24] f32) into `scratch.x`, then `rmsnorm(x, w)` in place: one

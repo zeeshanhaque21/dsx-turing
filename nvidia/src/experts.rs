@@ -697,6 +697,12 @@ impl GpuExperts {
         self.slots.keys().copied()
     }
 
+    /// `residents` with each one's (gate/up type, down type): `adapt_step` walks every resident of the store each token, and `types` is a hash
+    /// lookup per expert
+    pub fn residents_typed(&self) -> impl Iterator<Item = ((usize, usize), (GType, GType))> + '_ {
+        self.slots.iter().map(|(&k, s)| (k, (s.gu, s.dn)))
+    }
+
     /// replacements started and not committed yet
     pub fn pending(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.swap.iter().flat_map(|s| s.pending.iter().map(|p| (p.l, p.e)))
