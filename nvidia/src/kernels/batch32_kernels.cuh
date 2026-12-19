@@ -42,6 +42,38 @@ extern "C" __global__ void kv_norm_rope_store_batch(float *x, const float *w, in
   kv_norm_rope_store_body(x + (size_t)blockIdx.x * n, w, n, eps, freqs, rd, a.pos, (__nv_bfloat16 *)a.win + (size_t)(a.pos % W) * n);
 }
 
+// hc_pre (moff 0) + rmsnorm(y, w) of every row of a batched step in one launch: hc_pre_norm (dsx.cu) per row. Row t = blockIdx.y reads
+// h [t][4][d] and its 4 pre weights at mixes + t * 24, writes y [t][d]; bit-identical to `hc_pre` then `rmsnorm` with 1024 threads
+// (the same per-element expressions, the sum of squares in rmsnorm's thread order). Grid (ceil(d / 1024), rows), block 1024, d <= 8192:
+// every block of a row computes the whole row and writes its own 1024 elements.
+extern "C" __global__ void __launch_bounds__(1024) hc_pre_norm_rows(const float *h, const float *mixes, float *y, const float *w, int d,
+                                                                   float eps, int round) {
+  __shared__ float sh[32];
+  const float *m = mixes + (size_t)blockIdx.y * 24, *ht = h + (size_t)blockIdx.y * 4 * d;
+  y += (size_t)blockIdx.y * d;
+  float yv[8];
+  float s = 0.f;
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    const int i = threadIdx.x + j * 1024;
+    if (i < d) {
+      const float v = bf16r(m[0] * ht[i] + m[1] * ht[d + i] + m[2] * ht[2 * d + i] + m[3] * ht[3 * d + i]);
+      yv[j] = v;
+      s += v * v;
+    }
+  }
+  s = block_sum(s, sh);
+  const float r = rsqrtf(s / d + eps);
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    const int i = threadIdx.x + j * 1024;
+    if (i < d && j == (int)blockIdx.x) {
+      const float v = w[i] * (yv[j] * r);
+      y[i] = round ? bf16r(v) : v;
+    }
+  }
+}
+
 // sparse_attn_tile75 for every stream of a chunk: one query row per stream (T = 1 each), q [nb][H][hd], the window's
 // valid-row table win_idx [nb][win_idx_ld] of stream s at win_idx + s * win_idx_ld (the staging's 256-int rows), the
 // compressed rows and indices from d[s]. Stream s writes its split partials to part + s * part_ld, laid out as the
@@ -87,7 +119,7 @@ sparse_attn_tile75_batch(const float *q, const int *win_idx, int win_idx_ld, int
     __syncthreads();
     {
       float sa = 0.f, sb = 0.f;
-#pragma unroll 4
+#pragma unroll 1  // 4 kept 4 x 16 q registers live on top of acc[16][2]: 100 B of spill at the 80 registers of 3 blocks / SM
       for (int d = 0; d < 256; d += 8) {
         const uint4 rv = *(const uint4 *)&R[rr][hf * 256 + d];
         const __nv_bfloat162 *r2 = (const __nv_bfloat162 *)&rv;
@@ -127,7 +159,7 @@ sparse_attn_tile75_batch(const float *q, const int *win_idx, int win_idx_ld, int
         acc[h][1] *= f;
       }
     }
-#pragma unroll
+#pragma unroll 1  // each head's accumulators still see the rows in order r = 0..15, so the sums are the single-stream kernel's bits
     for (int r = 0; r < AP75_R; r += 4) {
       const float2 x0 = __bfloat1622float2(*(const __nv_bfloat162 *)&R[r][2 * tid]);
       const float2 x1 = __bfloat1622float2(*(const __nv_bfloat162 *)&R[r + 1][2 * tid]);

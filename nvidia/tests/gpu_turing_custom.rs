@@ -1377,3 +1377,168 @@ fn test_q6k_gemm_hmma75_speed_vs_gemv_tiles() {
         }
     }
 }
+
+// =============================================================================================================
+// Wave 7B: the launches the batched decode step merges, and its zero-spill batched attention
+// =============================================================================================================
+
+/// `hc_pre_norm_rows` (batch32_kernels.cuh) is `hc_pre` then `rmsnorm` with 1024 threads, bit for bit: every row count the batched step runs,
+/// three widths (grid.x = 4 / 5 / 7 blocks per row), and both roundings (attention / FFN pre-norm round, the head's out_norm does not).
+#[test]
+fn test_hc_pre_norm_rows_bit_identical_to_hc_pre_then_rmsnorm() {
+    let g = Gpu::new(0).unwrap();
+    let (k_pre, k_rms, k_fused) = (g.kernel("hc_pre").unwrap(), g.kernel("rmsnorm").unwrap(), g.kernel("hc_pre_norm_rows").unwrap());
+    g.bind();
+    let mut rng = Rng(0x07B0_C0DE_5EED_0001);
+    let eps = 1e-6f32;
+    for &d in &[4096usize, 5120, 7168] {
+        for &rows in &[1usize, 3, 4, 8, 17, 32] {
+            let h: Vec<f32> = (0..rows * 4 * d).map(|_| rng.unif() * 4.0).collect();
+            let mixes: Vec<f32> = (0..rows * 24).map(|_| rng.unif()).collect();
+            let w: Vec<f32> = (0..d).map(|_| 0.5 + rng.unif().abs()).collect();
+            let (dh, dm, dw) = (g.upload(&h).unwrap(), g.upload(&mixes).unwrap(), g.upload(&w).unwrap());
+            for round in [1i32, 0] {
+                let want = g.alloc_zeroed(rows * d * 4).unwrap();
+                g.launch(k_pre, (rows as u32, 1, 1), 256, 0, &[Arg::P(dh.ptr), Arg::P(dm.ptr), Arg::I(0), Arg::P(want.ptr), Arg::I(d as i32)]).unwrap();
+                g.launch(
+                    k_rms,
+                    (rows as u32, 1, 1),
+                    1024,
+                    0,
+                    &[Arg::P(want.ptr), Arg::P(dw.ptr), Arg::P(want.ptr), Arg::I(d as i32), Arg::I(d as i32), Arg::I(d as i32), Arg::F(eps), Arg::I(round)],
+                )
+                .unwrap();
+                let got = g.alloc_zeroed(rows * d * 4).unwrap();
+                g.launch(
+                    k_fused,
+                    ((d as u32).div_ceil(1024), rows as u32, 1),
+                    1024,
+                    0,
+                    &[Arg::P(dh.ptr), Arg::P(dm.ptr), Arg::P(got.ptr), Arg::P(dw.ptr), Arg::I(d as i32), Arg::F(eps), Arg::I(round)],
+                )
+                .unwrap();
+                g.sync().unwrap();
+                let (a, b) = (read_vec::<f32>(&g, want.ptr, rows * d), read_vec::<f32>(&g, got.ptr, rows * d));
+                assert!(same_bits(&a, &b), "d {d}, {rows} rows, round {round}: hc_pre_norm_rows differs from hc_pre + rmsnorm");
+            }
+        }
+    }
+    println!("hc_pre_norm_rows: bit-identical to hc_pre + rmsnorm for d 4096 / 5120 / 7168, 1..32 rows, both roundings");
+}
+
+/// `BatchAttn` of batch32_kernels.cuh, what one stream of a batched step needs of its KV slot for a layer (40 bytes, `AttnDesc` of gpumodel/batch.rs)
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BatchAttn {
+    win: u64,
+    comp: u64,
+    comp_idx: u64,
+    k: i32,
+    s: i32,
+    pos: i32,
+    pad: i32,
+}
+
+/// `sparse_attn_tile75_batch` (one launch for 8 streams) writes the split partials of the single-stream `sparse_attn_tile75`, bit for bit, for
+/// streams with different compressed rows and split counts (a stream with fewer splits than the grid's z extent must leave its slots alone);
+/// then times it with the KV of 16 layers cycled (8 streams x up to 640 rows x 1 KB = 5 MB a layer against a 5.5 MB L2), as the decode step
+/// finds it, next to the 8 single-stream launches it replaces. The timing is printed, not asserted: run this test on two builds to A/B a kernel edit.
+#[test]
+fn test_sparse_attn_tile75_batch_bits_and_speed() {
+    let g = Gpu::new(0).unwrap();
+    let (k_one, k_bat) = (g.kernel("sparse_attn_tile75").unwrap(), g.kernel("sparse_attn_tile75_batch").unwrap());
+    g.bind();
+    let _ = g.set_smem_carveout(k_one, 100);
+    let _ = g.set_smem_carveout(k_bat, 100);
+    let (h, hd, w, nb, nl) = (64usize, 512usize, 128usize, 8usize, 16usize);
+    let ks = [512usize, 512, 384, 256, 128, 0, 512, 64]; // compressed rows each stream attends (0: an uncompressed layer)
+    let ss = [8usize, 8, 8, 6, 4, 2, 8, 3]; // its splits, at most ATTN_SPLITS_MAIN = 8
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    let part_one_ld = 8 * h * (hd + 2);
+    let part_ld = part_one_ld;
+    let mut rng = Rng(0x007B_A77E_0000_0042);
+    let q: Vec<f32> = (0..nb * h * hd).map(|_| rng.unif() * 3.0).collect();
+    let wi: Vec<i32> = (0..nb * 256).map(|i| if i % 256 >= w || i % 19 == 0 { -1 } else { (i % 256) as i32 }).collect();
+    let (dq, dwi) = (g.upload(&q).unwrap(), g.upload(&wi).unwrap());
+    let (mut keep, mut host_desc, mut descs) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..nl {
+        let mut d = Vec::new();
+        for s in 0..nb {
+            let win: Vec<bf16> = (0..w * hd).map(|_| bf16::from_f32(rng.unif() * 3.0)).collect();
+            let comp: Vec<bf16> = (0..ks[s].max(1) * hd).map(|_| bf16::from_f32(rng.unif() * 3.0)).collect();
+            let ci: Vec<i32> = (0..ks[s].max(1)).map(|i| if i % 23 == 0 { -1 } else { i as i32 }).collect();
+            let (dw, dc, di) = (g.upload(&win).unwrap(), g.upload(&comp).unwrap(), g.upload(&ci).unwrap());
+            let on = ks[s] > 0;
+            d.push(BatchAttn { win: dw.ptr, comp: if on { dc.ptr } else { 0 }, comp_idx: if on { di.ptr } else { 0 }, k: ks[s] as i32, s: ss[s] as i32, pos: 0, pad: 0 });
+            keep.push((dw, dc, di));
+        }
+        descs.push(g.upload(&d).unwrap());
+        host_desc.push(d);
+    }
+    let part_one = g.alloc_zeroed(nb * part_one_ld * 4).unwrap();
+    let part_bat = g.alloc_zeroed(nb * part_ld * 4).unwrap();
+    let one = |li: usize| -> anyhow::Result<()> {
+        for s in 0..nb {
+            let d = &host_desc[li][s];
+            g.launch(
+                k_one,
+                (1, (h / 16) as u32, ss[s] as u32),
+                256,
+                0,
+                &[
+                    Arg::P(dq.ptr + (s * h * hd * 4) as u64), Arg::P(d.win), Arg::P(dwi.ptr + (s * 256 * 4) as u64), Arg::I(w as i32),
+                    Arg::P(d.comp), Arg::P(d.comp_idx), Arg::I(d.k), Arg::P(part_one.ptr + (s * part_one_ld * 4) as u64), Arg::I(h as i32), Arg::I(hd as i32), Arg::F(scale),
+                ],
+            )?;
+        }
+        Ok(())
+    };
+    let bat = |li: usize| -> anyhow::Result<()> {
+        g.launch(
+            k_bat,
+            (nb as u32, (h / 16) as u32, 8),
+            256,
+            0,
+            &[
+                Arg::P(dq.ptr), Arg::P(dwi.ptr), Arg::I(256), Arg::I(w as i32), Arg::P(part_bat.ptr), Arg::I(part_ld as i32), Arg::P(descs[li].ptr),
+                Arg::I(h as i32), Arg::I(hd as i32), Arg::F(scale),
+            ],
+        )
+    };
+    one(0).unwrap();
+    bat(0).unwrap();
+    g.sync().unwrap();
+    let (a, b) = (read_vec::<f32>(&g, part_one.ptr, nb * part_one_ld), read_vec::<f32>(&g, part_bat.ptr, nb * part_ld));
+    for s in 0..nb {
+        let r = s * part_one_ld..(s + 1) * part_one_ld;
+        assert!(same_bits(&a[r.clone()], &b[r]), "stream {s} (K {}, {} splits): the batched partials differ from the single-stream launch", ks[s], ss[s]);
+    }
+    // Short cold launches leave a 2080 Ti in its idle P-state and read ~30% low: spin 1.5 s of back-to-back launches first, then the median of 3 rounds
+    let t0 = std::time::Instant::now();
+    let mut i = 0usize;
+    while t0.elapsed().as_secs_f64() < 1.5 {
+        for _ in 0..50 {
+            i += 1;
+            bat(i % nl).unwrap();
+        }
+        g.sync().unwrap();
+    }
+    let median = |mut v: [f64; 3]| {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[1]
+    };
+    let (mut i_one, mut i_bat) = (0usize, 0usize);
+    let ms_bat = median([0; 3].map(|_| {
+        time_ms(&g, 320, || {
+            i_bat += 1;
+            bat(i_bat % nl)
+        })
+    }));
+    let ms_one = median([0; 3].map(|_| {
+        time_ms(&g, 160, || {
+            i_one += 1;
+            one(i_one % nl)
+        })
+    }));
+    println!("sparse_attn_tile75_batch, 8 streams, K 0..512, KV of {nl} layers cycled: {:.1} us a launch (8 single-stream launches: {:.1} us); x40 layers = {:.2} ms a step", ms_bat * 1e3, ms_one * 1e3, ms_bat * 40.0);
+}

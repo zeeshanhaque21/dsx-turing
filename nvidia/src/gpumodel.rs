@@ -499,8 +499,12 @@ pub const KERNELS: &[&str] = &[
     "gemv_q8r1_col", "gemv_q6g4_1_col", "gemv_q5g4_1_col", "tp2_publish", "tp2_fetch", "add_inplace_vol",
     "hc_add_post_rows", "argmax_f32",
     "q6k_act_f16_75", "q6k_gemm_hmma75_m16_r64", "q6k_gemm_hmma75_m16_r32", "q6k_gemm_hmma75_m16_r16", "q6k_gemm_hmma75_m32_r64", "q6k_gemm_hmma75_m32_r32", "q6k_gemm_hmma75_m32_r16",
-    "kv_norm_rope_store_batch", "sparse_attn_tile75_batch", "sparse_attn_merge_rf_batch",
+    "kv_norm_rope_store_batch", "sparse_attn_tile75_batch", "sparse_attn_merge_rf_batch", "hc_pre_norm_rows",
 ];
+
+/// The rows the fused Q6 GEMM's f16 copy in `actq` was made from: (x pointer, row stride in floats, row count). `gemv_t_b_act` threads it from one
+/// GEMM to the next over the same x; it is never stored, so a stale key cannot outlive the caller's block.
+type ActRows = Option<(u64, usize, usize)>;
 
 /// bytes of `actq`, the dense GEMVs' activation scratch (the INT8 path's int8 rows in its first 512 KB and f32 scales after them, the fused
 /// Q6 GEMM's f16 rows and f32 scales: `q6k_x16_bytes`)
@@ -2269,10 +2273,22 @@ impl<'m> GpuModel<'m> {
     /// `gemv_t` for the rows of a batched decode step or a verify pass: a Q6-plane matrix runs as one fused f16 tensor-core GEMM when
     /// `gemv_q6k_hmma` takes it, anything else (and every plain B = 1 step, which keeps `gemv_t`) as before
     fn gemv_t_b(&self, w: &DMat, x: u64, y: u64, t: usize) -> Result<()> {
-        if w.q6.is_some() && w.ty != GType::Q5K && self.gemv_q6k_hmma(&w.planes(0).0, w.rows, w.cols, x, w.cols, y, w.rows, t, w.rows, 0)? {
-            return Ok(());
+        self.gemv_t_b_act(w, x, y, t, None).map(|_| ())
+    }
+
+    /// `gemv_t_b` over rows whose f16 copy `actq` may already hold. `act` is the rows (x, row stride, count) the caller's last fused GEMM converted,
+    /// with no write to `x` or `actq` since: the same rows are not converted again (a layer's q_a and kv read one x, its q_b and idx_q_b one qr; the
+    /// conversion is the same bits either way). Returns what `actq` holds afterwards: the rows just converted or reused, None after a GEMV that
+    /// may use `actq` for its own activations (the INT8 path) or whose state the caller cannot know.
+    fn gemv_t_b_act(&self, w: &DMat, x: u64, y: u64, t: usize, act: ActRows) -> Result<ActRows> {
+        if w.q6.is_some() && w.ty != GType::Q5K {
+            let reuse = act == Some((x, w.cols, t));
+            if self.gemv_q6k_hmma_x(&w.planes(0).0, w.rows, w.cols, x, w.cols, y, w.rows, t, w.rows, 0, reuse)? {
+                return Ok(Some((x, w.cols, t)));
+            }
         }
-        self.gemv_t(w, x, y, t)
+        self.gemv_t(w, x, y, t)?;
+        Ok(None)
     }
 
     /// y[t][ldy] = the Q6 planes `p` = [lo, hi, sc, d] (`rows` x `k`) times x[t][ldx] f32, the `t` rows of a batched decode step, as one fused
@@ -2284,7 +2300,13 @@ impl<'m> GpuModel<'m> {
     /// (nrms ~3e-4 per GEMM in host emulation; `test_q6k_gemm_hmma75_accuracy_and_edges` measures it on the GPU).
     #[allow(clippy::too_many_arguments)]
     fn gemv_q6k_hmma(&self, p: &[u64; 4], rows: usize, k: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize, rpg: usize, xgs: usize) -> Result<bool> {
-        let fused = self.gemv_q6k_hmma_launch(p, rows, k, x, ldx, y, ldy, t, rpg, xgs)?;
+        self.gemv_q6k_hmma_x(p, rows, k, x, ldx, y, ldy, t, rpg, xgs, false)
+    }
+
+    /// `gemv_q6k_hmma`; `reuse_act`: `actq` already holds these rows' f16 copy (`gemv_t_b_act`), so `q6k_act_f16_75` is not launched again
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_q6k_hmma_x(&self, p: &[u64; 4], rows: usize, k: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize, rpg: usize, xgs: usize, reuse_act: bool) -> Result<bool> {
+        let fused = self.gemv_q6k_hmma_launch(p, rows, k, x, ldx, y, ldy, t, rpg, xgs, reuse_act)?;
         if self.verify_t > 0 && (self.q6k_min_m..=Q6K_MAX_T).contains(&t) {
             VERIFY_Q6K[!fused as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2292,7 +2314,7 @@ impl<'m> GpuModel<'m> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn gemv_q6k_hmma_launch(&self, p: &[u64; 4], rows: usize, k: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize, rpg: usize, xgs: usize) -> Result<bool> {
+    fn gemv_q6k_hmma_launch(&self, p: &[u64; 4], rows: usize, k: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize, rpg: usize, xgs: usize, reuse_act: bool) -> Result<bool> {
         if t < self.q6k_min_m || t > Q6K_MAX_T || rows == 0 || k % 256 != 0 || ldx % 8 != 0 || xgs % 8 != 0 || t * (2 * ldx + 4) > self.actq.bytes {
             return Ok(false);
         }
@@ -2309,7 +2331,9 @@ impl<'m> GpuModel<'m> {
         };
         let [lo, hi, sc, d] = *p;
         let x16 = self.actq.ptr; // [t][ldx] f16 rows, then the t f32 inverse scales
-        self.g.launch(self.k["q6k_act_f16_75"], (t as u32, 1, 1), 256, 0, &[Arg::P(x), Arg::P(x16), Arg::I(ldx as i32)])?;
+        if !reuse_act {
+            self.g.launch(self.k["q6k_act_f16_75"], (t as u32, 1, 1), 256, 0, &[Arg::P(x), Arg::P(x16), Arg::I(ldx as i32)])?;
+        }
         self.g.launch(
             self.k[kn],
             ((rows as u32).div_ceil(bn as u32), 1, 1),
