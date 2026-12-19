@@ -360,7 +360,8 @@ struct AuxPlan {
 ///
 /// SAFETY of `run`, which `GpuModel::aux_start` upholds: the pointers stay valid, and what they point to stays unchanged,
 /// until `aux_join` returns (`step_inner` joins before it moves `pos`, `seq_base` and `tp2.attn_seq`, `step_core` joins
-/// before anything else touches GPU1, and dropping the model joins first). Nothing else uses GPU1's context, streams or
+/// before anything else touches GPU1, `decode_batch_step` joins before it returns, whichever way it ended, and dropping the
+/// model joins first). Nothing else uses GPU1's context, streams or
 /// `Aux` meanwhile: the main GPU's walk uses `self.g`, `self.aux.len()` and read-only fields of `tp2`.
 struct AuxJob {
     m: *const Model,
@@ -1312,6 +1313,14 @@ impl<'m> GpuModel<'m> {
                 Err(e) => eprintln!("hybrid dense-TP2 init failed ({e:#}); continuing without TP2"),
             }
         }
+        // a batched decode step hands GPU1's whole step to this thread too (`decode_batch_step`), Dense-TP2 or not
+        if gm.aux_enq.is_none() && !gm.aux.is_empty() && gm.worker.is_some() && !std::env::var("DSX_ASYNC_AUX_ENQUEUE").is_ok_and(|v| v == "0") {
+            let cpus: Vec<usize> = crate::cpu::pool::topology().aux.last().copied().into_iter().collect();
+            match crate::cpu::pool::Helper::spawn("aux-enqueue", &cpus) {
+                Ok(e) => gm.aux_enq = Some(e),
+                Err(e) => eprintln!("aux-enqueue thread failed to start ({e:#}); a batched step enqueues GPU1's plan inline"),
+            }
+        }
         if std::env::var_os("DSX_EVPROF").is_some() {
             for _ in 0..c.n_layers * EV_N {
                 gm.ev0.push(gm.g.timed_event()?);
@@ -1461,8 +1470,13 @@ impl<'m> GpuModel<'m> {
     /// filled (GPU1's DMA reads it when its stream reaches the copy) and after `sync_kv_from_gpu0`; `aux_join` before
     /// anything the plan read moves.
     fn aux_start(&mut self) -> Result<()> {
+        self.aux_start_t(1)
+    }
+
+    /// `aux_start` for a pass of `t` tokens (a batched decode step: `t` rows, no Dense-TP2, so no host rows for GPU1's DMA).
+    fn aux_start_t(&mut self, t: usize) -> Result<()> {
         let xch = self.xch.context("aux enqueue needs the exchange")?;
-        let plan = self.aux_plan(1);
+        let plan = self.aux_plan(t);
         let hp = &self.tokp_host.as_slice::<i32>()[..self.m.cfg.window + 2];
         let job = AuxJob {
             m: self.m,

@@ -180,6 +180,13 @@ fn batch_prof() -> bool {
     *P.get_or_init(|| std::env::var("DSX_BATCH_PROF").is_ok_and(|v| v == "1"))
 }
 
+/// DSX_ADAPT_FLUSH=1 (read once): a batched step waits for every in-flight expert replacement before it starts, as it did
+/// before replacements were left to copy during the step (the A/B baseline).
+fn adapt_flush_per_step() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DSX_ADAPT_FLUSH").is_ok_and(|v| v == "1"))
+}
+
 /// DSX_BATCH_ATTN=0 (read once): the per-stream attention launches (`kv_norm_rope_store`, `sparse_attn_tile75`,
 /// `sparse_attn_merge_rf` once per stream and layer) of the step before the batched kernels. Default: one launch of each
 /// per layer (the tile and merge per chunk of `MAXT` streams, the size of the split-partials buffer).
@@ -359,16 +366,56 @@ impl RowGather {
         let th = std::thread::spawn(move || {
             crate::cpu::pool::pin_to_set(&crate::cpu::pool::topology().aux);
             let out = unsafe { std::slice::from_raw_parts_mut(out as *mut f32, len) };
-            for eidx in 0..ms.cfg.engram_layers.len() {
-                let r = Self::layer(ms, &tails, eidx, out);
+            // every Engram layer's row ids first: the pages of all of them are queued for read at once (`prefetch`)
+            let t0 = std::time::Instant::now();
+            let ids: Vec<Vec<Vec<u64>>> = (0..ms.cfg.engram_layers.len()).map(|eidx| tails.iter().map(|t| ms.engram_hashes_for(t, eidx)).collect()).collect();
+            let t_hash = t0.elapsed();
+            Self::prefetch(ms, &ids);
+            let mut t_rows = vec![t_hash, t0.elapsed()];
+            for (eidx, rows) in ids.iter().enumerate() {
+                let r = Self::layer(ms, rows, eidx, out);
+                t_rows.push(t0.elapsed());
                 let failed = r.is_err();
                 let _ = tx.send(r);
                 if failed {
                     return;
                 }
             }
+            if batch_prof() {
+                let f = |i: usize| t_rows[i].as_secs_f64() * 1e3;
+                eprintln!("  gather: ids at {:.2} ms, rows queued at {:.2}, Engram layers done at {}", f(0), f(1), (2..t_rows.len()).map(|i| format!("{:.2}", f(i))).collect::<Vec<_>>().join(" / "));
+            }
         });
         RowGather { done, th: Some(th) }
+    }
+
+    /// Queue the page read of every row of every Engram layer (layer 1's first) before any is copied. The table is a file
+    /// far larger than the page cache holds and a row is a random 264-byte read: copying them one page fault after another
+    /// kept GPU0 idle for ~7 ms at layer 1 of a divergent B = 8 step (2 threads x ~100 us of NVMe latency x ~96 rows).
+    /// Queued together they cost about one device latency. `DSX_ROWGATHER_WILLNEED=0` skips it (A/B).
+    fn prefetch(m: &Model, ids: &[Vec<Vec<u64>>]) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("DSX_ROWGATHER_WILLNEED").map_or(true, |v| v != "0")) {
+            return;
+        }
+        let Some(tabs) = m.engram.as_ref() else { return };
+        let Ok(layers) = (0..ids.len()).map(|e| tabs.layer(e, m.cfg.engram_dim)).collect::<Result<Vec<_>>>() else { return };
+        // distinct (layer, row) in layer order: streams that share n-grams read one row
+        let mut rows: Vec<(usize, u64)> = ids.iter().enumerate().flat_map(|(e, per_stream)| per_stream.iter().flatten().map(move |&r| (e, r))).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let (layers, rows) = (&layers, &rows);
+        let nt = Self::threads();
+        std::thread::scope(|sc| {
+            for w in 0..nt {
+                sc.spawn(move || {
+                    crate::cpu::pool::pin_to_set(&crate::cpu::pool::topology().aux);
+                    for &(e, r) in rows.iter().skip(w).step_by(nt) {
+                        super::prefill::willneed(layers[e].row_bytes(r as usize));
+                    }
+                });
+            }
+        });
     }
 
     /// helper threads per layer: one per helper CPU, between 2 and 4 (`DSX_ROWGATHER_THREADS` overrides). They are pinned
@@ -385,19 +432,19 @@ impl RowGather {
     /// Rows of layer `eidx` for all streams: each is a random 264-byte read from the mmapped table, dealt over `threads()`
     /// plain threads (not rayon: its pool shares cores with the spinning CPU-expert workers; uncached rows are NVMe reads,
     /// so the parallelism is what hides them behind the layers before the first Engram layer)
-    fn layer(m: &Model, tails: &[Vec<i64>], eidx: usize, out: &mut [f32]) -> Result<()> {
+    fn layer(m: &Model, rows: &[Vec<u64>], eidx: usize, out: &mut [f32]) -> Result<()> {
         let c = &m.cfg;
         let Some(tabs) = m.engram.as_ref() else { return Ok(()) };
         let ed = c.engram_dim;
         let row_floats = (c.engram_ngram - 1) * c.engram_heads * ed;
         let tab = tabs.layer(eidx, ed)?;
         let tab = &tab;
-        let base = eidx * tails.len() * row_floats;
+        let base = eidx * rows.len() * row_floats;
         let nt = Self::threads();
         let mut groups: Vec<Vec<(usize, &mut [f32])>> = (0..nt).map(|_| vec![]).collect();
         let mut i = 0;
-        for (tail, dst) in tails.iter().zip(out[base..base + tails.len() * row_floats].chunks_mut(row_floats)) {
-            for (&rid, o) in m.engram_hashes_for(tail, eidx).iter().zip(dst.chunks_mut(ed)) {
+        for (ids, dst) in rows.iter().zip(out[base..base + rows.len() * row_floats].chunks_mut(row_floats)) {
+            for (&rid, o) in ids.iter().zip(dst.chunks_mut(ed)) {
                 groups[i % nt].push((rid as usize, o));
                 i += 1;
             }
@@ -499,6 +546,22 @@ impl GpuModel<'_> {
         active: &[usize],
         tokens: &[u32],
     ) -> Result<Vec<Vec<f32>>> {
+        let r = self.decode_batch_step_inner(scratch, slots, active, tokens);
+        // GPU1's plan is handed to the aux-enqueue thread: it is joined whichever way the step ended, before anything
+        // else (an inline enqueue, another step) uses GPU1's streams
+        let joined = self.aux_join();
+        let out = r?;
+        joined?;
+        Ok(out)
+    }
+
+    fn decode_batch_step_inner(
+        &mut self,
+        scratch: &BatchScratch,
+        slots: &mut [KvSlot],
+        active: &[usize],
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
         let b = active.len();
         ensure!(b >= 1 && b <= scratch.rows && tokens.len() == b, "decode_batch_step: batch size {b} (tokens {}) outside 1..={} (the scratch's rows)", tokens.len(), scratch.rows);
         pin_issue_thread();
@@ -513,7 +576,18 @@ impl GpuModel<'_> {
         ensure!(self.worker.is_some() && !self.skip_experts, "decode_batch_step requires the CPU/aux handoff worker");
         let (t_step, cpu0) = (std::time::Instant::now(), self.cpu_stats());
         let pcie0 = self.worker.as_ref().and_then(|w| w.pcie_stats());
-        self.adapt_flush()?;
+        // Replacements the last step started (up to DSX_ADAPT) keep copying and repacking on the side stream while this step
+        // computes: only the finished ones are committed here. `adapt_flush` waited for every one (~0.8 ms an expert, ~7 ms of
+        // GPU0 idle at the start of every step with DSX_ADAPT=8). A replacement's victim left its table when it started and
+        // its new expert enters only at its commit, so no kernel reads a slot a copy is writing, and the CPU computes both
+        // until then: the order `step` has always had (a replacement started after token t commits after token t + 1).
+        // DSX_ADAPT_FLUSH=1 waits for them all as before (A/B).
+        if adapt_flush_per_step() {
+            self.adapt_flush()?;
+        } else {
+            self.adapt_commit()?;
+        }
+        let t_commit = t_step.elapsed();
         self.mark_tp2_kv_dirty();
         let m = self.m;
         let c = &m.cfg;
@@ -524,18 +598,30 @@ impl GpuModel<'_> {
             ensure!(slots[si].pos + 1 <= self.max_ctx, "slot {si} context full");
         }
 
-        // 1. Embeddings, initial pre-mix, Engram history, per-slot positions & window index tables: staged in pinned memory
-        // and uploaded asynchronously.
-        let st = scratch.stage();
-        st.pre[..b * 24].fill(0.0);
-        st.tokp[..b * 256].fill(-1);
-        let mut e = vec![0f32; d];
+        // 1. Each stream's Engram history and the rows its newest n-grams name, gathered by a helper thread from here on
+        // (it reads the table's cold pages, ~7 ms with nothing else to do; layer 1 is the first to need them), and the
+        // embedding rows of the tokens (cold file pages too) queued for read.
         let mut tails: Vec<Vec<i64>> = Vec::with_capacity(b);
-        for (bi, (&si, &tk)) in active.iter().zip(tokens.iter()).enumerate() {
+        for (&si, &tk) in active.iter().zip(tokens.iter()) {
             let sl = &mut slots[si];
             sl.engram_hist.push(c.engram_token_map[tk as usize] as i64);
             // `engram_hashes_for` reads the newest `engram_ngram` entries only
             tails.push(sl.engram_hist[sl.engram_hist.len().saturating_sub(c.engram_ngram)..].to_vec());
+        }
+        let gather = (m.engram.is_some() && !c.engram_layers.is_empty())
+            .then(|| RowGather::spawn(m, tails, scratch.eng_host.host_ptr() as usize, scratch.eng_host.bytes / 4));
+        for &tk in tokens {
+            super::prefill::willneed(m.embed.row(tk as usize));
+        }
+
+        // 2. Embeddings, initial pre-mix, per-slot positions & window index tables: staged in pinned memory and uploaded
+        // asynchronously.
+        let st = scratch.stage();
+        st.pre[..b * 24].fill(0.0);
+        st.tokp[..b * 256].fill(-1);
+        let mut e = vec![0f32; d];
+        for (bi, (&si, &tk)) in active.iter().zip(tokens.iter()).enumerate() {
+            let sl = &mut slots[si];
             m.embed.dequant(tk as usize, &mut e);
             for k in 0..hc {
                 st.h[(bi * hc + k) * d..(bi * hc + k + 1) * d].copy_from_slice(&e);
@@ -556,16 +642,21 @@ impl GpuModel<'_> {
         self.g.htod(scratch.pos.ptr, &st.pos[..b])?;
         self.g.htod(scratch.tokp.ptr, &st.tokp[..b * 256])?;
 
-        // Engram rows of every stream and Engram layer, gathered while layer 0 runs
-        let gather = (m.engram.is_some() && !c.engram_layers.is_empty())
-            .then(|| RowGather::spawn(m, tails, scratch.eng_host.host_ptr() as usize, scratch.eng_host.bytes / 4));
         let eng_row = (c.engram_ngram - 1) * c.engram_heads * c.engram_dim;
+        let t_stage = t_step.elapsed();
 
-        // 2. Enqueue GPU1's batched expert pass for all 40 layers (T = b).
-        self.enqueue_aux(b)?;
+        // 3. GPU1's batched expert pass for all 40 layers (T = b): enqueued by the aux-enqueue thread when there is one, so
+        // GPU0's first layer does not wait for ~300 launches of another GPU (they take ~2 ms); GPU0's flag waits are
+        // device-side, so the order the two threads run in does not matter.
+        if self.aux_enq.is_some() {
+            self.aux_start_t(b)?;
+        } else {
+            self.enqueue_aux(b)?;
+        }
         self.g.bind();
+        let t_aux = t_step.elapsed();
 
-        // 3. Walk all 40 layers with batched dense GEMMs + per-slot KV/attention + batched MoE.
+        // 4. Walk all 40 layers with batched dense GEMMs + per-slot KV/attention + batched MoE.
         let gsz = nh * hd / c.o_groups;
         let oa_rows = c.o_groups * c.o_lora;
         let scale = 1.0 / (hd as f32).sqrt();
@@ -573,6 +664,8 @@ impl GpuModel<'_> {
         // the batched attention kernels are the 16-head tile75 kernel's, so they need the same head dim as `tile_k` above
         let batched = batch_attn() && self.attn_tile75 && hd == 512 && nh % 16 == 0;
         let dump = std::env::var_os("DSX_DUMP").is_some() && active.iter().any(|&si| slots[si].pos < 4);
+        // time the host spent waiting for the Engram gather (the enqueue of every layer after it waits too): DSX_BATCH_PROF
+        let mut eng_wait = std::time::Duration::ZERO;
 
         for li in 0..c.n_layers {
             self.cur_visit = li;
@@ -585,7 +678,9 @@ impl GpuModel<'_> {
 
             // 3a. Batched Engram (if present on this layer): its rows were staged by the helper thread; copy in stream order.
             if let (Some(eidx), Some(g)) = (c.engram_layers.iter().position(|&x| x == li), gather.as_ref()) {
+                let t_wait = std::time::Instant::now();
                 g.wait()?;
+                eng_wait += t_wait.elapsed();
                 let rows = &scratch.eng_host.as_slice::<f32>()[eidx * b * eng_row..(eidx + 1) * b * eng_row];
                 self.g.htod(scratch.eng_in.ptr, rows)?;
                 let l = &self.layers[li];
@@ -829,11 +924,14 @@ impl GpuModel<'_> {
         }
         (self.cur_visit, self.cur_pass, self.cur_lora) = (0, 0, None);
 
-        // 4. Batched out_norm + head logits across all B streams (head read ONCE!).
+        // 5. Batched out_norm + head logits across all B streams (head read ONCE!).
         self.hc_pre_rms_rows(scratch, scratch.mix_f(c.n_layers - 1), &self.out_norm, false, b)?;
         self.gemv_t_b(&self.head, scratch.x.ptr, scratch.logits.ptr, b)?;
+        let t_enq = t_step.elapsed();
         // the step's only host sync (it also completes every async copy out of the pinned staging above)
         let all: Vec<f32> = self.g.download(scratch.logits.ptr, b * c.vocab)?;
+        // GPU0 is done, so GPU1's plan is fully enqueued; this only collects the aux thread's result
+        self.aux_join()?;
         drop(gather);
         if batch_prof() {
             let (ms, cs) = (t_step.elapsed().as_secs_f64() * 1e3, self.cpu_stats().since(&cpu0));
@@ -847,6 +945,17 @@ impl GpuModel<'_> {
                 cs.unique,
                 crate::handoff::defer().map_or("off".to_string(), |r| r.to_string())
             );
+            let f = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+            eprintln!(
+                "  host: layer 0 launched at {:.2} ms (commit {:.2}, stage {:.2}, aux enqueue {:.2}), Engram rows waited {:.2} ms, last launch at {:.1} ms, logits back at {:.1} ms",
+                f(t_aux),
+                f(t_commit),
+                f(t_stage - t_commit),
+                f(t_aux - t_stage),
+                f(eng_wait),
+                f(t_enq),
+                ms
+            );
             if let (Some(a), Some(b)) = (pcie0, self.worker.as_ref().and_then(|w| w.pcie_stats())) {
                 let s = b.since(&a);
                 eprintln!("  PCIe offloaded experts {} ({} picks over {} layers, {} lane results recomputed by the CPU), CPU waited {:.1} ms for the lanes", s.experts, s.picks, s.layers, s.fallbacks, s.wait_ns as f64 * 1e-6);
@@ -857,7 +966,11 @@ impl GpuModel<'_> {
             slots[si].pos += 1;
         }
         self.seq_base += self.n_visits() as u32;
+        let t_after = std::time::Instant::now();
         self.after_pass(b)?;
+        if batch_prof() {
+            eprintln!("  host: after_pass (expert replacements, tiering) {:.2} ms", t_after.elapsed().as_secs_f64() * 1e3);
+        }
         Ok(all.chunks(c.vocab).map(|r| r.to_vec()).collect())
     }
 

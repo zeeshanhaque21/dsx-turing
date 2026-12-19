@@ -1878,7 +1878,7 @@ fn gather_cpus() -> &'static [usize] {
 }
 
 /// Ask the kernel to read the pages of `row` ahead (madvise WILLNEED: queued, not waited for)
-fn willneed(row: &[u8]) {
+pub(crate) fn willneed(row: &[u8]) {
     const PAGE: usize = 4096;
     let a = row.as_ptr() as usize & !(PAGE - 1);
     let e = (row.as_ptr() as usize + row.len()).div_ceil(PAGE) * PAGE;
