@@ -162,7 +162,7 @@ fn gemv_name(t: GType) -> Result<&'static str> {
 /// Dynamic shared memory the fast kernels need for `t`'s codebook tables (expert_fast.cuh iq_tab), bytes.
 pub fn tile_smem(t: GType) -> u32 {
     4 * match t {
-        GType::Iq1S => 0, // its grid is read through L1
+        GType::Iq1S => 2048, // iq1s_grid4 (8 KB), copied per block (tile_iq1s)
         GType::Iq2S => 2048 + 256,
         GType::Iq2Xs => 1024 + 256,
         GType::Iq2Xxs => 512 + 256,

@@ -486,15 +486,56 @@ __device__ __forceinline__ void tile_iq2(const uint8_t *const (&m)[NM], int rows
   }
 }
 
+// iq1s:begin
 // IQ1_S: x-block = 1 block, one k32 mma per 32-block. A weight is d (2s + 1) (g + delta), g in {-1, 0, 1}, delta =
 // +-1/8: the A bytes are 8 g + 8 delta (exact int8, -9..9): 8 g (bytes -8 / 0 / 8) from the grid, plus or minus 1
 // per byte (the -1 case biased by 0x80 so no byte borrows); integer scale 2 s + 1 per 32-block, d / 8 per block.
+//
+// The grid (iq1s_grid4: g + 1 nibbles, 8 KB) is copied into shared memory once per block (`fill`, as the IQ2 tiles do).
+// Through L1 a warp's gather costs one wavefront per distinct 128-byte line: about 14 of the table's 64 for the 16
+// distinct entries of 32 lanes (uniform random indices), 64 gathers per x-block and matrix pair, about 900 of the ~1100 L1
+// wavefronts of that unit. ncu measured the L1-gather kernel at 117-147 GB/s of weights (616 GB/s peak), load-issue bound;
+// the count explains it (the gather was not profiled apart). From shared memory the same gather is about 2.4 bank wavefronts.
+//
+// A lane's table word is addressed in bytes straight from the packed fields (no 4 * index multiply): the qs byte of its
+// group and the 3 high bits from qh are rotated to bits 2..9 and 10..12 of the offset. Layout per 32-block ib of a
+// repacked block: qs bytes 4 ib .. 4 ib + 3 (groups 0..3), qh u16 ib (3 high bits per group at 3 l, scale s at 12..14,
+// delta sign at 15); two qh u16 share a word.
+__device__ __forceinline__ void iq1s_fill() {
+  if (ABL & 16) return;
+  // 32-bit loads and stores: iq1s_grid4 is only declared 4-byte aligned, so a uint4 copy would rest on where the linker put it
+  constexpr int NT = 32 * KS, B = 8;  // 2048 words, B loads in flight per thread (few live registers: this runs with the call's state live)
+#pragma unroll
+  for (int i0 = 0; i0 < 2048; i0 += B * NT) {
+    unsigned v[B];
+#pragma unroll
+    for (int u = 0; u < B; u++) {
+      const int i = i0 + (int)threadIdx.x + u * NT;
+      v[u] = i < 2048 ? __ldg(iq1s_grid4 + i) : 0u;
+    }
+#pragma unroll
+    for (int u = 0; u < B; u++) {
+      const int i = i0 + (int)threadIdx.x + u * NT;
+      if (i < 2048) iq_tab[i] = v[u];
+    }
+  }
+}
+
 template <int NM, bool DP>
 __device__ __forceinline__ void tile_iq1s(const uint8_t *const (&m)[NM], int rows, int k, int ra, int rb, const XQ &x,
-                                          const Lane &L, float (&acc)[NM][4]) {
+                                          const Lane &L, float (&acc)[NM][4], bool fill) {
+  if (fill) {
+    iq1s_fill();
+    __syncthreads();
+  }
   const int nb = k >> 8;
   const size_t pd = (size_t)rows * nb * 48;
-  const int hf = L.q & 1, l0 = L.q >> 1, l1 = 2 + (L.q >> 1);
+  // lane q: groups l0 = q >> 1 and l1 = 2 + (q >> 1) of every 32-block, nibble half q & 1 of their 8 weights
+  const int l0 = L.q >> 1, l1 = 2 + (L.q >> 1);
+  const int rs0 = (2 - 8 * l0) & 31, rs1 = (2 - 8 * l1) & 31;  // rotate left: qs byte l -> bits 2..9
+  const int rh0 = 10 - 3 * l0, rh1 = 10 - 3 * l1;              // rotate left: qh bits 3 l .. 3 l + 2 -> bits 10..12 (+ 16: high u16)
+  const int rn = (3 - 4 * (L.q & 1)) & 31;                     // rotate left: nibble half -> bits 3..6 of every byte
+  const uint8_t *tab = (const uint8_t *)iq_tab;
   for (int xb = L.k0; xb < nb; xb += KS) {
     int4 X[4];
     float dx0, dx1;
@@ -514,19 +555,20 @@ __device__ __forceinline__ void tile_iq1s(const uint8_t *const (&m)[NM], int row
       int is[4] = {0, 0, 0, 0};
 #pragma unroll
       for (int ib = 0; ib < 8; ib++) {
-        unsigned qa = (unsigned)comp4(ib < 4 ? A0 : A1, ib & 3), qb = (unsigned)comp4(ib < 4 ? B0 : B1, ib & 3);
-        unsigned ha = ((unsigned)comp4(A2, ib >> 1) >> (16 * (ib & 1))) & 0xffff, hb = ((unsigned)comp4(B2, ib >> 1) >> (16 * (ib & 1))) & 0xffff;
-        auto dec = [&](unsigned qs, unsigned qh, int l) {
-          // grid half as g + 1 nibbles through L1 (8 KB, no shared copy: filling one per block cost as much as the
-          // weights); 8 (g + 1) + 0x80 - 7 (or - 9) stays in its byte, ^ 0x80 makes it the signed 8 g + 1 (or - 1)
-          unsigned gi = ((qs >> (8 * l)) & 255) | ((qh >> (3 * l)) & 7) << 8;
-          unsigned n = ((ABL & 1) ? gi * 0x01010101u : __ldg(iq1s_grid4 + gi) >> (4 * hf)) & 0x0f0f0f0fu;
-          return ((n << 3) + ((qh & 0x8000) ? 0x77777777u : 0x79797979u)) ^ 0x80808080u;
+        const unsigned qa = (unsigned)comp4(ib < 4 ? A0 : A1, ib & 3), qb = (unsigned)comp4(ib < 4 ? B0 : B1, ib & 3);
+        const unsigned wa = (unsigned)comp4(A2, ib >> 1), wb = (unsigned)comp4(B2, ib >> 1);  // qh of 32-blocks ib & ~1 (low u16), ib | 1
+        const int hs = 16 * (ib & 1);
+        // 8 (g + 1) + 0x80 - 7 (or - 9) stays in its byte, ^ 0x80 makes it the signed 8 g + 1 (or - 1)
+        const unsigned Ca = (wa & (0x8000u << hs)) ? 0x77777777u : 0x79797979u, Cb = (wb & (0x8000u << hs)) ? 0x77777777u : 0x79797979u;
+        auto dec = [&](unsigned qs, unsigned qw, int rs, int rh, unsigned C) {
+          const unsigned off = (__funnelshift_l(qs, qs, rs) & 0x3fcu) | (__funnelshift_l(qw, qw, rh + hs) & 0x1c00u);
+          const unsigned t = (ABL & 1) ? (off >> 2) * 0x01010101u : *(const unsigned *)(tab + off);
+          return ((__funnelshift_l(t, t, rn) & 0x78787878u) + C) ^ 0x80808080u;
         };
         int c[4] = {0, 0, 0, 0};
-        mma32t<DP>(c, dec(qa, ha, l0), dec(qb, hb, l0), dec(qa, ha, l1), dec(qb, hb, l1), (ib & 1) ? X[ib >> 1].z : X[ib >> 1].x,
-                   (ib & 1) ? X[ib >> 1].w : X[ib >> 1].y);
-        int la = 2 * (int)((ha >> 12) & 7) + 1, lb = 2 * (int)((hb >> 12) & 7) + 1;
+        mma32t<DP>(c, dec(qa, wa, rs0, rh0, Ca), dec(qb, wb, rs0, rh0, Cb), dec(qa, wa, rs1, rh1, Ca), dec(qb, wb, rs1, rh1, Cb),
+                   (ib & 1) ? X[ib >> 1].z : X[ib >> 1].x, (ib & 1) ? X[ib >> 1].w : X[ib >> 1].y);
+        const int la = 2 * (int)((wa >> (12 + hs)) & 7) + 1, lb = 2 * (int)((wb >> (12 + hs)) & 7) + 1;
         is[0] += la * c[0];
         is[1] += la * c[1];
         is[2] += lb * c[2];
@@ -539,6 +581,7 @@ __device__ __forceinline__ void tile_iq1s(const uint8_t *const (&m)[NM], int row
     }
   }
 }
+// iq1s:end
 
 // IQ2_XS / IQ2_S: x-block = 1 block; a scale per 16 weights, so one k16 mma per 16 (sub-block s of 32-block ib = groups
 // 2s, 2s + 1; lane q's bytes are group 2s + (q >> 1), half q & 1). Magnitudes 8 / 25 / 43 from a shared grid table,
@@ -680,6 +723,9 @@ __device__ __forceinline__ void tile_native(const uint8_t *const (&m)[NM], int r
 template <int NM, bool DP = false>
 __device__ __forceinline__ void tile_dot(int ty, const uint8_t *const (&m)[NM], int rows, int k, int ra, int rb,
                                          const XQ &x, const Lane &L, float (&acc)[NM][4], bool fill = true) {
+#ifdef TILE_ONLY  // ptxas / SASS of one format (build with DSX_KDEFS=-DTILE_ONLY=2019): the dispatch folds to it; other formats' results are wrong
+  ty = TILE_ONLY;
+#endif
   if (ty == RP_Q2K) tile_native<false, NM, DP>(m, rows, k, ra, rb, x, L, acc);
   else if (ty == RP_IQ3XXS) tile_native<true, NM, DP>(m, rows, k, ra, rb, x, L, acc);
   else if (ty == RP_Q2) tile_q2<NM, DP>(m, rows, k, ra, rb, x, L, acc);
@@ -687,7 +733,7 @@ __device__ __forceinline__ void tile_dot(int ty, const uint8_t *const (&m)[NM], 
   else if (ty == RP_Q3) tile_q3<NM, DP>(m, rows, k, ra, rb, x, L, acc);
   else if (ty == RP_Q8) tile_q8<NM, DP>(m, rows, k, ra, rb, x, L, acc);
   else if (ty == RP_IQ2) tile_iq2<NM, DP>(m, rows, k, ra, rb, x, L, acc, fill);
-  else if (ty == RP_IQ1S) tile_iq1s<NM, DP>(m, rows, k, ra, rb, x, L, acc);
+  else if (ty == RP_IQ1S) tile_iq1s<NM, DP>(m, rows, k, ra, rb, x, L, acc, fill);
   else if (ty == RP_IQ2XS) tile_iq2xs<NM, DP, false>(m, rows, k, ra, rb, x, L, acc, fill);
   else if (ty == RP_IQ2S) tile_iq2xs<NM, DP, true>(m, rows, k, ra, rb, x, L, acc, fill);
 }
