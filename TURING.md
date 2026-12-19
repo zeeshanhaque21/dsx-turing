@@ -222,6 +222,48 @@ After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with
   Median decode step at B = 8 76.4 ms from 16 steps (the Wave 6B tree measured 77.1 and 78.3 ms, so 0.9 to 2.4% less, one run), median per-stream decode 11.6 tok/s (8.7 to 13.3), median time to first token 2.5 s (p95 4.7 s).
   Aggregate 56.8 tok/s with prefill and tail, over 667 tokens because some answers stopped before 128, so it does not compare with the Wave 6B rows.
 
+### Wave 7 (7A + 7B): the IQ1_S decode tile and the B = 8 step on Maya-XS (`--parallel 8`)
+
+- Wave 7A takes the lead the Wave 6B profile left open, the IQ1_S fast MoE kernels (`moe_gu_fast`, `moe_down_fast` and their `32` variants for B = 16 and 32).
+  Their tile looked up the 8 KB `iq1s_grid4` table with 64 scattered 32-bit `__ldg` gathers per x-block and matrix pair, so the loads went through L1.
+  The table is now copied once per block into shared memory and the gathers are shared-memory reads.
+  The repacked layout is untouched, so the VRAM change is 0 B, and every output is bit-identical to the previous tile.
+- Isolated on an RTX 2080 Ti (`sm_75`, `nvcc 13.5`), `test_iq1s_moe_fast_speed_and_parity`, `9cb6494` against Wave 7A (`31a5e41`), time per call and the bytes of weights read per second:
+
+| kernel | `9cb6494` | Wave 7A |
+|---|---|---|
+| `moe_gu_fast`, B = 1 / 4 / 8 | 211 / 454 / 523 us (131 / 142 / 141 GB/s) | 126.5 / 261 / 298.5 us (219 / 247 / 247 GB/s) |
+| `moe_down_fast`, B = 1 / 4 / 8 | 115.6 / 253 / 295 us (120 / 127 / 125 GB/s) | 74.3 / 153 / 182 us (186 / 210 / 203 GB/s) |
+| `moe_gu_fast32`, B = 16 / 32 | 1030 / 1588 us (72 / 46 GB/s) | 558 / 946 us (132 / 78 GB/s) |
+| `moe_down_fast32`, B = 16 / 32 | 603 / 903 us (61 / 41 GB/s) | 404 / 613 us (91 / 60 GB/s) |
+
+  The throughput of `moe_gu_fast` and `moe_gu_fast32` is up 67 to 85%, and that of `moe_down_fast` and `moe_down_fast32` 47 to 65%.
+- Wave 7B cuts launches at B = 8.
+  `hc_pre_norm_rows` runs `hc_pre` and the following `rmsnorm` of every row in one launch (bit-identical to the pair, for rows up to 8192 wide), and the f16 copy of an activation that two fused Q6 GEMMs read (q_a and kv on x, q_b and idx_q_b on qr) is converted once.
+  GPU0 launches per step fell from 2,337 to 2,208, 129 fewer (`nsys` over a 48-step B = 8 divergent run).
+  `DSX_BATCH_FUSE=0` keeps the merged launches apart for an exact A/B, and `DSX_BATCH_FUSE=1` is the default.
+- `sparse_attn_tile75_batch` spilled 100 B at 80 registers and 3 blocks per SM; with `#pragma unroll 1` on its two row loops the spill is 8 B at the same 80 registers and 3 blocks per SM.
+  Isolated at B = 8 over 16 cycled KV layers: 127.9 to 122.5 us (-4.2%).
+  A variant with no spill at 2 blocks per SM was rejected at 135.3 us.
+  In the `nsys` run the kernel's time per step fell from 4.50 to 3.93 ms; that is the kernel's share of the step, not the step.
+- Counterbalanced on Maya-XS (`IQ1_S`, 8 KV slots, `DSX_IQ1S_REPACK=auto`, `DSX_PCIE_OFFLOAD=0`, the tier restored before and after every leg, DRAM at 50 GB/s or more before every leg), aggregate tok/s:
+
+| | `9cb6494` | 7A | 7A + 7B | 7A + 7B against `9cb6494` |
+|---|---|---|---|---|
+| B = 1 | 31.0 | 32.5 | 32.5 | +4.8% |
+| B = 4 divergent | 58.9 | 64.5 | 64.9 | +10.2% |
+| B = 8 one prompt on every stream (`DSX_BENCH_SAME=1`) | 133.8 | 138.5 | 139.0 | +3.9% |
+| `dsx-server --parallel 8`, 8 concurrent coding requests, `max_tokens` 128, 8 of 8 HTTP 200 | 56.3 | 59.2 | 59.2 | +5.2% |
+| B = 8 divergent | 88.7 | 87.4 | 85.5 | not resolved |
+
+- Wave 7A carries the end-to-end gain.
+  Wave 7B on top of 7A is equal within noise at B = 1, B = 4 and `--parallel 8` (32.5 against 32.5, 64.9 against 64.5, 59.2 against 59.2), and at B = 8 with one prompt on every stream it is 139.0 (4 legs) against 138.5 (2 legs), with `DSX_BATCH_FUSE=0` at 137.6.
+  What 7B adds that was measured is the 129 launches and the attention kernel time above, not a wall-clock gain.
+- B = 8 divergent did not improve and is not resolved.
+  The three trees read 88.7, 87.4 and 85.5 tok/s, inside a run to run spread of 6 to 10 tok/s, and the sign flipped between legs.
+  A profile of the post-7A tree (`nsys`) explains why the GPU gain does not show there: `moe_gu_fast` plus `moe_down_fast` fell from 18.9 to about 10.8 ms per step, so the step is now bounded by the CPU pool (busy 65.4 ms per step) and by idle gaps on GPU0 (35.84 ms per step).
+- Status, on 2x RTX 2080 Ti: `cargo test -p dsx --lib` 184 of 184, `gpu_expert_fast` 7 of 7, `gpu_turing_custom` 12 of 12, `gpu_pcie_offload` 6 of 6.
+
 ### Zero-VRAM suffix speculation (`DSX_SERVER_SUFFIX_SPEC=1`)
 
 `core/src/suffix/` holds an online suffix automaton, tool-result "shadow" views and a drafter with a source ladder.
