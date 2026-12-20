@@ -1123,12 +1123,26 @@ pub fn place(m: &Model, rank: Option<&[(usize, usize)]>, caps: &[usize], group: 
         x.gate.bytes().len() + x.up.bytes().len() + x.down.bytes().len()
     };
     let mut out = vec![vec![]; caps.len()];
-    for ((l, e), st) in order.iter().zip(assign(order.iter().map(|&(l, e)| size(l, e)), caps, group)) {
+    let hot = std::env::var("DSX_GPU1_HOT").is_ok_and(|v| v == "1");
+    if hot && caps.len() > 1 {
+        eprintln!("place: DSX_GPU1_HOT=1, the aux GPUs take the hottest experts before the main GPU");
+    }
+    let group = hot_aux_groups(group, hot);
+    for ((l, e), st) in order.iter().zip(assign(order.iter().map(|&(l, e)| size(l, e)), caps, &group)) {
         if let Some(i) = st {
             out[i].push((*l, *e));
         }
     }
     out
+}
+
+/// `DSX_GPU1_HOT=1`: the aux GPUs (stores 1..) fill with the hottest experts before the main GPU (store 0) takes any, whatever
+/// the stores' groups. Without it the adaptive stores (the main GPU and fast-linked aux GPUs) share a group and split the
+/// ranking in proportion to their room, so the main GPU, whose stream also runs attention, the dense layers and the shared
+/// expert, holds about its share of the hottest ones; a static aux store is in the first group already. A start-up order
+/// only: adaptive stores swap their coldest residents for the hottest CPU experts as the server runs (`adapt_step`).
+fn hot_aux_groups(group: &[u8], hot: bool) -> Vec<u8> {
+    if hot { (0..group.len()).map(|i| (i == 0) as u8).collect() } else { group.to_vec() }
 }
 
 /// place's fill rule on sizes: the store each item goes to (None = no room anywhere)
@@ -1153,6 +1167,21 @@ mod place_tests {
         // two static aux stores of 2 and one adaptive main store of 3; 8 unit experts, the last one has no room
         let o = super::assign([1usize; 8].into_iter(), &[2, 2, 3], &[0, 0, 1]);
         assert_eq!(o, vec![Some(0), Some(1), Some(0), Some(1), Some(2), Some(2), Some(2), None]);
+    }
+
+    #[test]
+    fn gpu1_hot_fills_the_aux_stores_before_the_main_one() {
+        // a main store of 3 and two aux stores of 2, all adaptive (one group): the ranking is split by fill, main first
+        let (caps, group) = ([3usize, 2, 2], [1u8, 1, 1]);
+        let split = |hot| super::assign([1usize; 8].into_iter(), &caps, &super::hot_aux_groups(&group, hot));
+        assert_eq!(split(false), vec![Some(0), Some(1), Some(2), Some(0), Some(1), Some(2), Some(0), None]);
+        // GPU1_HOT: the four hottest fill the aux stores (balanced between them), the main store takes the next three
+        assert_eq!(split(true), vec![Some(1), Some(2), Some(1), Some(2), Some(0), Some(0), Some(0), None]);
+        // a static aux store was in the first group already: the knob changes nothing there
+        let stat = |hot| super::assign([1usize; 8].into_iter(), &caps, &super::hot_aux_groups(&[1, 0, 0], hot));
+        assert_eq!(stat(false), stat(true));
+        // one store: nothing to reorder
+        assert_eq!(super::hot_aux_groups(&[1], true), vec![1]);
     }
 
     #[test]
