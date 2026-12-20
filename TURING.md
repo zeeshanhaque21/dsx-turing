@@ -442,6 +442,90 @@ After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with
 - Status, on 2x RTX 2080 Ti: `cargo test -p dsx --lib --features cuda` 193 of 193 (186, plus 7 for the packed pass's tables and the burst plan), `dsx-core` 95 of 95, `gpu_batch_sample` 2 of 2 (the `readback_latency` probe is `#[ignore]`), `gpu_turing_custom` 13 of 13, `gpu_expert_fast` 7 of 7, `gpu_pcie_offload` 6 of 6, `gpu_packed_prefill` 1 of 1 (6 scenarios).
   Plain `cargo test -p dsx --lib` without `--features cuda` runs 141 and skips `keep_best_tests`.
 
+### Wave 10 (10A + 10B): fewer launches in a B >= 4 step, a repack that yields to decode, finer CPU work units on Maya-XS (`--parallel 8`)
+
+- Wave 10A launches fewer kernels in a batched decode step and keeps the expert replacement from stalling it.
+  `DSX_WAVE10_FUSE` (on by default, `=0` restores the separate launches) applies at B >= 4 with Q6 planes, in `kernels/wave10a_kernels.cuh`.
+  `hc_part_fin` is `hc_part`, `hc_reduce` and `hc_finish_w` in one launch, twice a layer.
+  The f16 copy of an activation that the fused Q6 GEMM reads is made by the launch that writes the activation (`q_a`, `q_b`, `o_b` and the shared expert's down GEMM), and the shared gate and up GEMMs share one copy of x.
+  `combine_post_rows` is `combine_experts`, the deferred experts' injection and the layer's closing `hc_post` in one launch.
+  That is 12 launches a layer fewer (11 without `DSX_DEFER`, the case the probe below measures), about 515 of the 2,209 launches of the Wave 9A divergent B = 8 `nsys` step, counted from the code and not profiled.
+  Every output byte equals the unfused launches' in a host emulation (4,640 checks, 24 injected bugs caught, `nvidia/tools/wave10a_host_emu.sh`) and on the GPU (`gpu_wave10a_fusion`), and `ptxas` reports 0 spills and no stack on every new kernel.
+  `DSX_SWAP_LOWPRI` (on by default, `=0` restores both) gives the decode and hc-mix streams the highest stream priority and the side stream the lowest, and `repack_expert` moves the bytes of the Q2_K, IQ3_XXS, IQ2_XXS, IQ1_S, IQ2_XS and IQ2_S types as coalesced 16-bit words (`repack_expert_ref` is the original kernel).
+  The host step start also stopped reading the CPU worker's and the PCIe lanes' counters unless `DSX_BATCH_PROF=1`, and queues the page reads of the picks' embedding rows right after the readback (with `DSX_WAVE10_FUSE`).
+  Every leg below ran with `DSX_BATCH_PROF=1`, which reads the counters in both variants, so the saving of the counter reads is not in these numbers.
+- Wave 10B cuts the CPU lane's work units to the pool.
+  The fixed 160 down units of 32 rows are 4.44 rounds on 36 workers (`DSX_POOL_SMT=1`), so the last round leaves 11% of the phase idle.
+  `DSX_CPU_W10` (on by default, `=0` keeps the fixed units, `DSX_CPU_UNIT_ROUNDS` sets the units per worker, default 8) halves the gate/up units (64 rows, floor 16) and the down units (32 rows, floor 8) until a phase has that many units per worker.
+  Rows are independent and the down phase adds the experts in the same order, so every size gives the same bits; on the 18 workers of the default pool the sizes stay as they were for 6 experts and a dim of 5120, so the gain measured here needs `DSX_POOL_SMT=1`.
+  `DSX_GPU1_HOT=1` fills the aux GPUs with the hottest experts before the main GPU.
+  It measured nothing (below) and stays off.
+- Isolated on an RTX 2080 Ti (`gpu_wave10a_fusion -- --ignored`, 5 rounds after a warm-up round at each `DSX_SWAP_LOWPRI` setting, medians of the 10 runs, the change being the median of the per-run differences; a single 0.5 s run sits inside the GPU's clock ramp and moved the unfused figure by about 40% between two runs):
+
+| | unfused | fused | change |
+|---|---|---|---|
+| a layer's mixes, pre-norms, `q_a_norm`, `o_a` round, shared SwiGLU and combine, B = 4 (19 launches become 8) | 76.7 us | 65.6 us | -11.1 us a layer, 0.48 ms over 43 layers |
+| the same at B = 8 | 94.0 us | 88.1 us | -5.5 us a layer, 0.24 ms over 43 layers |
+
+| a fused B = 8 layer with 3 IQ1_S repacks on the side stream | alone | with the repacks | cost of the repacks (median of the per-run differences) |
+|---|---|---|---|
+| `DSX_SWAP_LOWPRI=0` | 85.1 us | 208.9 us | +123.8 us |
+| `DSX_SWAP_LOWPRI=1` | 85.3 us | 115.2 us | +30.0 us |
+
+- Parity.
+  With static placement (`DSX_ADAPT=0`) the tokens of stream 0 are identical at B = 1, 4 and 8 (32 tokens each) with every Wave 10 knob off, with all on and with the shipped defaults, the CPU picks are the same share, and at B = 4 and 8 they equal the Milestone 9 static run's (the first 32 tokens in this check, all 64 on the Step 3 legs below).
+- Where the host step start goes (`DSX_BATCH_PROF=1`, median per step, `DSX_POOL_SMT=1`; the 1.4 ms of the Wave 9 `nsys` budget was a divergent B = 8 figure): with every Wave 10 knob off, layer 0 is launched at 1.09 ms in the B = 8 static-placement legs (1.10 and 1.08), of which the history is 0.00 ms, the gather thread and page reads 0.15 ms, the embedding rows of the picks 0.85 ms and the uploads 0.05 ms.
+  With the defaults it is 0.47 and 0.76 ms in the two legs (mean 0.61), the embedding rows 0.29 ms, the gather thread and page reads 0.10 ms and the uploads 0.05 ms.
+  In the divergent adaptive B = 8 legs it is 0.53 ms against 0.29 ms (embedding rows 0.32 against 0.14 ms), and at B = 4 static 0.48 ms against 0.27 ms (embedding rows 0.28 against 0.10 ms).
+  A cold embedding row is an NVMe read, which the prefetch is meant to hide; the split between cold and resident rows was not isolated.
+  The `after_pass` of Wave 9A stays at about 0.6 ms with adaptation on.
+- Per knob, counterbalanced A B B A in one binary with the other Wave 10 knobs off, tok/s per leg, `DSX_POOL_SMT=1`:
+
+| knob, case | off | on | change |
+|---|---|---|---|
+| `DSX_CPU_W10`, B = 8 divergent `-n 64`, static placement | 75.62 / 75.61 | 78.33 / 78.30 | +3.6% |
+| `DSX_GPU1_HOT`, the same case | 75.42 / 76.87 | 76.43 / 75.47 | -0.3%, noise |
+| `DSX_WAVE10_FUSE`, B = 8 one prompt on every stream `-n 32`, static placement | 185.16 / 185.66 | 185.02 / 188.53 | +0.7% |
+| `DSX_SWAP_LOWPRI`, B = 8 one prompt on every stream `-n 32`, adaptive | 170.98 / 174.23 | 179.14 / 178.82 | +3.7% |
+| `DSX_SWAP_LOWPRI`, B = 8 divergent `-n 64`, adaptive | 86.35 / 88.69 | 88.03 / 88.17 | +0.7%, noise |
+
+  Stream 0's tokens are identical between off and on in the static cases and in the same-routing case.
+  `DSX_CPU_W10` was off by default in the branch that was screened and is on in the merge, and `DSX_GPU1_HOT` stays off.
+  The isolated B = 8 figure predicts about 0.24 ms of a 43 ms step (0.6%) for `DSX_WAVE10_FUSE`; the +0.7% measured, which also includes the embedding-row prefetch that knob gates, is the same size and inside the legs' spread.
+- Counterbalanced on Maya-XS (`IQ1_S`, 8 KV slots, `DSX_IQ1S_REPACK=auto`, `DSX_PCIE_OFFLOAD=0`, `DSX_POOL_SMT=1`, `DSX_BATCH_PROF=1`, the warmed tier restored before and after every leg, a 36-thread DRAM read of at least 50 GB/s before every leg, 90 s cool-downs, order A B B A, one binary):
+  A is every Wave 10 knob off (`DSX_WAVE10_FUSE=0 DSX_SWAP_LOWPRI=0 DSX_CPU_W10=0 DSX_GPU1_HOT=0`), which is Milestone 9's behaviour but not its binary, and B is the shipped defaults.
+  `bench-batch` legs, aggregate tok/s in run order, mean of 2 legs per variant:
+
+| case | A | B | change |
+|---|---|---|---|
+| B = 1, `-n 64` | 33.67 / 33.59 (33.63) | 34.11 / 34.02 (34.06) | +1.3% |
+| B = 4 divergent, `-n 64` | 76.43 / 73.30 (74.87) | 80.29 / 84.84 (82.56) | +10.3%, not a clean read |
+| B = 8 divergent, `-n 64` | 115.18 / 109.89 (112.53) | 113.10 / 108.77 (110.94) | -1.4%, not resolved |
+| B = 8 one prompt on every stream, `-n 32` | 170.03 / 175.77 (172.90) | 177.10 / 182.64 (179.87) | +4.0% |
+| B = 4 static placement, `-n 64` | 62.71 / 62.77 (62.74) | 64.50 / 62.99 (63.75) | +1.6% |
+| B = 8 static placement, `-n 64` | 76.99 / 77.24 (77.11) | 78.78 / 77.58 (78.18) | +1.4% |
+
+  The divergent legs follow the CPU's share of the picks as before: B = 4 had 18.2% CPU picks in A and 15.4% in B, B = 8 14.1% and 15.1%, so those two rows say little about the code.
+  With static placement the CPU picks are identical (26.8% and 25.6%), stream 0's 64 tokens equal the Milestone 9 static run's on all legs, and the A legs agree to 0.1% at B = 4 and 0.3% at B = 8, but the B legs spread 2.4% and 1.5%, so +1.6% and +1.4% are inside one B leg's spread.
+  The same-routing and static rows are the cleaner reads: +4.0% at B = 8 one prompt on every stream and +1.4% to +1.6% with static placement.
+  In the screening above `DSX_SWAP_LOWPRI` alone gave +3.7% in the same-routing case and `DSX_CPU_W10` alone +3.6% in the static B = 8 case, on another session whose all-off baseline was about 2% lower (75.6 against 77.1 tok/s), so how the gain splits between the knobs is not resolved.
+- `dsx-server --parallel 8` (`DSX_PACKED_PREFILL=1`, 1 cold and 1 warm sequential request, then 8 concurrent Rust requests, `max_tokens` 128, temperature 0), 2 legs per variant:
+
+| | A | B | change |
+|---|---|---|---|
+| burst aggregate tok/s with prefill and tail | 74.81 / 77.73 (76.3) | 80.76 / 78.36 (79.6) | +4.3% |
+| median / maximum time to first token | 2.14 / 2.15 s and 2.23 / 2.23 s | 2.21 / 2.21 s and 2.10 / 2.11 s | equal |
+| median decode step at B = 8 | 55.1 / 55.8 ms | 54.0 / 54.8 ms | -1.9% |
+| decode steps at B = 8 in the burst | 36 / 38 | 45 / 45 | |
+| HTTP 200, answer is a Rust `fn` | 8 of 8, 8 of 8 | 8 of 8, 8 of 8 | |
+
+  The answers differ between legs of the same variant (adaptive placement and batch timing, not isolated), so the first characters are not a parity check here.
+- Milestone 10, against every Wave 10 knob off in the same binary (the behaviour of Milestone 9 `e9202c8`, whose own binary was not benched), same day, mean of 2 legs: B = 1 +1.3%, B = 8 one prompt on every stream +4.0%, burst +4.3% (79.6 against 76.3 tok/s, the day of Milestone 9 gave 76.7; the B legs ran 45 steps at B = 8 against 36 to 38 while a step is only 1.9% faster, and the rest was not isolated), B = 4 and 8 divergent not resolved, B = 4 and 8 static placement +1.6% and +1.4%.
+  The Wave 10 targets taken from the Wave 9A profile were 2.9 to 5.7 ms of launch chain and 3.4 to 3.7 ms of repack and step start, and they were met in part: the fusion is worth 0.24 to 0.48 ms of a step by the isolated figures, 3 IQ1_S repacks beside a fused B = 8 layer add 30 us instead of 124 us, and at B = 8 static placement the host step start (without `after_pass`) fell from 1.09 to 0.61 ms.
+  The 17.8 ms that GPU0 waited for the deferred CPU experts at a divergent B = 8, the largest item of that budget, was not re-measured: no `nsys` timeline was taken after Wave 10.
+- Status, on 2x RTX 2080 Ti: `cargo test -p dsx --lib --features cuda` 196 of 196 (193, plus 3), `dsx-core` 95 of 95, `gpu_wave10a_fusion` 2 of 2 and its 2 ignored probes, `gpu_packed_prefill` 1 of 1, `gpu_batch_sample` 2 of 2, `gpu_turing_custom` 13 of 13, `gpu_expert_fast` 7 of 7, `gpu_pcie_offload` 6 of 6.
+  The `gpu_*` suites ran before the `DSX_CPU_W10` default flip, which touches `cpu/moe.rs` only; `dsx --lib` and `dsx-core` ran again after it with the same counts.
+
 ### Zero-VRAM suffix speculation (`DSX_SERVER_SUFFIX_SPEC=1`)
 
 `core/src/suffix/` holds an online suffix automaton, tool-result "shadow" views and a drafter with a source ladder.
