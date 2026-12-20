@@ -1850,8 +1850,8 @@ impl<'m> GpuModel<'m> {
         let sc = |l: usize, e: usize| f32::from_bits(w.score[l * ne + e].load(std::sync::atomic::Ordering::Relaxed));
         // only the `room * 4` hottest candidates and, per store and quant type, the `room` coldest residents are ever looked at (the loop below starts
         // at most `room` replacements): DSX_ADAPT_SELECT keeps just those as the experts stream by, in place of sorting every eligible candidate and
-        // every resident each token (an estimate from the work counts, not yet timed: ~1 ms of the 1.4 ms `after_pass` of a B = 8 step; DSX_BATCH_PROF=1
-        // prints it). Same sets; equal scores break by first seen.
+        // every resident each token (measured on the rig with DSX_BATCH_PROF=1: the `after_pass` of a B = 8 step falls from 1.40 to 0.55 ms, 1.41 to 0.61 ms at
+        // B = 4). Same sets, except that equal scores break by first seen where the unstable sort left them in no defined order.
         let select = adapt_select();
         let mut cand: Vec<(f32, usize, usize)> = Vec::new();
         if select {

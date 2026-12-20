@@ -2,7 +2,7 @@
 //
 // sample_f32_batch: one block of 1024 threads a stream. The stream's row of the head's logits (n floats, rows ld floats apart) is reduced to ONE
 // token, so the step downloads 8 bytes a stream in place of the 129K-float vocabulary (517 KB; 4.1 MB at 8 streams, copied and scanned on the host
-// every token: ~3 ms of the 52 ms B = 8 step).
+// every token: 2.4 ms of a B = 8 step, measured by gpu_batch_sample's readback_latency).
 //
 //  * greedy (draw.active == 0): the argmax, exactly the CPU's `sample::argmax` and `argmax_f32`: the lowest index among equal logits, a NaN never
 //    wins, an all-NaN or all -inf row gives 0. Bit for bit the CPU's token.

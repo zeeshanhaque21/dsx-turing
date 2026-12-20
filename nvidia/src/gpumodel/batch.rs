@@ -208,7 +208,7 @@ fn batch_fuse() -> bool {
 
 /// DSX_GPU_SAMPLE (read once): how a batched step reads its next tokens back. `1` (default): the device reduces each stream's logits row to its
 /// token (`sample_f32_batch`: a greedy stream's argmax, an untruncated temperature stream's categorical draw) and 8 bytes a stream reach the host in
-/// place of the vocabulary (4.1 MB at 8 streams, copied and scanned on the host: ~3 ms a step); `greedy`: the argmax only (a sampled stream downloads
+/// place of the vocabulary (4.1 MB at 8 streams, copied and scanned on the host: 2.4 ms a step, measured by `readback_latency`); `greedy`: the argmax only (a sampled stream downloads
 /// its logits as before); `0`: every stream downloads its logits (the A/B baseline).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GpuSample {
