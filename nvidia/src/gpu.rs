@@ -41,6 +41,13 @@ fn nofma_for(ordinal: i32) -> bool {
     want
 }
 
+/// DSX_SWAP_LOWPRI=0 (read once): every stream at the default priority and the original `repack_expert` kernel, as before Wave 10A (the A/B baseline of the expert
+/// replacements' cost on the decode stream). Default: the decode stream above the side stream's, and the coalesced repack.
+pub fn swap_lowpri() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DSX_SWAP_LOWPRI").map_or(true, |v| v != "0"))
+}
+
 /// whether this build carries the kernels without FMA (cargo feature `nofma`)
 pub fn has_nofma() -> bool {
     !KERNEL_IMAGE_NOFMA.is_empty()
@@ -215,12 +222,23 @@ impl Gpu {
             {
                 eprintln!("GPU{ordinal} ({name}): CAN_USE_STREAM_MEM_OPS_V1=0 (CUDA 13+ v2 stream mem ops still active)");
             }
-            let mut stream = std::ptr::null_mut();
-            check(cu::cuStreamCreate(&mut stream, cu::CUstream_flags::CU_STREAM_NON_BLOCKING as u32), "cuStreamCreate")?;
-            let mut side = std::ptr::null_mut();
-            check(cu::cuStreamCreate(&mut side, cu::CUstream_flags::CU_STREAM_NON_BLOCKING as u32), "cuStreamCreate")?;
-            let mut par = std::ptr::null_mut();
-            check(cu::cuStreamCreate(&mut par, cu::CUstream_flags::CU_STREAM_NON_BLOCKING as u32), "cuStreamCreate")?;
+            // Stream priorities (DSX_SWAP_LOWPRI, default on): the decode stream and the hc-mix stream at the device's highest priority, the side stream
+            // (expert replacements and their repack, prefill's expert streaming) at its lowest, which is the priority every stream had before: 0 is the
+            // LEAST urgent priority, so the side stream already sat at the bottom and only raising the others can make it yield. A block scheduler that has
+            // blocks of both queued dispatches the high-priority stream's first (running blocks are never preempted), so a queued repack block no longer
+            // goes ahead of a waiting decode block. The effect on the step time is to be measured on the rig (DSX_SWAP_LOWPRI=0 against 1).
+            let (mut least, mut greatest) = (0, 0);
+            if swap_lowpri() {
+                check(cu::cuCtxGetStreamPriorityRange(&mut least, &mut greatest), "cuCtxGetStreamPriorityRange")?;
+            }
+            let make_stream = |priority: i32| -> Result<cu::CUstream> {
+                let mut s = std::ptr::null_mut();
+                check(cu::cuStreamCreateWithPriority(&mut s, cu::CUstream_flags::CU_STREAM_NON_BLOCKING as u32, priority), "cuStreamCreateWithPriority")?;
+                Ok(s)
+            };
+            let stream = make_stream(greatest)?;
+            let side = make_stream(least)?;
+            let par = make_stream(greatest)?;
             let image = {
                 let mut v = vec![0u64; kimage.len().div_ceil(8)];
                 std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, kimage.len()).copy_from_slice(kimage);
@@ -538,6 +556,8 @@ impl Gpu {
     }
 
     pub fn kernel(&self, name: &str) -> Result<Kernel> {
+        // DSX_SWAP_LOWPRI=0 is the whole of the pre-Wave-10A expert replacement: the original one-thread-a-block repack kernel too
+        let name = if name == "repack_expert" && !swap_lowpri() { "repack_expert_ref" } else { name };
         let c = CString::new(name)?;
         let mut f = std::ptr::null_mut();
         unsafe { check(cu::cuModuleGetFunction(&mut f, self.module, c.as_ptr()), name)? };

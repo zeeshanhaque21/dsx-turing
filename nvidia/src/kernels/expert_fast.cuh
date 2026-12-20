@@ -1014,8 +1014,10 @@ __device__ __forceinline__ uint8_t b3(const int *d, int n) {  // GGUF base-3 byt
   return (uint8_t)((v * 256 + 242) / 243);
 }
 
-// raw GGUF matrix (ty = ggml id) -> repacked layout; one thread per source block. grid ceil(blocks / 256), block 256
-extern "C" __global__ void repack_expert(int ty, const uint8_t *src, uint8_t *dst, int rows, int k) {
+// raw GGUF matrix (ty = ggml id) -> repacked layout; one thread per source block. grid ceil(blocks / 256), block 256.
+// This is the one-thread-per-block body of every type; `repack_expert` (below) runs it for the types it does not move whole, and
+// `repack_expert_ref` is the original kernel (the A/B baseline of DSX_SWAP_LOWPRI=0 and the reference of the tests).
+__device__ __forceinline__ void repack_expert_body(int ty, const uint8_t *src, uint8_t *dst, int rows, int k) {
   size_t bid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (ty == 10 || ty == 18) {
     size_t nb = k / 256;
@@ -1124,6 +1126,54 @@ extern "C" __global__ void repack_expert(int ty, const uint8_t *src, uint8_t *ds
     }
     dst[(size_t)rows * k + bid * 2] = s[0];
     dst[(size_t)rows * k + bid * 2 + 1] = s[1];
+  }
+}
+
+extern "C" __global__ void repack_expert_ref(int ty, const uint8_t *src, uint8_t *dst, int rows, int k) { repack_expert_body(ty, src, dst, rows, k); }
+
+// Types whose repack only moves bytes (every block's code bytes and the block's f16 d go to other places, nothing is recomputed): a CUDA block takes
+// the 256 source blocks it was launched for as one contiguous run of 16-bit words and copies them with consecutive threads on consecutive words,
+// where `repack_expert_body` has one thread per 50..98-byte block copy it a byte at a time (every byte load and store of a warp 66 B apart: 32
+// sectors an instruction; the Wave 9A nsys of a B = 8 step charged the original kernel 2.0 to 2.2 ms a step over 24 launches on GPU0. The time of this
+// kernel on the rig is not measured yet: the host emulation and tests/gpu_wave10a_fusion.rs prove the bytes, not the speed). Source blocks are 2-byte aligned only; destinations are
+// 2-byte aligned at least (every region starts at a multiple of 2 from the 256-byte aligned matrix).
+// Layout out: [every block's BODY bytes][every block's TAIL bytes][every block's f16 d]; BODY = TAIL = 0 for the plain copy (Q2_K, IQ3_XXS).
+template <int BS, int BODY, int TAIL>
+__device__ __forceinline__ void repack_move(const uint8_t *src, uint8_t *dst, size_t nb_total) {
+  constexpr int W = BS / 2, WB = BODY / 2, WT = TAIL / 2;
+  const size_t b0 = (size_t)blockIdx.x * blockDim.x;
+  if (b0 >= nb_total) return;
+  const size_t n = min((size_t)blockDim.x, nb_total - b0);
+  const uint16_t *s = (const uint16_t *)src + b0 * W;
+  if (BODY == 0) {  // plain copy
+    uint16_t *d = (uint16_t *)dst + b0 * W;
+    for (size_t e = threadIdx.x; e < n * W; e += blockDim.x) d[e] = s[e];
+    return;
+  }
+  uint16_t *body = (uint16_t *)dst + b0 * WB;
+  uint16_t *tail = (uint16_t *)(dst + nb_total * BODY) + b0 * WT;
+  uint16_t *dd = (uint16_t *)(dst + nb_total * (BODY + TAIL)) + b0;
+  for (size_t e = threadIdx.x; e < n * W; e += blockDim.x) {
+    const size_t blk = e / W;
+    const int j = (int)(e % W);
+    const uint16_t v = s[e];
+    if (j == 0) dd[blk] = v;
+    else if (j <= WB) body[blk * WB + (j - 1)] = v;
+    else tail[blk * WT + (j - 1 - WB)] = v;
+  }
+}
+
+// Same arguments and launch as `repack_expert_ref` (grid ceil(blocks / 256), block 256), the same bytes out.
+extern "C" __global__ void repack_expert(int ty, const uint8_t *src, uint8_t *dst, int rows, int k) {
+  const size_t nb = (size_t)rows * (k / 256);
+  switch (ty) {
+    case 10: repack_move<84, 0, 0>(src, dst, nb); return;       // Q2_K
+    case 18: repack_move<98, 0, 0>(src, dst, nb); return;       // IQ3_XXS
+    case 16: repack_move<66, 64, 0>(src, dst, nb); return;      // IQ2_XXS
+    case 19: repack_move<50, 48, 0>(src, dst, nb); return;      // IQ1_S
+    case 17: repack_move<74, 64, 8>(src, dst, nb); return;      // IQ2_XS
+    case 22: repack_move<82, 64, 16>(src, dst, nb); return;     // IQ2_S
+    default: repack_expert_body(ty, src, dst, rows, k);
   }
 }
 

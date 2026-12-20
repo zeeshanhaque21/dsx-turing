@@ -503,7 +503,17 @@ pub const KERNELS: &[&str] = &[
     "q6k_gemm_hmma75_m8_r32", "q6k_gemm_hmma75_m8_r16",
     "kv_norm_rope_store_batch", "sparse_attn_tile75_batch", "sparse_attn_merge_rf_batch", "hc_pre_norm_rows",
     "sample_f32_batch",
+    "hc_part_fin", "hc_pre_norm_act_rows", "rms_act_f16", "round_act_f16", "swiglu_act_f16", "combine_post_rows",
 ];
+
+/// DSX_WAVE10_FUSE=0 (read once): the batched step's launches of Wave 10A stay apart, as before: hc_part + hc_reduce + hc_finish_w, the f16 conversion of an
+/// activation after hc_pre_norm_rows / rmsnorm / round_bf16 / swiglu, the shared expert's second conversion of x, and combine_experts + hc_add_post_rows + hc_post.
+/// Same bits by construction and in host emulation (`nvidia/tools/wave10a_host_emu.sh`); tests/gpu_wave10a_fusion.rs is the check to run on a GPU. The switch is the A/B
+/// baseline, and it also turns off the embedding-row prefetch of the picks (`decode_batch_step_inner`). Default on.
+pub(crate) fn wave10_fuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DSX_WAVE10_FUSE").map_or(true, |v| v != "0"))
+}
 
 /// The rows the fused Q6 GEMM's f16 copy in `actq` was made from: (x pointer, row stride in floats, row count). `gemv_t_b_act` threads it from one
 /// GEMM to the next over the same x; it is never stored, so a stale key cannot outlive the caller's block.
@@ -1678,6 +1688,9 @@ impl<'m> GpuModel<'m> {
         let inter = c.inter;
         let (g_ptr, u_ptr, hm) = (self.tmp.ptr, self.tmp.ptr + (t * inter * 4) as u64, self.tmp.ptr + (2 * t * inter * 4) as u64);
         let l = &self.layers[li];
+        // the rows of `hm` (swiglu's output) whose f16 copy `actq` holds when the shared expert's down GEMM can take it (`swiglu_act_f16`)
+        let mut hm_act: ActRows = None;
+        let fuse_rows = rows.is_some() && wave10_fuse();
         // Hybrid Dense-TP2 (T=1): GPU0 runs shared expert rows 0..inter0; GPU1 runs inter0..inter into y_aux (zero extra sync!)
         if t == 1 && self.tp2_active() {
             let inter0 = self.tp2.as_ref().unwrap().inter0;
@@ -1692,15 +1705,33 @@ impl<'m> GpuModel<'m> {
                 let ((gw, gs, _), (uw, us, _)) = (l.sh_gate.ptrs(0), l.sh_up.ptrs(0));
                 self.g.launch(self.k["gemv_q8r_gu"], ((inter as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(gw), Arg::P(gs), Arg::P(uw), Arg::P(us), Arg::P(x), Arg::P(hm), Arg::I(inter as i32), Arg::I(l.sh_gate.cols as i32), Arg::F(c.swiglu_limit)])?;
             } else {
-                self.gemv_t_step(&l.sh_gate, x, g_ptr, t, rows.is_some())?;
-                self.gemv_t_step(&l.sh_up, x, u_ptr, t, rows.is_some())?;
-                if let Some(lo) = &lora {
-                    self.lora_add(&lo.w1, x, d, false, g_ptr, inter, t, looped::Z_W1, lo.scale)?;
-                    self.lora_add(&lo.w3, x, d, false, u_ptr, inter, t, looped::Z_W3, lo.scale)?;
+                // a batched step with DSX_WAVE10_FUSE: gate and up read one x, so its f16 copy is made once (the ffn pre-norm launch made it: `x_act`, unless the
+                // router's GEMV may have used `actq` since), and swiglu's output feeds the down GEMM's own f16 copy in the same launch (`swiglu_act_f16`)
+                let fused10 = fuse_rows && lora.is_none();
+                if fused10 {
+                    let x_act = rows.and_then(|r| r.x_act).filter(|_| !self.gemv_uses_actq(&l.gate_w));
+                    let g_act = self.gemv_t_b_act(&l.sh_gate, x, g_ptr, t, x_act)?;
+                    self.gemv_t_b_act(&l.sh_up, x, u_ptr, t, g_act)?;
+                } else {
+                    self.gemv_t_step(&l.sh_gate, x, g_ptr, t, rows.is_some())?;
+                    self.gemv_t_step(&l.sh_up, x, u_ptr, t, rows.is_some())?;
+                    if let Some(lo) = &lora {
+                        self.lora_add(&lo.w1, x, d, false, g_ptr, inter, t, looped::Z_W1, lo.scale)?;
+                        self.lora_add(&lo.w3, x, d, false, u_ptr, inter, t, looped::Z_W3, lo.scale)?;
+                    }
                 }
-                self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
+                if fused10 && self.q6k_fusable(&l.sh_down, t) && l.sh_down.cols == inter && inter % 8 == 0 {
+                    self.g.launch(self.k["swiglu_act_f16"], (t as u32, 1, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(hm), Arg::P(self.actq.ptr), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
+                    hm_act = Some((hm, inter, t));
+                } else {
+                    self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
+                }
             }
-            self.gemv_t_step(&self.layers[li].sh_down, hm, a, t, rows.is_some())?;
+            if hm_act.is_some() {
+                self.gemv_t_b_act(&self.layers[li].sh_down, hm, a, t, hm_act)?;
+            } else {
+                self.gemv_t_step(&self.layers[li].sh_down, hm, a, t, rows.is_some())?;
+            }
             if let Some(lo) = &lora {
                 self.lora_add(&lo.w2, hm, inter, false, a, d, t, looped::Z_W2, lo.scale)?;
             }
@@ -1746,8 +1777,13 @@ impl<'m> GpuModel<'m> {
                         // (mixes are [t][24] f32, post at +4): one launch, grid (ceil(dim / 256), t), per row hc_add_post's
                         // arithmetic (it was t launches per layer, up to 8 x 40 per step)
                         debug_assert_eq!(c.hc, 4, "hc_add_post_rows, like hc_add_post, is written for 4 streams");
-                        let (y, post) = (d0 + off as u64, r.prev_mix + 16);
-                        self.g.launch(self.k["hc_add_post_rows"], ((d as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(r.h), Arg::P(y), Arg::P(post), Arg::I(d as i32)])?;
+                        if fuse_rows {
+                            // `combine_post_rows` below adds it to every row's residual, right before the closing hc_post (DSX_WAVE10_FUSE)
+                            inj_off = off as i32;
+                        } else {
+                            let (y, post) = (d0 + off as u64, r.prev_mix + 16);
+                            self.g.launch(self.k["hc_add_post_rows"], ((d as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(r.h), Arg::P(y), Arg::P(post), Arg::I(d as i32)])?;
+                        }
                     } else if fuse {
                         inj_off = off as i32;
                     } else {
@@ -1785,6 +1821,16 @@ impl<'m> GpuModel<'m> {
             )?;
             // the layer's closing hc_post ran inside combine_post
             self.post_ffn_done = self.fuse4;
+        } else if let (true, Some(r)) = (fuse_rows, rows) {
+            // a batched step: combine_experts, the deferred experts' injection and the layer's closing hc_post in one launch (DSX_WAVE10_FUSE)
+            self.g.launch(
+                self.k["combine_post_rows"],
+                ((d as u32).div_ceil(256), t as u32, 1),
+                256,
+                0,
+                &[Arg::P(a), Arg::P(self.out0.ptr), Arg::P(d0), Arg::I(d as i32), Arg::I(cpu_mask), Arg::I(self.aux.len() as i32), Arg::I(crate::handoff::y_cpu2(d) as i32), Arg::I(crate::handoff::y_cpu3(d) as i32), Arg::P(r.h), Arg::I(inj_off), Arg::P(r.prev_mix + 16), Arg::P(r.mix)],
+            )?;
+            self.post_ffn_done = true;
         } else {
             self.g.launch(self.k["combine_experts"], (((t * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(a), Arg::P(self.out0.ptr), Arg::P(d0), Arg::I(d as i32), Arg::I(cpu_mask), Arg::I(self.aux.len() as i32), Arg::I(t as i32), Arg::I(crate::handoff::y_cpu2(d) as i32), Arg::I(crate::handoff::y_cpu3(d) as i32)])?;
         }
@@ -2400,15 +2446,33 @@ impl<'m> GpuModel<'m> {
         Ok(fused)
     }
 
+    /// What `gemv_q6k_hmma_launch` runs for these shapes: the rows per block and the kernel's name, None when it takes none of them (the caller then runs the
+    /// old kernels). Pure: a fused kernel that converts the activation for the GEMM ahead of it asks the same question (`q6k_fusable`).
     #[allow(clippy::too_many_arguments)]
-    fn gemv_q6k_hmma_launch(&self, p: &[u64; 4], rows: usize, k: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize, rpg: usize, xgs: usize, reuse_act: bool) -> Result<bool> {
+    fn q6k_hmma_plan(&self, rows: usize, k: usize, ldx: usize, t: usize, rpg: usize, xgs: usize) -> Option<(usize, &'static str)> {
         if t < self.q6k_min_m || t > Q6K_MAX_T || rows == 0 || k % 256 != 0 || ldx % 8 != 0 || xgs % 8 != 0 || t * (2 * ldx + 4) > self.actq.bytes {
-            return Ok(false);
+            return None;
         }
         // rows per block: one x slice per block (rpg % bn == 0, or a single group), and enough blocks to fill the SMs
         let auto = q6k_auto_bn(rows, t);
-        let Some(bn) = [self.q6k_bn.unwrap_or(auto), 32, 16].into_iter().find(|&b| rpg >= rows || rpg % b == 0) else { return Ok(false) };
-        let kn = q6k_kernel_name(t, bn, q6k_b8_opt());
+        let bn = [self.q6k_bn.unwrap_or(auto), 32, 16].into_iter().find(|&b| rpg >= rows || rpg % b == 0)?;
+        Some((bn, q6k_kernel_name(t, bn, q6k_b8_opt())))
+    }
+
+    /// Whether `gemv_t_b_act(w, x, .., t, _)` runs the fused Q6 GEMM, so that `actq` holding x's f16 rows (made by another kernel, `ActRows`) is used and not redone.
+    fn q6k_fusable(&self, w: &DMat, t: usize) -> bool {
+        w.q6.is_some() && w.ty != GType::Q5K && self.q6k_hmma_plan(w.rows, w.cols, w.cols, t, w.rows, 0).is_some()
+    }
+
+    /// Whether the GEMV of `w` (`gemv_rows_ld_tile`) may write `actq`: FP8 activations (`fake_fp8_copy`) and the INT8 tensor-core path. An f16 copy of x in `actq`
+    /// does not outlive such a GEMV.
+    fn gemv_uses_actq(&self, w: &DMat) -> bool {
+        w.act_fp8 || (w.ty == GType::Q8_0 && w.q8r)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_q6k_hmma_launch(&self, p: &[u64; 4], rows: usize, k: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize, rpg: usize, xgs: usize, reuse_act: bool) -> Result<bool> {
+        let Some((bn, kn)) = self.q6k_hmma_plan(rows, k, ldx, t, rpg, xgs) else { return Ok(false) };
         let [lo, hi, sc, d] = *p;
         let x16 = self.actq.ptr; // [t][ldx] f16 rows, then the t f32 inverse scales
         if !reuse_act {
@@ -3749,6 +3813,10 @@ mod keep_best_tests {
 pub(crate) struct RowResidual {
     pub h: u64,
     pub prev_mix: u64,
+    /// this layer's ffn mixes [t][24] f32 (`mix_f(li)`): the closing hc_post's weights, which `combine_post_rows` applies in the combine launch
+    pub mix: u64,
+    /// the rows of `x` whose f16 copy `actq` holds already (the ffn pre-norm launch made it); the shared expert's first GEMM takes it
+    pub x_act: ActRows,
 }
 
 /// byte offset of a layer's f32 routing weights after its i32 expert ids in the router scratch (`tmp2`): the ids of a full

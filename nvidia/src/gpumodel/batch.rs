@@ -35,7 +35,7 @@
 
 use anyhow::{Result, anyhow, ensure};
 
-use super::{ATTN_SPLITS_MAIN, ActRows, GpuModel, RowResidual};
+use super::{ATTN_SPLITS_MAIN, ActRows, GpuModel, RowResidual, wave10_fuse};
 use crate::gguf::GType;
 use crate::gpu::{Arg, Buf, HostBuf};
 use crate::handoff::MAX_BATCH;
@@ -159,6 +159,7 @@ pub struct BatchScratch {
     eng_kv: Buf,  // [rows][(hc + 1) * dim] f32
     logits: Buf,  // [rows][vocab] f32
     hc_part: Buf, // [rows][25][HC_SPLITS] f32: split partial dots of the hyper-connection mixes
+    hc_cnt: Buf,  // [rows] u32: `hc_part_fin`'s arrival counters (zero between launches: the last block of a row puts its counter back)
     /// [n_layers][rows] [`AttnDesc`]: layer `li`'s per-stream attention descriptors (the batched attention kernels' view of
     /// every stream's KV slot), uploaded from `attn_host` once per layer
     attn: Buf,
@@ -328,8 +329,8 @@ impl BatchScratch {
     pub fn estimate_bytes(m: &Model, rows: usize) -> usize {
         let c = &m.cfg;
         let eng_per = (c.engram_ngram.saturating_sub(1)) * c.engram_heads * c.engram_dim;
-        // per row, in the field order of `new`: h x a qr q kv o r iq mix_a mix_f pos tokp eng_in eng_kv logits hc_part attn samp
-        let row = c.hc * c.dim + c.dim + c.dim + c.q_lora + 2 * c.n_heads * c.head_dim + c.head_dim + c.o_groups * c.o_lora + (c.idx_heads * c.idx_dim).max(1) + 24 + 2 * 24 + 1 + 256 + eng_per.max(1) + (c.hc + 1) * c.dim + c.vocab + 25 * HC_SPLITS + c.n_layers * std::mem::size_of::<AttnDesc>() / 4 + SAMP_ROW_BYTES / 4;
+        // per row, in the field order of `new`: h x a qr q kv o r iq mix_a mix_f pos tokp eng_in eng_kv logits hc_part hc_cnt attn samp
+        let row = c.hc * c.dim + c.dim + c.dim + c.q_lora + 2 * c.n_heads * c.head_dim + c.head_dim + c.o_groups * c.o_lora + (c.idx_heads * c.idx_dim).max(1) + 24 + 2 * 24 + 1 + 256 + eng_per.max(1) + (c.hc + 1) * c.dim + c.vocab + 25 * HC_SPLITS + 1 + c.n_layers * std::mem::size_of::<AttnDesc>() / 4 + SAMP_ROW_BYTES / 4;
         rows * row * 4
     }
 
@@ -361,6 +362,7 @@ impl BatchScratch {
             eng_kv: fz(rows * (c.hc + 1) * c.dim)?,
             logits: fz(rows * c.vocab)?,
             hc_part: fz(rows * 25 * HC_SPLITS)?,
+            hc_cnt: fz(rows)?,
             attn: g.alloc_zeroed(c.n_layers * rows * std::mem::size_of::<AttnDesc>())?,
             samp: g.alloc_zeroed(rows * SAMP_ROW_BYTES)?,
             samp_host: HostBuf::new(rows * SAMP_ROW_BYTES)?,
@@ -370,7 +372,7 @@ impl BatchScratch {
             n_h: rows * c.hc * c.dim,
             eng_host: HostBuf::new(4 * rows * c.engram_layers.len() * eng_per.max(1))?,
         };
-        let got: usize = [&s.h, &s.x, &s.a, &s.qr, &s.q, &s.kv, &s.o, &s.r, &s.iq, &s.mix_a, &s.mix_f, &s.pos, &s.tokp, &s.eng_in, &s.eng_kv, &s.logits, &s.hc_part, &s.attn, &s.samp].iter().map(|b| b.bytes).sum();
+        let got: usize = [&s.h, &s.x, &s.a, &s.qr, &s.q, &s.kv, &s.o, &s.r, &s.iq, &s.mix_a, &s.mix_f, &s.pos, &s.tokp, &s.eng_in, &s.eng_kv, &s.logits, &s.hc_part, &s.hc_cnt, &s.attn, &s.samp].iter().map(|b| b.bytes).sum();
         ensure!(got == Self::estimate_bytes(gm.m, rows), "BatchScratch::estimate_bytes ({}) is out of step with what new allocated ({got})", Self::estimate_bytes(gm.m, rows));
         Ok(s)
     }
@@ -684,8 +686,9 @@ impl GpuModel<'_> {
         }
 
         ensure!(self.worker.is_some() && !self.skip_experts, "decode_batch_step requires the CPU/aux handoff worker");
-        let (t_step, cpu0) = (std::time::Instant::now(), self.cpu_stats());
-        let pcie0 = self.worker.as_ref().and_then(|w| w.pcie_stats());
+        // the CPU worker's and the PCIe lanes' counters are only for DSX_BATCH_PROF's line: reading them every step is atomics and a lock before the first launch
+        let t_step = std::time::Instant::now();
+        let (cpu0, pcie0) = if batch_prof() { (Some(self.cpu_stats()), self.worker.as_ref().and_then(|w| w.pcie_stats())) } else { (None, None) };
         // Replacements the last step started (up to DSX_ADAPT) keep copying and repacking on the side stream while this step
         // computes: only the finished ones are committed here. `adapt_flush` waited for every one (~0.8 ms an expert, ~7 ms of
         // GPU0 idle at the start of every step with DSX_ADAPT=8). A replacement's victim left its table when it started and
@@ -718,11 +721,13 @@ impl GpuModel<'_> {
             // `engram_hashes_for` reads the newest `engram_ngram` entries only
             tails.push(sl.engram_hist[sl.engram_hist.len().saturating_sub(c.engram_ngram)..].to_vec());
         }
+        let t_pre = t_step.elapsed();
         let gather = (m.engram.is_some() && !c.engram_layers.is_empty())
             .then(|| RowGather::spawn(m, tails, scratch.eng_host.host_ptr() as usize, scratch.eng_host.bytes / 4));
         for &tk in tokens {
             super::prefill::willneed(m.embed.row(tk as usize));
         }
+        let t_spawn = t_step.elapsed();
 
         // 2. Embeddings, initial pre-mix, per-slot positions & window index tables: staged in pinned memory and uploaded
         // asynchronously.
@@ -747,6 +752,7 @@ impl GpuModel<'_> {
             tp[w] = ((t + 1) / 1) as i32;
             tp[w + 1] = ((t + 1) / 2) as i32;
         }
+        let t_embed = t_step.elapsed();
         self.g.htod(scratch.h.ptr, &st.h[..b * hc * d])?;
         self.g.htod(scratch.mix_f(1), &st.pre[..b * 24])?; // the "previous layer's" mixes for layer 0's attention collapse
         self.g.htod(scratch.pos.ptr, &st.pos[..b])?;
@@ -804,12 +810,13 @@ impl GpuModel<'_> {
                 )?;
             }
 
-            // 3b. Batched attention pre-norm + hyper-connection mixes.
-            {
+            // 3b. Batched attention pre-norm + hyper-connection mixes. When q_a is a fused Q6 GEMM the pre-norm launch also leaves x's f16 rows in `actq`
+            // (DSX_WAVE10_FUSE), which q_a and kv then take.
+            let x_act0: ActRows = {
                 let l = &self.layers[li];
                 self.hc_mixes_dec(scratch, &l.hc_attn, scratch.mix_a.ptr, b)?;
-                self.hc_pre_rms_rows(scratch, scratch.mix_f(li + 1), &l.attn_norm, true, b)?;
-            }
+                self.hc_pre_rms_rows_act(scratch, scratch.mix_f(li + 1), &l.attn_norm, true, b, &l.q_a)?
+            };
 
             // 3c. Batched q_a, q_a_norm, q_b, rope, kv across all B streams (weights read ONCE!).
             // q_a and kv read one x, q_b and an indexer layer's idx_q_b one qr: each pair of fused Q6 GEMMs converts its rows to f16 once
@@ -818,12 +825,25 @@ impl GpuModel<'_> {
             let mut qr_act: ActRows = None;
             {
                 let l = &self.layers[li];
-                let x_act = self.gemv_t_b_act(&l.q_a, scratch.x.ptr, scratch.qr.ptr, b, None)?;
+                let x_act = self.gemv_t_b_act(&l.q_a, scratch.x.ptr, scratch.qr.ptr, b, x_act0)?;
                 if fuse {
                     self.gemv_t_b_act(&l.kv, scratch.x.ptr, scratch.kv.ptr, b, x_act)?;
                 }
-                self.rms_rows(scratch.qr.ptr, &l.q_a_norm, scratch.qr.ptr, c.q_lora, b, true)?;
-                let act = self.gemv_t_b_act(&l.q_b, scratch.qr.ptr, scratch.q.ptr, b, None)?;
+                // q_a_norm and the f16 copy of qr that q_b (and an indexer layer's idx_q_b) read: one launch when q_b is a fused Q6 GEMM (DSX_WAVE10_FUSE)
+                let qb_act = if fuse && wave10_fuse() && self.q6k_fusable(&l.q_b, b) && l.q_b.cols == c.q_lora && c.q_lora % 8 == 0 {
+                    self.g.launch(
+                        self.k["rms_act_f16"],
+                        (b as u32, 1, 1),
+                        1024,
+                        0,
+                        &[Arg::P(scratch.qr.ptr), Arg::P(l.q_a_norm.ptr), Arg::P(scratch.qr.ptr), Arg::P(self.actq.ptr), Arg::I(c.q_lora as i32), Arg::F(c.eps), Arg::I(1)],
+                    )?;
+                    Some((scratch.qr.ptr, c.q_lora, b))
+                } else {
+                    self.rms_rows(scratch.qr.ptr, &l.q_a_norm, scratch.qr.ptr, c.q_lora, b, true)?;
+                    None
+                };
+                let act = self.gemv_t_b_act(&l.q_b, scratch.qr.ptr, scratch.q.ptr, b, qb_act)?;
                 if fuse {
                     qr_act = act;
                 }
@@ -1007,23 +1027,33 @@ impl GpuModel<'_> {
                     }
                 }
                 let nr = b * oa_rows;
-                self.g.launch(self.k["round_bf16"], ((nr as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(scratch.r.ptr), Arg::I(nr as i32)])?;
-                self.gemv_t_b(&l.o_b, scratch.r.ptr, scratch.a.ptr, b)?;
+                if wave10_fuse() && self.q6k_fusable(&l.o_b, b) && l.o_b.cols == oa_rows && oa_rows % 8 == 0 {
+                    // bf16 rounding of o_a's rows and o_b's f16 copy of them in one launch (DSX_WAVE10_FUSE)
+                    self.g.launch(self.k["round_act_f16"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.r.ptr), Arg::P(self.actq.ptr), Arg::I(oa_rows as i32)])?;
+                    self.gemv_t_b_act(&l.o_b, scratch.r.ptr, scratch.a.ptr, b, Some((scratch.r.ptr, oa_rows, b)))?;
+                } else {
+                    self.g.launch(self.k["round_bf16"], ((nr as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(scratch.r.ptr), Arg::I(nr as i32)])?;
+                    self.gemv_t_b(&l.o_b, scratch.r.ptr, scratch.a.ptr, b)?;
+                }
                 self.g.launch(self.k["hc_post"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.a.ptr), Arg::P(scratch.mix_a.ptr), Arg::I(d as i32)])?;
             }
 
             // 3f. Batched FFN pre-norm, mixes, MoE (GPU0 + GPU1 + Broadwell multi-token CPU!), and hc_post.
-            {
+            let ffn_act: ActRows = {
                 let l = &self.layers[li];
                 // hc_mixes_dec reads h and writes mix_f(li), not x: it runs first so hc_pre and the norm are one launch
                 self.hc_mixes_dec(scratch, &l.hc_ffn, scratch.mix_f(li), b)?;
-                self.hc_pre_rms_rows(scratch, scratch.mix_a.ptr, &l.ffn_norm, true, b)?;
-            }
+                // with the shared expert's gate a fused Q6 GEMM, that launch also leaves x's f16 rows in `actq` (DSX_WAVE10_FUSE)
+                self.hc_pre_rms_rows_act(scratch, scratch.mix_a.ptr, &l.ffn_norm, true, b, &l.sh_gate)?
+            };
             // DSX_DEFER: each row's low-ranked CPU experts enter its residual in the next layer, with this layer's post
             // weights (`mix_f(li)`, read there as `prev_mix`); the last layer waits for all of them inside this call, so
             // every row's residual is complete before the head. Unset, the call is exact.
-            self.moe_fast_rows(li, scratch.x.ptr, scratch.a.ptr, b, Some(RowResidual { h: scratch.h.ptr, prev_mix: scratch.mix_f(li + 1) }))?;
-            self.g.launch(self.k["hc_post"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.a.ptr), Arg::P(scratch.mix_f(li)), Arg::I(d as i32)])?;
+            self.moe_fast_rows(li, scratch.x.ptr, scratch.a.ptr, b, Some(RowResidual { h: scratch.h.ptr, prev_mix: scratch.mix_f(li + 1), mix: scratch.mix_f(li), x_act: ffn_act }))?;
+            // DSX_WAVE10_FUSE: the closing hc_post ran inside the combine launch (`combine_post_rows`)
+            if !std::mem::take(&mut self.post_ffn_done) {
+                self.g.launch(self.k["hc_post"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.a.ptr), Arg::P(scratch.mix_f(li)), Arg::I(d as i32)])?;
+            }
             if dump {
                 // same files as the native step (`gpu_p{pos}_l{li}.bin`), tag `bat{row}`: each row's residual after the layer
                 let hv: Vec<f32> = self.g.download(scratch.h.ptr, b * hc * d)?;
@@ -1043,6 +1073,16 @@ impl GpuModel<'_> {
         let t_enq = t_step.elapsed();
         // the step's only host sync (it also completes every async copy out of the pinned staging above)
         let out = self.read_rows(scratch, read)?;
+        // The next step starts from these tokens (a caller feeds a stream's pick back): queue the page reads of their embedding rows now, so they run during
+        // `after_pass` and the caller's turnaround and not at the next step's staging, which dequantises the rows right after queueing them (a cold row is an
+        // NVMe read there). A hint only: the step has no use for a token nobody feeds back, and WILLNEED of a resident page costs one syscall. DSX_WAVE10_FUSE=0 skips it.
+        if wave10_fuse() {
+            for r in &out {
+                if let RowOut::Token(tk) = r {
+                    super::prefill::willneed(m.embed.row(*tk as usize));
+                }
+            }
+        }
         // sample_f32_batch's second word per stream: any non-finite logit (the single-token step's warning, once)
         if !self.warned_nan && read.iter().any(|r| *r != RowRead::Full) && scratch.picks(b).chunks(2).any(|p| p[1] != 0) {
             self.warned_nan = true;
@@ -1052,7 +1092,7 @@ impl GpuModel<'_> {
         self.aux_join()?;
         drop(gather);
         if batch_prof() {
-            let (ms, cs) = (t_step.elapsed().as_secs_f64() * 1e3, self.cpu_stats().since(&cpu0));
+            let (ms, cs) = (t_step.elapsed().as_secs_f64() * 1e3, self.cpu_stats().since(&cpu0.unwrap_or_default()));
             let busy = cs.busy_ns as f64 * 1e-6;
             eprintln!(
                 "batch step B={b}: {ms:.1} ms, CPU busy {busy:.1} ms ({:.0}%) wait {:.1} ms, picks {} (CPU {}), CPU expert reads {}, DSX_DEFER {}",
@@ -1065,10 +1105,14 @@ impl GpuModel<'_> {
             );
             let f = |d: std::time::Duration| d.as_secs_f64() * 1e3;
             eprintln!(
-                "  host: layer 0 launched at {:.2} ms (commit {:.2}, stage {:.2}, aux enqueue {:.2}), Engram rows waited {:.2} ms, last launch at {:.1} ms, logits back at {:.1} ms",
+                "  host: layer 0 launched at {:.2} ms (commit {:.2}, stage {:.2} = history {:.2} + gather thread and page reads {:.2} + embedding rows {:.2} + uploads {:.2}, aux enqueue {:.2}), Engram rows waited {:.2} ms, last launch at {:.1} ms, logits back at {:.1} ms",
                 f(t_aux),
                 f(t_commit),
                 f(t_stage - t_commit),
+                f(t_pre - t_commit),
+                f(t_spawn - t_pre),
+                f(t_embed - t_spawn),
+                f(t_stage - t_embed),
                 f(t_aux - t_stage),
                 f(eng_wait),
                 f(t_enq),
@@ -1147,12 +1191,44 @@ impl GpuModel<'_> {
         self.rms_rows(scratch.x.ptr, w, scratch.x.ptr, d, b, round)
     }
 
+    /// `hc_pre_rms_rows`, and when the f16 copy of its output `x` feeds a fused Q6 GEMM (`w`, taking x as its input) that copy too: `hc_pre_norm_act_rows`
+    /// is `hc_pre_norm_rows` and `q6k_act_f16_75` in one launch (DSX_WAVE10_FUSE). Returns the rows `actq` then holds, for the GEMM to take (`gemv_t_b_act`);
+    /// None after the plain launches.
+    fn hc_pre_rms_rows_act(&self, scratch: &BatchScratch, mix: u64, w: &Buf, round: bool, b: usize, gemm: &super::DMat) -> Result<ActRows> {
+        let c = &self.m.cfg;
+        let d = c.dim;
+        if wave10_fuse() && batch_fuse() && d <= 8192 && d % 8 == 0 && gemm.cols == d && self.q6k_fusable(gemm, b) {
+            self.g.launch(
+                self.k["hc_pre_norm_act_rows"],
+                ((d as u32).div_ceil(1024), b as u32, 1),
+                1024,
+                0,
+                &[Arg::P(scratch.h.ptr), Arg::P(mix), Arg::P(scratch.x.ptr), Arg::P(w.ptr), Arg::I(d as i32), Arg::F(c.eps), Arg::I(round as i32), Arg::P(self.actq.ptr)],
+            )?;
+            return Ok(Some((scratch.x.ptr, d, b)));
+        }
+        self.hc_pre_rms_rows(scratch, mix, w, round, b)?;
+        Ok(None)
+    }
+
     /// Hyper-connection mixes of `b` rows of `scratch.h`, bit-identical to the single-token decode's `hc_mixes`
     /// (`hc_part` x 8 splits, then `hc_reduce` + the warp `hc_finish_w` = its `hc_reduce_finish`). Prefill's
-    /// `hc_mixes_rows` (`hc_dots_t`) sums the dots in another order.
+    /// `hc_mixes_rows` (`hc_dots_t`) sums the dots in another order. DSX_WAVE10_FUSE: one launch (`hc_part_fin`: the last block of a row reduces and finishes it).
     fn hc_mixes_dec(&self, scratch: &BatchScratch, fnw: &(super::DMat, Buf, Buf), out: u64, b: usize) -> Result<()> {
         let c = &self.m.cfg;
         let hcd = (c.hc * c.dim) as i32;
+        if wave10_fuse() {
+            return self.g.launch(
+                self.k["hc_part_fin"],
+                (25, b as u32, HC_SPLITS as u32),
+                256,
+                0,
+                &[
+                    Arg::P(fnw.0.buf.ptr), Arg::P(scratch.h.ptr), Arg::P(scratch.hc_part.ptr), Arg::I(hcd), Arg::I(HC_SPLITS as i32), Arg::F(c.eps), Arg::P(fnw.1.ptr), Arg::P(fnw.2.ptr),
+                    Arg::F(c.hc_eps), Arg::I(c.sinkhorn_iters as i32), Arg::P(out), Arg::P(scratch.hc_cnt.ptr),
+                ],
+            );
+        }
         self.g.launch(self.k["hc_part"], (25, b as u32, HC_SPLITS as u32), 256, 0, &[Arg::P(fnw.0.buf.ptr), Arg::P(scratch.h.ptr), Arg::P(scratch.hc_part.ptr), Arg::I(hcd), Arg::I(HC_SPLITS as i32)])?;
         self.g.launch(self.k["hc_reduce"], (b as u32, 1, 1), 32, 0, &[Arg::P(scratch.hc_part.ptr), Arg::P(out), Arg::I(hcd), Arg::I(HC_SPLITS as i32), Arg::F(c.eps)])?;
         self.g.launch(self.k["hc_finish_w"], ((b as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(out), Arg::P(fnw.1.ptr), Arg::P(fnw.2.ptr), Arg::F(c.hc_eps), Arg::I(c.sinkhorn_iters as i32), Arg::I(b as i32)])
