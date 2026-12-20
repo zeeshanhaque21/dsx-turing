@@ -1175,7 +1175,7 @@ impl GpuModel<'_> {
             self.rms_rows(hrow(pb.x.ptr, d), &l.attn_norm, hrow(pb.x.ptr, d), d, n, true)?;
             let tq = std::time::Instant::now();
             self.loop_swap_ring(li, pass);
-            let r = self.prefill_attention(pb, li, r0, n, tn, p0 + r0);
+            let r = self.prefill_attention(pb, li, r0, n, tn, p0 + r0, false);
             self.loop_swap_ring(li, pass);
             r?;
             if self.prof.is_some() {
@@ -1236,11 +1236,110 @@ impl GpuModel<'_> {
         self.g.launch(self.k["engram_gate_t"], (c.hc as u32, tn as u32, 1), 1024, 0, &[Arg::P(pb.h.ptr), Arg::P(pb.tmp_ptr()), Arg::P(l.engram_qk.as_ref().unwrap().ptr), Arg::I(c.dim as i32), Arg::F(c.eps)])
     }
 
+    /// The projections of one layer's attention that act on each row alone and come before the attention proper, for rows
+    /// `r0..r0 + n` of the flat row buffers (`x`, `pos`): Q (`q_a`, its norm, and unless the scratch shares Q's buffer `q_b` and
+    /// RoPE) and K/V (`kv`, norm, RoPE, the fp8 round trip). The results land at row `o0` of `qr`, `q` and `kv`: 0 for one
+    /// sequence's pass, `r0` for the one pass over all of a packed pass's rows (`attn_hoist_pre`).
+    fn attn_pre(&self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, o0: usize) -> Result<()> {
+        let c = &self.m.cfg;
+        let (d, hd, nh) = (c.dim, c.head_dim, c.n_heads);
+        let compressed = self.m.layers[li].ratio > 0;
+        let (x, posr) = (pb.x.ptr + (r0 * d * 4) as u64, pb.pos.ptr + (r0 * 4) as u64);
+        let qr = pb.qr.ptr + (o0 * c.q_lora * 4) as u64;
+        let q = pb.q.ptr + (o0 * nh * hd * 4) as u64;
+        let kv = pb.kv.ptr + (o0 * hd * 4) as u64;
+        let l = &self.layers[li];
+        let lora = self.cur_lora;
+        self.gemm_d(pb, &l.q_a, x, qr, n)?;
+        if let Some(lo) = &lora {
+            self.lora_add(&lo.wq_a, x, d, false, qr, c.q_lora, n, super::looped::Z_WQA, lo.scale)?;
+        }
+        self.rms_rows(qr, &l.q_a_norm, qr, c.q_lora, n, true)?;
+        if pb.tmp.is_some() {
+            self.gemm_d(pb, &l.q_b, qr, q, n)?;
+            if let Some(lo) = &lora {
+                self.lora_add(&lo.wq_b, qr, c.q_lora, false, q, nh * hd, n, super::looped::Z_WQB, lo.scale)?;
+            }
+            self.rope_rows(q, nh, hd, compressed, posr, n, false)?;
+        }
+        self.gemm_d(pb, &l.kv, x, kv, n)?;
+        if let Some(lo) = &lora {
+            self.lora_add(&lo.wkv, x, d, false, kv, hd, n, super::looped::Z_WKV, lo.scale)?;
+        }
+        self.rms_rows(kv, &l.kv_norm, kv, hd, n, false)?;
+        self.rope_rows(kv, 1, hd, compressed, posr, n, false)?;
+        self.fake_fp8(kv, n * hd)
+    }
+
+    /// What follows the attention kernel and acts on each row alone: the inverse RoPE and fp8 round trip of the attention output at
+    /// row `o0` of its buffer, the grouped `o_a`, `round_bf16` and `o_b`, into rows `r0..r0 + n` of `a`. Row `o0` is 0 for one
+    /// sequence's pass and `r0` after the attention of every sequence of a packed pass (`prefill_packed_layers`).
+    fn attn_post(&self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, o0: usize) -> Result<()> {
+        let c = &self.m.cfg;
+        let (d, hd, nh) = (c.dim, c.head_dim, c.n_heads);
+        let compressed = self.m.layers[li].ratio > 0;
+        let posr = pb.pos.ptr + (r0 * 4) as u64;
+        let o = pb.attn_out() + (o0 * nh * hd * 4) as u64;
+        let r = pb.r.ptr + (o0 * c.o_groups * c.o_lora * 4) as u64;
+        let l = &self.layers[li];
+        let lora = self.cur_lora;
+        self.rope_rows(o, nh, hd, compressed, posr, n, true)?;
+        if let Some(lo) = &lora {
+            self.lora_down(&lo.wo_a, o, nh * hd, false, n, super::looped::Z_WOA)?;
+        }
+        self.fake_fp8(o, n * nh * hd)?;
+        // grouped output projection: group gi takes o[:, gi*gsz..] -> r[:, gi*olora..]
+        let gsz = nh * hd / c.o_groups;
+        if n <= crate::handoff::MAXT && l.o_a.q6.is_some() && c.o_lora % 16 == 0 {
+            let (planes, _, _) = l.o_a.planes(0);
+            let [lo, hi, sc, d_p] = planes;
+            let oa_rows = c.o_groups * c.o_lora;
+            // a verify pass of `q6k_min_m` rows or more: one fused f16 tensor-core GEMM, the weights read once (each group reads its slice of
+            // the row, as in the batched step); false = it does not apply (Q5_K, fewer rows, DSX_VERIFY_Q6K_HMMA=0, a tiny chunk): the tile below
+            let fused = self.verify_hmma() && l.o_a.ty != GType::Q5K && self.gemv_q6k_hmma(&planes, oa_rows, gsz, o, nh * hd, r, oa_rows, n, c.o_lora, gsz)?;
+            if !fused {
+                let kn = if l.o_a.ty == GType::Q5K { "gemv_q5g4" } else { "gemv_q6g4" };
+                self.g.launch(
+                    self.k[kn],
+                    ((oa_rows as u32).div_ceil(16), 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(lo), Arg::P(o), Arg::P(r),
+                        Arg::I(oa_rows as i32), Arg::I(gsz as i32), Arg::I(n as i32), Arg::I((nh * hd) as i32), Arg::I(oa_rows as i32),
+                        Arg::P(hi), Arg::P(sc), Arg::P(d_p), Arg::I(c.o_lora as i32), Arg::I(gsz as i32),
+                    ],
+                )?;
+            }
+        } else {
+            for gi in 0..c.o_groups {
+                // gather the group's columns: o is [n][nh*hd]; GEMM with ld = nh*hd needs a strided input -> copy via to_f16 per row block
+                self.gemm_group(pb, &l.o_a, gi * c.o_lora, c.o_lora, gsz, o + (gi * gsz * 4) as u64, nh * hd, r + (gi * c.o_lora * 4) as u64, c.o_groups * c.o_lora, n)?;
+            }
+        }
+        let nr = n * c.o_groups * c.o_lora;
+        if let Some(lo) = &lora {
+            self.lora_up(&lo.wo_a, r, c.o_groups * c.o_lora, n, super::looped::Z_WOA, lo.scale)?;
+        }
+        self.g.launch(self.k["round_bf16"], ((nr as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(r), Arg::I(nr as i32)])?;
+        let a = pb.a.ptr + (r0 * d * 4) as u64;
+        self.gemm_d(pb, &l.o_b, r, a, n)?;
+        if let Some(lo) = &lora {
+            self.lora_add(&lo.wo_b, r, c.o_groups * c.o_lora, false, a, d, n, super::looped::Z_WOB, lo.scale)?;
+        }
+        Ok(())
+    }
+
     /// Attention half of layer `li` for chunk rows `r0..r0 + n` (`x` and `a` rows, the position and window-index tables
     /// and the indexer's candidate rows are indexed by chunk row). `pr0` is the absolute position of row `r0` in the
     /// sequence whose state is swapped in; `tn` = `r0 + n`. A packed pass calls it once per sequence with the sequence's
     /// own rows, so nothing of one sequence can reach another's caches.
-    fn prefill_attention(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, tn: usize, pr0: usize) -> Result<()> {
+    /// `hoisted`: a packed pass already ran the projections that act on each row alone over all its rows
+    /// (`attn_hoist_pre`), their results sit at row `r0` of `qr`, `q`, `kv`, `iq` and `iw`, and `attn_post` follows over all the
+    /// rows at once (this sequence's attention output is at row `r0` of its buffer); else they run here (`attn_pre`,
+    /// `attn_post`), at row 0 of those buffers, as before.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_attention(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, tn: usize, pr0: usize, hoisted: bool) -> Result<()> {
         let m = self.m;
         let c = &m.cfg;
         let (d, hd, nh, w) = (c.dim, c.head_dim, c.n_heads, c.window);
@@ -1249,30 +1348,20 @@ impl GpuModel<'_> {
         let rowp = |base: u64, width: usize, bytes: usize| base + (r0 * width * bytes) as u64;
         let x = rowp(pb.x.ptr, d, 4);
         let posr = rowp(pb.pos.ptr, 1, 4);
-        let l = &self.layers[li];
+        // where this sequence's rows sit in qr, q, kv, the attention output, iq and iw
+        let o0 = if hoisted { r0 } else { 0 };
+        let at0 = |base: u64, width: usize| base + (o0 * width * 4) as u64;
         let lora = self.cur_lora;
-        self.gemm_d(pb, &l.q_a, x, pb.qr.ptr, n)?;
-        if let Some(lo) = &lora {
-            self.lora_add(&lo.wq_a, x, d, false, pb.qr.ptr, c.q_lora, n, super::looped::Z_WQA, lo.scale)?;
+        if !hoisted {
+            self.attn_pre(pb, li, r0, n, 0)?;
         }
-        self.rms_rows(pb.qr.ptr, &l.q_a_norm, pb.qr.ptr, c.q_lora, n, true)?;
-        if pb.tmp.is_some() {
-            self.gemm_d(pb, &l.q_b, pb.qr.ptr, pb.q.ptr, n)?;
-            if let Some(lo) = &lora {
-                self.lora_add(&lo.wq_b, pb.qr.ptr, c.q_lora, false, pb.q.ptr, nh * hd, n, super::looped::Z_WQB, lo.scale)?;
-            }
-            self.rope_rows(pb.q.ptr, nh, hd, compressed, posr, n, false)?;
-        }
-        self.gemm_d(pb, &l.kv, x, pb.kv.ptr, n)?;
-        if let Some(lo) = &lora {
-            self.lora_add(&lo.wkv, x, d, false, pb.kv.ptr, hd, n, super::looped::Z_WKV, lo.scale)?;
-        }
-        self.rms_rows(pb.kv.ptr, &l.kv_norm, pb.kv.ptr, hd, n, false)?;
-        self.rope_rows(pb.kv.ptr, 1, hd, compressed, posr, n, false)?;
-        self.fake_fp8(pb.kv.ptr, n * hd)?;
+        let l = &self.layers[li];
         // combined window rows: [ring (W) | chunk rows]; this pass covers chunk rows r0..r0+n
         self.g.dtod(pb.wins.ptr, l.window.ptr, w * hd * 2)?;
-        self.store_bf16(pb.kv.ptr, pb.wins.ptr + ((w + r0) * hd * 2) as u64, n * hd)?;
+        if !hoisted {
+            // (a hoisted pass stored the chunk rows of every sequence at once)
+            self.store_bf16(pb.kv.ptr, pb.wins.ptr + ((w + r0) * hd * 2) as u64, n * hd)?;
+        }
         // the ring keeps the newest W positions for decode
         self.g.launch(self.k["ring_scatter"], (n as u32, 1, 1), 128, 0, &[Arg::P(pb.wins.ptr + ((w + r0) * hd * 2) as u64), Arg::P(l.window.ptr), Arg::I(pr0 as i32), Arg::I(n as i32), Arg::I(w as i32), Arg::I(hd as i32)])?;
         let mut kcomp = 0usize;
@@ -1319,7 +1408,7 @@ impl GpuModel<'_> {
             // index keys from this chunk's latents (owners), then queries for the n rows
             if c.index_sources.contains(&li) {
                 let tq = std::time::Instant::now();
-                self.prefill_indexer(pb, li, r0, n, pr0, new_lat, &lat_pos)?;
+                self.prefill_indexer(pb, li, r0, n, pr0, new_lat, &lat_pos, hoisted)?;
                 if self.prof.is_some() {
                     self.g.sync()?;
                     *self.prof.as_mut().unwrap().entry("prefill . indexer").or_default() += tq.elapsed().as_secs_f64();
@@ -1339,6 +1428,8 @@ impl GpuModel<'_> {
         // Finish every scratch user before Q overwrites the shared buffer. Indexer
         // queries use qr, so delaying q_b leaves their values and all equations unchanged.
         if pb.tmp.is_none() {
+            // (never hoisted: `prefill_packed_layers` hoists only where Q has a buffer of its own, so o0 is 0 here)
+            debug_assert!(!hoisted);
             let l = &self.layers[li];
             self.gemm_d(pb, &l.q_b, pb.qr.ptr, pb.q.ptr, n)?;
             if let Some(lo) = &lora {
@@ -1350,62 +1441,42 @@ impl GpuModel<'_> {
         let l = &self.layers[li];
         let comp_ptr = if kcomp > 0 { self.layers[self.comp_src].comp_cache.as_ref().unwrap().ptr } else { 0 };
         let cidx = rowp(pb.compidx.ptr, c.idx_topk, 4);
+        // this sequence's queries and the rows its attention writes
+        let (q, o) = (at0(pb.q.ptr, nh * hd), at0(pb.attn_out(), nh * hd));
         if self.prof.is_some() {
             self.g.sync()?;
         }
         let tq = std::time::Instant::now();
         if n > 8 {
             // many queries: tensor-core kernel (5x the CUDA-core one at 4K tokens, same results to a bf16 step)
-            pb.attn_tc.launch(&self.g, pb.q.ptr, pb.wins.ptr, rowp(pb.winidx.ptr, w, 4), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.attn_out(), n, nh, hd)?;
+            pb.attn_tc.launch(&self.g, q, pb.wins.ptr, rowp(pb.winidx.ptr, w, 4), w, comp_ptr, cidx, kcomp, l.sinks.ptr, o, n, nh, hd)?;
         } else {
-            self.sparse_attn_small(n, pb.q.ptr, pb.wins.ptr, rowp(pb.winidx.ptr, w, 4), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.attn_out())?;
+            self.sparse_attn_small(n, q, pb.wins.ptr, rowp(pb.winidx.ptr, w, 4), w, comp_ptr, cidx, kcomp, l.sinks.ptr, o)?;
         }
         if self.prof.is_some() {
             self.g.sync()?;
             *self.prof.as_mut().unwrap().entry("prefill . sparse_attn kernel").or_default() += tq.elapsed().as_secs_f64();
         }
-        self.rope_rows(pb.attn_out(), nh, hd, compressed, posr, n, true)?;
-        if let Some(lo) = &lora {
-            self.lora_down(&lo.wo_a, pb.attn_out(), nh * hd, false, n, super::looped::Z_WOA)?;
+        if !hoisted {
+            self.attn_post(pb, li, r0, n, 0)?;
         }
-        self.fake_fp8(pb.attn_out(), n * nh * hd)?;
-        // grouped output projection: group gi takes o[:, gi*gsz..] -> r[:, gi*olora..]
-        let gsz = nh * hd / c.o_groups;
-        if n <= crate::handoff::MAXT && l.o_a.q6.is_some() && c.o_lora % 16 == 0 {
-            let (planes, _, _) = l.o_a.planes(0);
-            let [lo, hi, sc, d_p] = planes;
-            let oa_rows = c.o_groups * c.o_lora;
-            // a verify pass of `q6k_min_m` rows or more: one fused f16 tensor-core GEMM, the weights read once (each group reads its slice of
-            // the row, as in the batched step); false = it does not apply (Q5_K, fewer rows, DSX_VERIFY_Q6K_HMMA=0, a tiny chunk): the tile below
-            let fused = self.verify_hmma() && l.o_a.ty != GType::Q5K && self.gemv_q6k_hmma(&planes, oa_rows, gsz, pb.attn_out(), nh * hd, pb.r.ptr, oa_rows, n, c.o_lora, gsz)?;
-            if !fused {
-                let kn = if l.o_a.ty == GType::Q5K { "gemv_q5g4" } else { "gemv_q6g4" };
-                self.g.launch(
-                    self.k[kn],
-                    ((oa_rows as u32).div_ceil(16), 1, 1),
-                    128,
-                    0,
-                    &[
-                        Arg::P(lo), Arg::P(pb.attn_out()), Arg::P(pb.r.ptr),
-                        Arg::I(oa_rows as i32), Arg::I(gsz as i32), Arg::I(n as i32), Arg::I((nh * hd) as i32), Arg::I(oa_rows as i32),
-                        Arg::P(hi), Arg::P(sc), Arg::P(d_p), Arg::I(c.o_lora as i32), Arg::I(gsz as i32),
-                    ],
-                )?;
-            }
-        } else {
-            for gi in 0..c.o_groups {
-                // gather the group's columns: o is [n][nh*hd]; GEMM with ld = nh*hd needs a strided input -> copy via to_f16 per row block
-                self.gemm_group(pb, &l.o_a, gi * c.o_lora, c.o_lora, gsz, pb.attn_out() + (gi * gsz * 4) as u64, nh * hd, pb.r.ptr + (gi * c.o_lora * 4) as u64, c.o_groups * c.o_lora, n)?;
-            }
-        }
-        let nr = n * c.o_groups * c.o_lora;
-        if let Some(lo) = &lora {
-            self.lora_up(&lo.wo_a, pb.r.ptr, c.o_groups * c.o_lora, n, super::looped::Z_WOA, lo.scale)?;
-        }
-        self.g.launch(self.k["round_bf16"], ((nr as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.r.ptr), Arg::I(nr as i32)])?;
-        self.gemm_d(pb, &l.o_b, pb.r.ptr, rowp(pb.a.ptr, d, 4), n)?;
-        if let Some(lo) = &lora {
-            self.lora_add(&lo.wo_b, pb.r.ptr, c.o_groups * c.o_lora, false, rowp(pb.a.ptr, d, 4), d, n, super::looped::Z_WOB, lo.scale)?;
+        Ok(())
+    }
+
+    /// The part of a packed pass's attention at layer `li` that acts on each row alone and comes first, run once over rows
+    /// `r0..r0 + n` (every sequence's rows at once) where `prefill_attention` would run it once per sequence: Q and K/V
+    /// (`attn_pre`), the chunk rows of the window buffer, and the indexer's queries and head weights (`index_queries`) on a layer
+    /// that has an indexer. Every weight is read once, not once per sequence; each result sits at the flat row it has everywhere
+    /// else, so the sequence that owns rows `r0'..r0' + n'` finds them at row `r0'` (`prefill_attention` with `hoisted`).
+    fn attn_hoist_pre(&self, pb: &PrefillBufs, li: usize, r0: usize, n: usize) -> Result<()> {
+        let c = &self.m.cfg;
+        let (hd, w) = (c.head_dim, c.window);
+        self.attn_pre(pb, li, r0, n, r0)?;
+        // the chunk rows of the combined window buffer [ring (W) | rows of every sequence]: the ring part is each sequence's own
+        // (`prefill_attention` copies it in), the rows are row-independent
+        self.store_bf16(pb.kv.ptr + (r0 * hd * 4) as u64, pb.wins.ptr + ((w + r0) * hd * 2) as u64, n * hd)?;
+        if self.m.layers[li].ratio > 0 && c.index_sources.contains(&li) {
+            self.index_queries(pb, li, r0, n, r0)?;
         }
         Ok(())
     }
@@ -1439,12 +1510,33 @@ impl GpuModel<'_> {
         g.gemm_f16(pb.act16.ptr, pb.w16.ptr, y, n, k, rows, ldy)
     }
 
+    /// The indexer's queries (`idx_q_b` of the normed `q_a` rows at row `o0` of `qr`, RoPE at the rows' positions, fp4 round trip) and
+    /// per-head weights (`idx_proj` of `x`, scaled) for rows `r0..r0 + n` of the flat row buffers, into row `o0` of `iq` and `iw`
+    fn index_queries(&self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, o0: usize) -> Result<()> {
+        let c = &self.m.cfg;
+        let (id, nhh, d) = (c.idx_dim, c.idx_heads, c.dim);
+        let l = &self.layers[li];
+        let x = pb.x.ptr + (r0 * d * 4) as u64;
+        let qr = pb.qr.ptr + (o0 * c.q_lora * 4) as u64;
+        let iq = pb.iq.ptr + (o0 * nhh * id * 4) as u64;
+        let iw = pb.iw.ptr + (o0 * nhh * 4) as u64;
+        self.gemm(pb, l.idx_q_b.as_ref().unwrap(), qr, iq, n)?;
+        self.rope_rows(iq, nhh, id, true, pb.pos.ptr + (r0 * 4) as u64, n, false)?;
+        self.fake_fp4(iq, n * nhh * id, 32, false)?;
+        self.gemm(pb, l.idx_proj.as_ref().unwrap(), x, iw, n)?;
+        let wscale = (id as f32).powf(-0.5) * (nhh as f32).powf(-0.5);
+        self.g.launch(self.k["scale_bf16"], (((n * nhh) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(iw), Arg::I((n * nhh) as i32), Arg::F(wscale)])
+    }
+
+    /// `hoisted`: `attn_hoist_pre` already projected this layer's index queries for every row of the pass (at row `r0` of `iq` and `iw`)
     #[allow(clippy::too_many_arguments)]
-    fn prefill_indexer(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, pr0: usize, new_lat: usize, lat_pos: &[i32]) -> Result<()> {
+    fn prefill_indexer(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, pr0: usize, new_lat: usize, lat_pos: &[i32], hoisted: bool) -> Result<()> {
         let m = self.m;
         let c = &m.cfg;
         let ratio = m.layers[li].ratio;
-        let (id, nhh, d) = (c.idx_dim, c.idx_heads, c.dim);
+        let (id, nhh) = (c.idx_dim, c.idx_heads);
+        // where this sequence's rows sit in iq and iw
+        let o0 = if hoisted { r0 } else { 0 };
         if c.kv_sources.contains(&li) {
             if new_lat > 0 {
                 let l = &self.layers[li];
@@ -1460,14 +1552,9 @@ impl GpuModel<'_> {
             }
             self.idxk_src = li;
         }
-        let l = &self.layers[li];
-        let x = pb.x.ptr + (r0 * d * 4) as u64;
-        self.gemm(pb, l.idx_q_b.as_ref().unwrap(), pb.qr.ptr, pb.iq.ptr, n)?;
-        self.rope_rows(pb.iq.ptr, nhh, id, true, pb.pos.ptr + (r0 * 4) as u64, n, false)?;
-        self.fake_fp4(pb.iq.ptr, n * nhh * id, 32, false)?;
-        self.gemm(pb, l.idx_proj.as_ref().unwrap(), x, pb.iw.ptr, n)?;
-        let wscale = (id as f32).powf(-0.5) * (nhh as f32).powf(-0.5);
-        self.g.launch(self.k["scale_bf16"], (((n * nhh) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.iw.ptr), Arg::I((n * nhh) as i32), Arg::F(wscale)])?;
+        if !hoisted {
+            self.index_queries(pb, li, r0, n, 0)?;
+        }
         let kc = self.layers[self.idxk_src].idx_cache.as_ref().unwrap().ptr;
         let nbmax = self.max_ctx / c.cand_block + 1;
         let cone = self.cone(); // decoder queries whose candidate masks layer 20 keeps
@@ -1487,7 +1574,7 @@ impl GpuModel<'_> {
                 continue;
             }
             self.up(pb, pb.ns.ptr, &ns)?;
-            let (qp, wp) = (pb.iq.ptr + (s0 * nhh * id * 4) as u64, pb.iw.ptr + (s0 * nhh * 4) as u64);
+            let (qp, wp) = (pb.iq.ptr + ((o0 + s0) * nhh * id * 4) as u64, pb.iw.ptr + ((o0 + s0) * nhh * 4) as u64);
             if tc75 {
                 // 4 queries per block; the position tiles split over `seg` blocks per query group so ~6 blocks per SM queue (3 resident)
                 let qb = rows.div_ceil(4);
@@ -1867,6 +1954,32 @@ pub struct PackedSeq<'t> {
     pub last: bool,
 }
 
+/// -1: `DSX_PACKED_HOIST` not read yet, else 0 / 1 (`PackedSeq::hoist`)
+static PACKED_HOIST: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+impl PackedSeq<'_> {
+    /// DSX_PACKED_HOIST=0: each sequence of a packed pass projects its own Q, K/V, indexer queries and attention output (Wave 9B, the A/B
+    /// baseline). Default 1: those projections run once over all the pass's rows (`GpuModel::attn_hoist_pre`, `attn_post`), so each
+    /// attention weight is dequantized and read once a layer, not once a sequence. A pass whose prefill buffers share Q with the
+    /// scratch (DSX_PREFILL_REUSE_BUFFERS=1) never hoists.
+    pub fn hoist() -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        match PACKED_HOIST.load(Relaxed) {
+            -1 => {
+                let on = !std::env::var("DSX_PACKED_HOIST").is_ok_and(|v| v == "0");
+                PACKED_HOIST.store(on as i8, Relaxed);
+                on
+            }
+            v => v == 1,
+        }
+    }
+
+    /// Switch `hoist` for this process, from here on (an in-process A/B: the `gpu_packed_prefill` timing probe)
+    pub fn set_hoist(on: bool) {
+        PACKED_HOIST.store(on as i8, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Where each sequence of a packed pass sits in the flat `[total][..]` row buffers. Sequences that end their prompt go last:
 /// only they run the decoder half, so their rows `fin0..total` are the one contiguous range its layers work on.
 pub(crate) struct PackLayout {
@@ -1942,9 +2055,11 @@ impl GpuModel<'_> {
     /// Everything that does not depend on which sequence a row belongs to runs once over all `total` rows as one
     /// `[total][..]` pass: the embeddings, hyper-connection mixes and norms, the router, the shared expert, the routed
     /// experts (each streamed or computed once for every row that picked it, where `total` single passes read it `total`
-    /// times), the Engram gate. What is per sequence runs once per sequence on that sequence's rows, with its KV slot swapped
-    /// in (`swap_slot`): the window, compressed KV and indexer caches, the RoPE positions (`pack_tables`), the sparse indexer
-    /// and the causal attention. The head runs on the last row of each sequence that ends its prompt.
+    /// times), the Engram gate, and (`PackedSeq::hoist`, DSX_PACKED_HOIST=0 turns it off) the attention's projections that act on
+    /// each row alone: `q_a`, `q_b`, `kv`, the indexer's queries, `o_a`, `o_b`. What is per sequence runs once per sequence on
+    /// that sequence's rows, with its KV slot swapped in (`swap_slot`): the window, compressed KV and indexer caches, the
+    /// compressor and the indexer's keys, scores and top-k, and the causal attention (the RoPE positions are one table,
+    /// `pack_tables`). The head runs on the last row of each sequence that ends its prompt.
     ///
     /// Falls back to one `prefill_slot_chunk` per sequence (same results as calling them yourself) with
     /// DSX_PACKED_PREFILL=0, a single sequence, or when the pass cannot be packed (`can_pack`).
@@ -2093,6 +2208,10 @@ impl GpuModel<'_> {
         let c = &m.cfg;
         let (d, hc) = (c.dim, c.hc);
         let total = lay.total;
+        // The projections that act on each row alone run once over the rows of all the sequences (`attn_hoist_pre`, `attn_post`), not
+        // once per sequence, unless DSX_PACKED_HOIST=0 or Q shares its buffer with the scratch the GEMMs use (DSX_PREFILL_REUSE_BUFFERS=1:
+        // Q and the attention output would be overwritten by a later sequence's GEMMs before the sequence that owns them ran)
+        let hoist = PackedSeq::hoist() && pb.tmp.is_some() && pb.o.is_some();
         for vi in 0..self.n_visits() {
             let (li, pass) = self.visit(vi);
             let enc = li <= c.cand_layer; // layers 0..=20 see every row
@@ -2112,15 +2231,21 @@ impl GpuModel<'_> {
             self.hc_mixes_rows(&l.hc_attn, hrow(pb.h.ptr, hc * d), hrow(pb.mix_a.ptr, 24), n)?;
             self.g.launch(self.k["hc_pre"], (n as u32, 1, 1), 256, 0, &[Arg::P(hrow(pb.h.ptr, hc * d)), Arg::P(hrow(pb.mix_f.ptr, 24)), Arg::I(0), Arg::P(hrow(pb.x.ptr, d)), Arg::I(d as i32)])?;
             self.rms_rows(hrow(pb.x.ptr, d), &l.attn_norm, hrow(pb.x.ptr, d), d, n, true)?;
+            if hoist {
+                self.attn_hoist_pre(pb, li, r0, n)?;
+            }
             for (k, s) in ord.iter().enumerate() {
                 if !enc && !s.last {
                     continue;
                 }
                 let slot = &mut slots[s.slot];
                 self.swap_slot(slot);
-                let r = self.prefill_attention(pb, li, lay.off[k], s.tokens.len(), lay.off[k] + s.tokens.len(), p0s[k]);
+                let r = self.prefill_attention(pb, li, lay.off[k], s.tokens.len(), lay.off[k] + s.tokens.len(), p0s[k], hoist);
                 self.swap_slot(slot);
                 r?;
+            }
+            if hoist {
+                self.attn_post(pb, li, r0, n, r0)?;
             }
             self.g.launch(self.k["hc_post"], (n as u32, 1, 1), 256, 0, &[Arg::P(hrow(pb.h.ptr, hc * d)), Arg::P(hrow(pb.a.ptr, d)), Arg::P(hrow(pb.mix_a.ptr, 24)), Arg::I(d as i32)])?;
             // ffn half

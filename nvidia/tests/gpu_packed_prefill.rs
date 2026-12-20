@@ -19,8 +19,11 @@
 //! indexer row counts must be equal exactly. The older top-1 assertion (equal tokens wherever the serial margin exceeds 0.5) is
 //! gone: the floor itself flips the top-1 token on 2 of 4 prompts, so it is printed, not asserted.
 //! Each scenario prints its nrms, the top-1 agreement and both wall times (run with `--nocapture`; DSX_TEST_LAYERS=1 also
-//! prints every layer); run with DSX_PACKED_PREFILL unset or 1. One `#[test]`: the model is loaded once, and two tests
-//! running side by side would not fit the GPUs.
+//! prints every layer); run with DSX_PACKED_PREFILL and DSX_PACKED_HOIST unset or 1, and DSX_PREFILL_REUSE_BUFFERS unset (it
+//! keeps a packed pass from hoisting the attention projections out of the per-sequence loop, which is what these scenarios
+//! must cover: one scenario also runs with the hoist off, the per-sequence path DSX_PACKED_HOIST=0 keeps). One `#[test]`:
+//! the model is loaded once, and two tests running side by side would not fit the GPUs. `packed_hoist_timing` (`#[ignore]`,
+//! run it alone: `-- --ignored --nocapture`) times one 8 x 32-token packed pass with the hoist on and off in one process.
 use dsx::gpumodel::{GpuModel, KvSlot, PackedSeq, Placement};
 use dsx::model::Model;
 use std::collections::HashMap;
@@ -313,6 +316,7 @@ fn packed_prefill_matches_serial_prefill() {
     // the passes below must really pack (else `prefill_packed` serves them one by one and the comparison is empty): the
     // largest takes 280 rows
     assert!(dsx::gpumodel::packed_prefill_enabled(), "run with DSX_PACKED_PREFILL unset or 1");
+    assert!(PackedSeq::hoist(), "run with DSX_PACKED_HOIST unset or 1: the scenarios below are the hoisted path's parity test");
     assert!(rig.gm.cone().min(CHUNK) >= 280, "the prefill chunk or the decoder cone is below the 280 rows of the 8-sequence pass");
     // the floor: the same prompts prefilled serially in two different chunk splits differ by this much with no packing involved
     rig.floor("serial floor", &[(vec![32], vec![16, 16]), (vec![40], vec![13, 27]), (vec![36], vec![20, 16]), (vec![33], vec![16, 17])]);
@@ -321,11 +325,20 @@ fn packed_prefill_matches_serial_prefill() {
     rig.scenario("2 sequences", &[vec![32], vec![40]]);
     rig.scenario("4 sequences", &[vec![17], vec![33], vec![64], vec![5]]);
     rig.scenario("8 sequences", &(0..8).map(|i| vec![28 + 2 * i]).collect::<Vec<_>>());
+    // the same pass with each sequence projecting its own rows (DSX_PACKED_HOIST=0, Wave 9B's pass): the A arm of the A/B must still hold
+    PackedSeq::set_hoist(false);
+    rig.scenario("8 sequences, per-sequence projections", &(0..8).map(|i| vec![28 + 2 * i]).collect::<Vec<_>>());
+    PackedSeq::set_hoist(true);
     // later chunks start at non-zero positions (odd and even, one past a wrapped window ring): step 0 packs chunks that do
     // not end their prompt (no decoder half), step 1 the ones that do
     rig.scenario("chunked prompts", &[vec![40, 30], vec![21, 30], vec![60, 30], vec![11, 31], vec![100, 100]]);
     // one pass with sequences that end their prompt next to sequences that do not (they run the encoder half only)
     rig.scenario("mixed finishing and continuing", &[vec![20], vec![33, 47], vec![15, 30], vec![9], vec![64, 8]]);
+    // totals of at most 8 rows (`MAXT`): the hoisted projections take decode's GEMV and o_a its fused kernel, at a non-zero row
+    // offset where the decoder half starts after a sequence that does not end its prompt (step 0 of the second: only sequence 1
+    // runs the decoder, from flat row 3)
+    rig.scenario("tiny pass", &[vec![3], vec![4]]);
+    rig.scenario("tiny pass, decoder range from row 3", &[vec![3, 2], vec![2]]);
     a_sequence_does_not_depend_on_its_neighbours(&mut rig);
 }
 
@@ -361,4 +374,57 @@ fn a_sequence_does_not_depend_on_its_neighbours(rig: &mut Rig<'_>) {
         eprintln!("neighbours: {what} nrms {d:.2e}");
         assert!(d <= rig.kv_limit(&what), "{what} depends on the neighbours: nrms {d:.4} over {:.4}", rig.kv_limit(&what));
     }
+}
+
+/// Wall time of one packed pass of 8 prompts of 32 tokens, each ending its prompt, with the attention projections hoisted
+/// (`PackedSeq::hoist`, DSX_PACKED_HOIST=1: q_a, q_b, kv, the indexer's queries, o_a and o_b run once over the 256 rows) and
+/// without (per sequence, as in Wave 9B), both in this process: one untimed warm-up pass, then legs in the order hoisted,
+/// per sequence, per sequence, hoisted. Prints each leg's milliseconds and the nrms between the two paths' logits (they differ by
+/// rounding only, as a packed pass differs from a serial one). Run alone: `--ignored --nocapture` (it loads the model).
+#[test]
+#[ignore]
+fn packed_hoist_timing() {
+    let Some(m) = load() else {
+        eprintln!("gpu_packed_prefill: DSX_TEST_GGUF not set, skipped");
+        return;
+    };
+    let mut rig = make_rig(&m).expect("engine setup");
+    assert!(dsx::gpumodel::packed_prefill_enabled(), "run with DSX_PACKED_PREFILL unset or 1");
+    let vocab = m.cfg.vocab;
+    let prompts: Vec<Vec<u32>> = (0..SEQS).map(|i| prompt(i as u64, 32, vocab)).collect();
+    let run = |rig: &mut Rig<'_>, hoist: bool| -> (f64, Vec<Vec<f32>>) {
+        PackedSeq::set_hoist(hoist);
+        // counters back to 0 and the window rings cleared, so every leg starts from the same state
+        for s in &mut rig.slots[..SEQS] {
+            s.reset();
+            for l in &s.layers {
+                rig.gm.g.memset(l.window.ptr, l.window.bytes).expect("clear a window ring");
+            }
+        }
+        let seqs: Vec<PackedSeq<'_>> = prompts.iter().enumerate().map(|(i, t)| PackedSeq { slot: i, tokens: t, last: true }).collect();
+        let t0 = Instant::now();
+        let out = rig.gm.prefill_packed(&mut rig.slots, &seqs).expect("packed prefill");
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        (ms, out.into_iter().map(|o| o.expect("every sequence ends its prompt, so it returns logits")).collect())
+    };
+    run(&mut rig, true);
+    // [per sequence, hoisted]
+    let (mut legs, mut logits): ([Vec<f64>; 2], [Vec<Vec<f32>>; 2]) = ([vec![], vec![]], [vec![], vec![]]);
+    for hoist in [true, false, false, true] {
+        let (ms, l) = run(&mut rig, hoist);
+        legs[hoist as usize].push(ms);
+        logits[hoist as usize] = l;
+    }
+    PackedSeq::set_hoist(true);
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let d = logits[0].iter().zip(&logits[1]).map(|(a, b)| nrms(a, b)).fold(0f64, f64::max);
+    eprintln!(
+        "packed pass of {SEQS} x 32 tokens: per sequence {:.0} ms (legs {:.0?}), hoisted {:.0} ms (legs {:.0?}): hoisted takes {:.2} of the per-sequence time; logits nrms between the two {d:.2e}",
+        mean(&legs[0]),
+        legs[0],
+        mean(&legs[1]),
+        legs[1],
+        mean(&legs[1]) / mean(&legs[0])
+    );
+    assert!(d <= rig.logits_limit(), "hoisted and per-sequence logits are unrelated: nrms {d:.4} over {:.4}", rig.logits_limit());
 }
