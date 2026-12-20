@@ -758,6 +758,11 @@ extern "C" __global__ void __launch_bounds__(128, 2) iq1s_gemm_hmma75_t64(const 
 // pass. The warps still take the groups gi % KSPLIT of a pass in order, so each warp adds the same groups in the same order as in the SG = 4 kernels and the
 // bits of a row are those of q6k_gemm_hmma75_m16_r32 / r16 (the emulator and the GPU test check it bit for bit).
 // Static smem: 14.3 / 19.5 kB (m16 / m32, r64), 3 blocks per SM. Alignment: lo 16 B, hi 8 B, sc / d 2 B, x 16 B (ldx % 8 == 0, xgs % 8 == 0).
+// Wave 11B (every row below has the bits of the m8 kernel it replaces, the emulator and the GPU test check it): _pair runs two plain GEMVs over one x in one launch (q_a + kv: kv's 32
+// blocks left 36 of 68 SMs idle; sh_gate + sh_up), _swiglu reads the gate AND the up rows of a block against one x tile (the x tile staged once for both) and writes
+// h = bf16(silu(min(g, lim)) * clamp(u, -lim, lim)) from the accumulators, and _k512 takes two 256-weight chunks per pass (twice the contiguous bytes per row and pass, half
+// the barriers, k % 512 == 0), folding each chunk's d where its groups end. ptxas sm_75: _pair 76 regs / 8960 B (as m8_r16), _swiglu 123 / 13312 (4 blocks per SM), _k512 r16 121 / 17152
+// (3), r32 149 / 25600 (2), all with 0 spills.
 // =============================================================================================================
 // q6h:begin
 #define Q6H_SG 4  // 32-weight groups staged per pass (a 256-weight chunk is two passes)
@@ -816,24 +821,44 @@ __device__ __forceinline__ uint4 q6h_dec(const uint8_t *rec, int c) {
   return q6h_entry(*(const uint32_t *)(rec + 4 * c), *(const uint32_t *)(rec + 16 + 4 * (c >> 1)), c, *(const int8_t *)(rec + 24 + (c >> 1)));
 }
 
-template <int WR, int KSPLIT, int TT, int SG = Q6H_SG>
+// `Q6Up`: the second weight set and the clamp of the fused gate + up + SwiGLU kernel (q6h_gemm NSET = 2; the first set is the gate, `y` the f32 h rows)
+struct Q6Up {
+  const uint8_t *lo, *hi;
+  const int8_t *sc;
+  const __half *d;
+  float lim;
+};
+
+// swiglu (dsx.cu) of one gate / up pair with the weight 1: h = bf16(silu(min(g, lim)) * clamp(u, -lim, lim))
+__device__ __forceinline__ float q6h_swiglu(float g, float u, float lim) {
+  const float gv = fminf(g, lim), uv = fminf(fmaxf(u, -lim), lim);
+  return bf16r(gv / (1.f + expf(-gv)) * uv);
+}
+
+// bx: the block's index within its matrix (blockIdx.x; the pair kernel offsets it for its second matrix). NSET = 2: every warp reads the rows n0 .. of BOTH weight
+// sets (`lo` .. and `up`) against the one x tile and the epilogue writes swiglu(gate, up): each row's bits are those of NSET = 1 (same groups, same order).
+// SG = 16: a pass is two 256-weight chunks (k % 512 == 0): the d of each is folded where its groups end, so a row's bits are those of SG = 8.
+template <int WR, int KSPLIT, int TT, int SG = Q6H_SG, int NSET = 1>
 __device__ __forceinline__ void q6h_gemm(const uint8_t *__restrict__ lo, const __half *__restrict__ x, const float *__restrict__ xs, float *__restrict__ y, int rows,
                                          int k, int T, int ldx, int ldy, const uint8_t *__restrict__ hi, const int8_t *__restrict__ sc,
-                                         const __half *__restrict__ d, int rpg, int xgs) {
-  constexpr int NT = WR * KSPLIT * 32, BN = WR * 16, BM = TT * 8;
+                                         const __half *__restrict__ d, int rpg, int xgs, int bx, const Q6Up &up = Q6Up()) {
+  constexpr int NT = WR * KSPLIT * 32, BN = WR * 16, BM = TT * 8, NROW = NSET * BN;
   constexpr int RSA = SG * 64 + 64, WSA = SG * 32 + 16;  // x tile row stride (64 mod 128: conflict-free LDS.128) and record row stride, bytes
-  constexpr int NPAIR = BN * SG, NPP = (NPAIR + NT - 1) / NT, PRE = BM * SG * 4 / NT;
-  constexpr int XRED = (KSPLIT - 1) * WR * TT * 512, XSZ = BM * RSA > XRED ? BM * RSA : XRED;
-  static_assert(NT == 128 && (BM * SG * 4) % NT == 0 && SG % KSPLIT == 0 && (SG == 4 || SG == 8), "staging maps whole 16-byte segments to threads; a chunk is 1 or 2 passes");
-  __shared__ __align__(16) uint8_t Ws[BN * WSA];
+  constexpr int NPAIR = NROW * SG, NPP = (NPAIR + NT - 1) / NT, PRE = BM * SG * 4 / NT;
+  constexpr int XRED = (KSPLIT - 1) * WR * TT * 512 * NSET, XSZ = BM * RSA > XRED ? BM * RSA : XRED;
+  static_assert(NT == 128 && (BM * SG * 4) % NT == 0 && SG % KSPLIT == 0 && (SG == 4 || SG == 8 || SG == 16) && (NSET == 1 || NSET == 2),
+                "staging maps whole 16-byte segments to threads; a chunk is 1 or 2 passes, a pass 1 or 2 chunks");
+  __shared__ __align__(16) uint8_t Ws[NROW * WSA];
   __shared__ __align__(16) uint8_t Xs[XSZ];
   const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, c = lane & 3, wid = tid >> 5, wr = wid / KSPLIT, ks = wid % KSPLIT;
-  const int n0 = blockIdx.x * BN, nch = k >> 8, npass = nch * (8 / SG);
+  const int n0 = bx * BN, nch = k >> 8, npass = nch * 8 / SG;
   x += (size_t)(min(n0, rows - 1) / rpg) * xgs;  // every row of the block reads the same x slice (host: rpg % BN == 0)
 
-  float acc[TT][4], part[TT][4];
+  float acc[NSET][TT][4], part[NSET][TT][4];
 #pragma unroll
-  for (int tt = 0; tt < TT; tt++) acc[tt][0] = acc[tt][1] = acc[tt][2] = acc[tt][3] = part[tt][0] = part[tt][1] = part[tt][2] = part[tt][3] = 0.f;
+  for (int s = 0; s < NSET; s++)
+#pragma unroll
+    for (int tt = 0; tt < TT; tt++) acc[s][tt][0] = acc[s][tt][1] = acc[s][tt][2] = acc[s][tt][3] = part[s][tt][0] = part[s][tt][1] = part[s][tt][2] = part[s][tt][3] = 0.f;
 
   uint4 wl[NPP], pre[PRE];
   uint2 wh[NPP];
@@ -848,12 +873,16 @@ __device__ __forceinline__ void q6h_gemm(const uint8_t *__restrict__ lo, const _
     for (int i = 0; i < NPP; i++) {
       const int pp = tid + i * NT, q = pp % SG, r = pp / SG;
       if (NPAIR % NT == 0 || pp < NPAIR) {
-        const size_t row = (size_t)min(n0 + r, rows - 1), gi = (size_t)p * SG + q;
-        wl[i] = __ldcs((const uint4 *)(lo + row * (k >> 1) + gi * 16));
-        wh[i] = __ldg((const uint2 *)(hi + row * (k >> 2) + gi * 8));
-        // only the record of group 0 of a pass carries the d of the chunk (the fold reads it there): an SG = 8 pass does not fetch it eight times
-        const bool need_d = SG == 4 || q == 0;
-        wsd[i] = (uint32_t)__ldg((const unsigned short *)(sc + row * (k >> 4) + gi * 2)) | (need_d ? (uint32_t)__ldg((const unsigned short *)(d + row * nch + ((p * SG) >> 3))) << 16 : 0u);
+        const bool upset = NSET == 2 && r >= BN;  // the rows BN .. 2 BN - 1 of a fused block are the up matrix's
+        const uint8_t *plo = upset ? up.lo : lo, *phi = upset ? up.hi : hi;
+        const int8_t *psc = upset ? up.sc : sc;
+        const __half *pd = upset ? up.d : d;
+        const size_t row = (size_t)min(n0 + (upset ? r - BN : r), rows - 1), gi = (size_t)p * SG + q;
+        wl[i] = __ldcs((const uint4 *)(plo + row * (k >> 1) + gi * 16));
+        wh[i] = __ldg((const uint2 *)(phi + row * (k >> 2) + gi * 8));
+        // only the first record of a 256-weight chunk in a pass carries the d of the chunk (the fold reads it there): an SG = 8 pass does not fetch it eight times
+        const bool need_d = SG == 4 || q == 0 || (SG == 16 && q == 8);
+        wsd[i] = (uint32_t)__ldg((const unsigned short *)(psc + row * (k >> 4) + gi * 2)) | (need_d ? (uint32_t)__ldg((const unsigned short *)(pd + row * nch + (SG == 16 ? (p * SG + q) >> 3 : (p * SG) >> 3))) << 16 : 0u);
       } else {
         wl[i] = make_uint4(0, 0, 0, 0), wh[i] = make_uint2(0, 0), wsd[i] = 0u;
       }
@@ -887,49 +916,67 @@ __device__ __forceinline__ void q6h_gemm(const uint8_t *__restrict__ lo, const _
     __syncthreads();
 
     const int ra = wr * 16 + g;
+    // fold the f16 d (fp32) of the chunk whose first record in this pass is q0 into the row's accumulators
+    auto fold = [&](int q0) {
+#pragma unroll
+      for (int s = 0; s < NSET; s++) {
+        const float d0 = __half2float(__ushort_as_half(*(const unsigned short *)(Ws + (s * BN + ra) * WSA + q0 * 32 + 26)));
+        const float d1 = __half2float(__ushort_as_half(*(const unsigned short *)(Ws + (s * BN + ra + 8) * WSA + q0 * 32 + 26)));
+#pragma unroll
+        for (int tt = 0; tt < TT; tt++) {
+          acc[s][tt][0] += d0 * part[s][tt][0];
+          acc[s][tt][1] += d0 * part[s][tt][1];
+          acc[s][tt][2] += d1 * part[s][tt][2];
+          acc[s][tt][3] += d1 * part[s][tt][3];
+          part[s][tt][0] = part[s][tt][1] = part[s][tt][2] = part[s][tt][3] = 0.f;
+        }
+      }
+    };
 #pragma unroll
     for (int gj = 0; gj < SG / KSPLIT; gj++) {
       const int gi = gj * KSPLIT + ks;
-      const uint4 a0 = q6h_dec(Ws + ra * WSA + gi * 32, c), a1 = q6h_dec(Ws + (ra + 8) * WSA + gi * 32, c);
+      uint4 a0[NSET], a1[NSET];
+#pragma unroll
+      for (int s = 0; s < NSET; s++) {
+        a0[s] = q6h_dec(Ws + (s * BN + ra) * WSA + gi * 32, c);
+        a1[s] = q6h_dec(Ws + (s * BN + ra + 8) * WSA + gi * 32, c);
+      }
 #pragma unroll
       for (int tt = 0; tt < TT; tt++) {
         const uint4 b = *(const uint4 *)&Xs[(tt * 8 + g) * RSA + gi * 64 + c * 16];
-        mma_f16_k8(part[tt], a0.x, a1.x, b.x);
-        mma_f16_k8(part[tt], a0.y, a1.y, b.y);
-        mma_f16_k8(part[tt], a0.z, a1.z, b.z);
-        mma_f16_k8(part[tt], a0.w, a1.w, b.w);
-      }
-    }
-    if (SG == 8 || (p & 1)) {  // the chunk's last pass: fold its f16 d (fp32) into the row's accumulators
-      const float d0 = __half2float(__ushort_as_half(*(const unsigned short *)(Ws + ra * WSA + 26)));
-      const float d1 = __half2float(__ushort_as_half(*(const unsigned short *)(Ws + (ra + 8) * WSA + 26)));
 #pragma unroll
-      for (int tt = 0; tt < TT; tt++) {
-        acc[tt][0] += d0 * part[tt][0];
-        acc[tt][1] += d0 * part[tt][1];
-        acc[tt][2] += d1 * part[tt][2];
-        acc[tt][3] += d1 * part[tt][3];
-        part[tt][0] = part[tt][1] = part[tt][2] = part[tt][3] = 0.f;
+        for (int s = 0; s < NSET; s++) {
+          mma_f16_k8(part[s][tt], a0[s].x, a1[s].x, b.x);
+          mma_f16_k8(part[s][tt], a0[s].y, a1[s].y, b.y);
+          mma_f16_k8(part[s][tt], a0[s].z, a1[s].z, b.z);
+          mma_f16_k8(part[s][tt], a0[s].w, a1[s].w, b.w);
+        }
       }
+      if (SG == 16 && gj == SG / KSPLIT / 2 - 1) fold(0);  // the first chunk of the pass is done
     }
+    if (SG != 4 || (p & 1)) fold(SG == 16 ? 8 : 0);  // the chunk's last pass (the pass's last chunk)
   }
   if (KSPLIT > 1) {  // add the K-split partial sums in a fixed order: warp ks = 0 takes partials 1 .. KSPLIT - 1
     __syncthreads();
     float *red = (float *)Xs;
     if (ks > 0) {
 #pragma unroll
-      for (int tt = 0; tt < TT; tt++)
+      for (int s = 0; s < NSET; s++)
 #pragma unroll
-        for (int e = 0; e < 4; e++) red[((((ks - 1) * WR + wr) * TT + tt) * 4 + e) * 32 + lane] = acc[tt][e];
+        for (int tt = 0; tt < TT; tt++)
+#pragma unroll
+          for (int e = 0; e < 4; e++) red[(((((ks - 1) * WR + wr) * TT + tt) * NSET + s) * 4 + e) * 32 + lane] = acc[s][tt][e];
     }
     __syncthreads();
     if (ks == 0) {
 #pragma unroll
       for (int pk = 0; pk < KSPLIT - 1; pk++)
 #pragma unroll
-        for (int tt = 0; tt < TT; tt++)
+        for (int s = 0; s < NSET; s++)
 #pragma unroll
-          for (int e = 0; e < 4; e++) acc[tt][e] += red[((((pk * WR) + wr) * TT + tt) * 4 + e) * 32 + lane];
+          for (int tt = 0; tt < TT; tt++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) acc[s][tt][e] += red[(((((pk * WR) + wr) * TT + tt) * NSET + s) * 4 + e) * 32 + lane];
     }
   }
   if (ks == 0) {
@@ -941,8 +988,13 @@ __device__ __forceinline__ void q6h_gemm(const uint8_t *__restrict__ lo, const _
         const int tok = tt * 8 + 2 * c + e;
         if (tok < T) {
           const float si = xs[tok];  // the exact inverse of the token's activation scale
-          if (row < rows) y[(size_t)tok * ldy + row] = acc[tt][e] * si;
-          if (row + 8 < rows) y[(size_t)tok * ldy + row + 8] = acc[tt][2 + e] * si;
+          if (NSET == 1) {
+            if (row < rows) y[(size_t)tok * ldy + row] = acc[0][tt][e] * si;
+            if (row + 8 < rows) y[(size_t)tok * ldy + row + 8] = acc[0][tt][2 + e] * si;
+          } else {  // the gate and up values the two separate GEMMs would have stored (fp32 * si), then swiglu
+            if (row < rows) y[(size_t)tok * ldy + row] = q6h_swiglu(acc[0][tt][e] * si, acc[NSET - 1][tt][e] * si, up.lim);
+            if (row + 8 < rows) y[(size_t)tok * ldy + row + 8] = q6h_swiglu(acc[0][tt][2 + e] * si, acc[NSET - 1][tt][2 + e] * si, up.lim);
+          }
         }
       }
   }
@@ -956,9 +1008,47 @@ __device__ __forceinline__ void q6h_gemm(const uint8_t *__restrict__ lo, const _
 template <int WR, int KSPLIT, int TT, int SG = Q6H_SG>
 __device__ __forceinline__ void q6h_run(Q6H_ARGS) {
 #ifdef DSX_TURING
-  q6h_gemm<WR, KSPLIT, TT, SG>(lo, x, xs, y, rows, k, T, ldx, ldy, hi, sc, d, rpg, xgs);
+  q6h_gemm<WR, KSPLIT, TT, SG>(lo, x, xs, y, rows, k, T, ldx, ldy, hi, sc, d, rpg, xgs, (int)blockIdx.x);
 #else
   (void)lo; (void)x; (void)xs; (void)y; (void)rows; (void)k; (void)T; (void)ldx; (void)ldy; (void)hi; (void)sc; (void)d; (void)rpg; (void)xgs;
+  __trap();
+#endif
+}
+
+// Two plain GEMVs over one x in ONE launch (q_a + kv, sh_gate + sh_up): grid ceil(rows0 / BN) + ceil(rows1 / BN), the first blocks run matrix 0 and the rest matrix 1 as the
+// single-matrix kernel would (same groups, same order: every row has the bits of q6k_gemm_hmma75_m8_r16, ldy = rows). The small matrix of a pair no longer leaves SMs idle
+// (kv: 32 blocks on 68 SMs) and one launch, one x conversion and one tail replace two.
+#define Q6P_ARGS                                                                                                                                       \
+  const uint8_t *__restrict__ lo0, const uint8_t *__restrict__ hi0, const int8_t *__restrict__ sc0, const __half *__restrict__ d0, float *__restrict__ y0, int rows0, \
+      const uint8_t *__restrict__ lo1, const uint8_t *__restrict__ hi1, const int8_t *__restrict__ sc1, const __half *__restrict__ d1, float *__restrict__ y1, int rows1, \
+      const __half *__restrict__ x, const float *__restrict__ xs, int k, int T, int ldx
+template <int WR, int KSPLIT, int TT, int SG = Q6H_SG>
+__device__ __forceinline__ void q6h_run_pair(Q6P_ARGS) {
+#ifdef DSX_TURING
+  const int nb0 = (rows0 + WR * 16 - 1) / (WR * 16), bx = blockIdx.x;
+  const bool s1 = bx >= nb0;  // rpg = 2^30 (one x slice), xgs = 0
+  q6h_gemm<WR, KSPLIT, TT, SG>(s1 ? lo1 : lo0, x, xs, s1 ? y1 : y0, s1 ? rows1 : rows0, k, T, ldx, s1 ? rows1 : rows0, s1 ? hi1 : hi0, s1 ? sc1 : sc0, s1 ? d1 : d0, 1 << 30, 0,
+                               s1 ? bx - nb0 : bx);
+#else
+  (void)lo0; (void)hi0; (void)sc0; (void)d0; (void)y0; (void)rows0; (void)lo1; (void)hi1; (void)sc1; (void)d1; (void)y1; (void)rows1; (void)x; (void)xs; (void)k; (void)T; (void)ldx;
+  __trap();
+#endif
+}
+
+// gate + up + SwiGLU in ONE launch: grid ceil(rows / BN), a block's warps read BN rows of the gate AND of the up matrix against one x tile, and the epilogue stores
+// h[t][rows] = swiglu(gate, up) (what `swiglu` makes of the two GEMMs' f32 outputs, with its weight 1): no gate / up rows in memory, no x conversion twice, no swiglu launch
+#define Q6S_ARGS                                                                                                                                          \
+  const uint8_t *__restrict__ lo, const uint8_t *__restrict__ hi, const int8_t *__restrict__ sc, const __half *__restrict__ d, const uint8_t *__restrict__ lo1, \
+      const uint8_t *__restrict__ hi1, const int8_t *__restrict__ sc1, const __half *__restrict__ d1, const __half *__restrict__ x, const float *__restrict__ xs,  \
+      float *__restrict__ h, int rows, int k, int T, int ldx, float lim
+template <int WR, int KSPLIT, int TT, int SG = Q6H_SG>
+__device__ __forceinline__ void q6h_run_swiglu(Q6S_ARGS) {
+#ifdef DSX_TURING
+  Q6Up up;
+  up.lo = lo1, up.hi = hi1, up.sc = sc1, up.d = d1, up.lim = lim;
+  q6h_gemm<WR, KSPLIT, TT, SG, 2>(lo, x, xs, h, rows, k, T, ldx, rows, hi, sc, d, 1 << 30, 0, (int)blockIdx.x, up);
+#else
+  (void)lo; (void)hi; (void)sc; (void)d; (void)lo1; (void)hi1; (void)sc1; (void)d1; (void)x; (void)xs; (void)h; (void)rows; (void)k; (void)T; (void)ldx; (void)lim;
   __trap();
 #endif
 }
@@ -972,4 +1062,12 @@ extern "C" __global__ void __launch_bounds__(128, 3) q6k_gemm_hmma75_m32_r16(Q6H
 // grid ceil(rows / BN), block 128, T <= 8, one 256-weight chunk per pass: BN = 32 (WR 2, KSPLIT 2), 16 (1, 4)
 extern "C" __global__ void __launch_bounds__(128, 3) q6k_gemm_hmma75_m8_r32(Q6H_ARGS) { q6h_run<2, 2, 1, 8>(lo, x, xs, y, rows, k, T, ldx, ldy, hi, sc, d, rpg, xgs); }
 extern "C" __global__ void __launch_bounds__(128, 3) q6k_gemm_hmma75_m8_r16(Q6H_ARGS) { q6h_run<1, 4, 1, 8>(lo, x, xs, y, rows, k, T, ldx, ldy, hi, sc, d, rpg, xgs); }
+// Wave 11B. grid ceil(rows0 / 16) + ceil(rows1 / 16), block 128, T <= 8: two plain GEMVs over one x, each row the bits of q6k_gemm_hmma75_m8_r16
+extern "C" __global__ void __launch_bounds__(128, 3) q6k_gemm_hmma75_m8_r16_pair(Q6P_ARGS) { q6h_run_pair<1, 4, 1, 8>(lo0, hi0, sc0, d0, y0, rows0, lo1, hi1, sc1, d1, y1, rows1, x, xs, k, T, ldx); }
+// grid ceil(rows / 16), block 128, T <= 8: gate + up + swiglu, the gate / up rows the bits of q6k_gemm_hmma75_m8_r16, h = what `swiglu` makes of them (weight 1)
+extern "C" __global__ void __launch_bounds__(128, 3) q6k_gemm_hmma75_m8_r16_swiglu(Q6S_ARGS) { q6h_run_swiglu<1, 4, 1, 8>(lo, hi, sc, d, lo1, hi1, sc1, d1, x, xs, h, rows, k, T, ldx, lim); }
+// grid ceil(rows / BN), block 128, T <= 8, k % 512 == 0: two 256-weight chunks per pass (twice the contiguous bytes per row and pass, half the barriers; 25.6 / 17.2 kB of
+// smem: 2 / 3 blocks per SM), the head's candidates; each row has the bits of q6k_gemm_hmma75_m8_r32 / r16
+extern "C" __global__ void __launch_bounds__(128, 2) q6k_gemm_hmma75_m8_r32_k512(Q6H_ARGS) { q6h_run<2, 2, 1, 16>(lo, x, xs, y, rows, k, T, ldx, ldy, hi, sc, d, rpg, xgs); }
+extern "C" __global__ void __launch_bounds__(128, 3) q6k_gemm_hmma75_m8_r16_k512(Q6H_ARGS) { q6h_run<1, 4, 1, 16>(lo, x, xs, y, rows, k, T, ldx, ldy, hi, sc, d, rpg, xgs); }
 // q6h:end

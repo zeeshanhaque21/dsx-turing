@@ -12,6 +12,10 @@
 // activation; (4) m8, m16 and m32 give identical bits for a row (the same K order: m8 reads a 256-weight chunk per pass, m16 / m32 two passes of 128);
 // (5) the real K of every dense Q6 matrix of the model at T = 1, 4, 8 (rows capped at 80 unless FULL=1: a block does not look at the other blocks' rows), every one
 // of the 64 codes, negative and positive d and scales.
+// Wave 11B: (6) q6k_gemm_hmma75_m8_r16_pair (two plain GEMVs over one x in one launch) is bit for bit the two single-matrix m8_r16 launches, for row counts that are not
+// a multiple of 16 (the pair's boundary block), and writes nothing past either output; (7) q6k_gemm_hmma75_m8_r16_swiglu (gate + up + SwiGLU in one launch) writes
+// bf16(silu(min(g, lim)) * clamp(u, -lim, lim)) of the single-matrix m8_r16 outputs bit for bit, and within the bf16 rounding of a double model; (8) the k512 kernels
+// (q6k_gemm_hmma75_m8_{r32,r16}_k512, two chunks per pass) give the bits of m8 / m16 / m32 of the same BN (check()'s bitwise comparison) wherever k % 512 == 0.
 // Env: FULL=1 real row counts (slow), Q6EMU_FAILFAST=1 exit at the first failure (the mutation runs of q6k_hmma75_host_emu.sh).
 #include <algorithm>
 #include <atomic>
@@ -64,6 +68,17 @@ static inline uint32_t __byte_perm(uint32_t x, uint32_t y, uint32_t s) {
     r |= b << (8 * i);
   }
   return r;
+}
+
+// dsx.cu's bf16r: round to the nearest even bfloat16 and back
+static inline float bf16r(float f) {
+  uint32_t u;
+  std::memcpy(&u, &f, 4);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return f;  // NaN
+  u += 0x7fffu + ((u >> 16) & 1u);
+  u &= 0xffff0000u;
+  std::memcpy(&f, &u, 4);
+  return f;
 }
 
 struct Dim { unsigned x, y, z; };
@@ -227,10 +242,16 @@ static void note_fail() {
 }
 
 // runs one kernel variant (bn: 64 / 32 / 16) on the case; returns y [T][rows]
+static std::vector<__half> act16(const std::vector<float> &x, int T, int ldx) {
+  std::vector<__half> x16((size_t)T * ldx + (size_t)(2 * T));  // the scale floats follow the f16 rows
+  launch(T, 256, [&] { q6k_act_f16_75(x.data(), x16.data(), ldx); });
+  return x16;
+}
+
+// tile: 8 / 16 / 32 = m8 / m16 / m32, 51 = m8 with 512-weight passes (k512)
 static std::vector<float> run_gemm(const Planes &P, const std::vector<float> &x, const Case &cs, int bn, int tile) {
   const int T = cs.T;
-  std::vector<__half> x16((size_t)T * cs.ldx + (size_t)(2 * T));  // the scale floats follow the f16 rows
-  launch(T, 256, [&] { q6k_act_f16_75(x.data(), x16.data(), cs.ldx); });
+  std::vector<__half> x16 = act16(x, T, cs.ldx);
   const float *xs = (const float *)(x16.data() + (size_t)T * cs.ldx);
   std::vector<float> y((size_t)T * cs.rows, -777.f);
   const int grid = (cs.rows + bn - 1) / bn;
@@ -238,6 +259,7 @@ static std::vector<float> run_gemm(const Planes &P, const std::vector<float> &x,
     launch(grid, 128, [&] { kern(P.lo.data(), x16.data(), xs, y.data(), cs.rows, cs.k, T, cs.ldx, cs.rows, P.hi.data(), P.sc.data(), (const __half *)P.d.data(), cs.rpg, cs.xgs); });
   };
   if (tile == 8) { bn == 32 ? call(q6k_gemm_hmma75_m8_r32) : call(q6k_gemm_hmma75_m8_r16); }  // no m8_r64
+  else if (tile == 51) { bn == 32 ? call(q6k_gemm_hmma75_m8_r32_k512) : call(q6k_gemm_hmma75_m8_r16_k512); }
   else if (tile == 16) { bn == 64 ? call(q6k_gemm_hmma75_m16_r64) : bn == 32 ? call(q6k_gemm_hmma75_m16_r32) : call(q6k_gemm_hmma75_m16_r16); }
   else { bn == 64 ? call(q6k_gemm_hmma75_m32_r64) : bn == 32 ? call(q6k_gemm_hmma75_m32_r32) : call(q6k_gemm_hmma75_m32_r16); }
   return y;
@@ -282,9 +304,10 @@ static void check(const char *name, const Case &cs, Rng &rng, int mode, bool rea
   std::vector<int> keys;  // bn * 100 + tile
   for (int bn : {64, 32, 16}) {
     if (cs.rpg % bn != 0 && cs.rpg < cs.rows) continue;  // the host only picks a BN that divides rpg
-    for (int tile : {8, 16, 32}) {
+    for (int tile : {8, 16, 32, 51}) {
       if (tile == 16 && cs.T > 16) continue;
       if (tile == 8 && (cs.T > 8 || bn == 64)) continue;
+      if (tile == 51 && (cs.T > 8 || bn == 64 || cs.k % 512 != 0)) continue;  // k512: m8 only, whole 512-weight passes
       if (real && (bn == 64 || tile == 32)) continue;  // the real shapes: the decode step's kernels (m8 / m16, r32 / r16); m32 and r64 run on the small cases
       const std::vector<float> y = run_gemm(P, x, cs, bn, tile);
       double e_model = 0, n_model = 0, e_true = 0, n_true = 0;
@@ -336,6 +359,82 @@ static void impulses(int rows, int k, int T, int bn, int tile) {
   if (bad) note_fail();
 }
 
+
+static const uint32_t SENT = 0x7fc00001u;  // a NaN payload no kernel produces: the guard words after an output
+static std::vector<float> sentinel_vec(size_t n) { std::vector<float> v(n); for (auto &f : v) std::memcpy(&f, &SENT, 4); return v; }
+static bool guard_intact(const std::vector<float> &y, size_t n) {
+  for (size_t i = n; i < y.size(); i++) { uint32_t u; std::memcpy(&u, &y[i], 4); if (u != SENT) return false; }
+  return true;
+}
+static bool same_bits(const float *a, const float *b, size_t n) { return std::memcmp(a, b, n * 4) == 0; }
+
+// q6k_gemm_hmma75_m8_r16_pair: two plain GEMVs (rows0 / rows1 rows, one k, one x) in one launch are bit for bit the two single-matrix m8_r16 launches, and
+// nothing is written past either output (the guard words after each)
+static void check_pair(const char *name, int rows0, int rows1, int k, int T, Rng &rng, int mode, int xmode = 0) {
+  const Planes P0 = random_planes(rows0, k, rng, mode), P1 = random_planes(rows1, k, rng, mode);
+  const Case c0{rows0, k, T, rows0, 0, k, xmode}, c1{rows1, k, T, rows1, 0, k, xmode};
+  const std::vector<float> x = make_x(c0, rng);
+  const std::vector<float> w0 = run_gemm(P0, x, c0, 16, 8), w1 = run_gemm(P1, x, c1, 16, 8);  // the single-matrix kernel (checked against the model by check())
+  std::vector<__half> x16 = act16(x, T, k);
+  const float *xs = (const float *)(x16.data() + (size_t)T * k);
+  std::vector<float> y0 = sentinel_vec((size_t)T * rows0 + 64), y1 = sentinel_vec((size_t)T * rows1 + 64);
+  const int grid = (rows0 + 15) / 16 + (rows1 + 15) / 16;
+  launch(grid, 128, [&] {
+    q6k_gemm_hmma75_m8_r16_pair(P0.lo.data(), P0.hi.data(), P0.sc.data(), (const __half *)P0.d.data(), y0.data(), rows0, P1.lo.data(), P1.hi.data(), P1.sc.data(),
+                                (const __half *)P1.d.data(), y1.data(), rows1, x16.data(), xs, k, T, k);
+  });
+  const bool ok = same_bits(y0.data(), w0.data(), (size_t)T * rows0) && same_bits(y1.data(), w1.data(), (size_t)T * rows1) && guard_intact(y0, (size_t)T * rows0) && guard_intact(y1, (size_t)T * rows1);
+  std::printf("pair %-30s rows %4d + %4d k %4d T %2d  bit for bit with two m8_r16 launches, guards intact: %s\n", name, rows0, rows1, k, T, ok ? "ok" : "FAIL");
+  if (!ok) note_fail();
+}
+
+// q6k_gemm_hmma75_m8_r16_swiglu: h = bf16(silu(min(g, lim)) * clamp(u, -lim, lim)) of the gate / up the single-matrix m8_r16 launches write, bit for bit
+// (the same expf and bf16 round on the host), and within the bf16 rounding of a double model of the whole thing
+// xscale < 1 brings gate and up down to O(1) (the planes' rms weight is ~3.4): the interior of the clamps, where every accumulator bit moves h; the run FAILS if less than a fifth of
+// the (gate, up) pairs are interior there, so the check cannot silently go vacuous
+static void check_swiglu(const char *name, int rows, int k, int T, float lim, Rng &rng, int mode, int xmode = 0, double xscale = 1.0) {
+  const Planes PG = random_planes(rows, k, rng, mode), PU = random_planes(rows, k, rng, mode);
+  const Case cs{rows, k, T, rows, 0, k, xmode};
+  std::vector<float> x = make_x(cs, rng);
+  if (xscale != 1.0) for (auto &v : x) v = (float)(v * xscale);
+  const std::vector<float> g1 = run_gemm(PG, x, cs, 16, 8), u1 = run_gemm(PU, x, cs, 16, 8);
+  std::vector<__half> x16 = act16(x, T, k);
+  const float *xs = (const float *)(x16.data() + (size_t)T * k);
+  std::vector<float> h = sentinel_vec((size_t)T * rows + 64);
+  launch((rows + 15) / 16, 128, [&] {
+    q6k_gemm_hmma75_m8_r16_swiglu(PG.lo.data(), PG.hi.data(), PG.sc.data(), (const __half *)PG.d.data(), PU.lo.data(), PU.hi.data(), PU.sc.data(), (const __half *)PU.d.data(), x16.data(), xs,
+                                  h.data(), rows, k, T, k, lim);
+  });
+  // the dsx.cu swiglu kernel's arithmetic on the two GEMMs' outputs
+  size_t bad = 0, off = 0, inside = 0;
+  double worst_rel = 0;
+  std::vector<double> sct(T);
+  for (int tk = 0; tk < T; tk++) {
+    float m = 0;
+    for (int i = 0; i < k; i++) m = std::max(m, std::fabs(x[(size_t)tk * k + i]));
+    sct[tk] = std::ldexp(1.0, (m > 0.f && m < INFINITY) ? std::max(-126, std::min(126, 14 - ilogbf(m))) : 0);
+  }
+  for (int tk = 0; tk < T; tk++)
+    for (int r = 0; r < rows; r++) {
+      const size_t i = (size_t)tk * rows + r;
+      inside += std::fabs(g1[i]) < lim && std::fabs(u1[i]) < lim;
+      const float gv = std::fmin(g1[i], lim), uv = std::fmin(std::fmax(u1[i], -lim), lim);
+      const float want = bf16r(gv / (1.f + expf(-gv)) * uv);
+      if (std::memcmp(&want, &h[i], 4) != 0 && !(std::isnan(want) && std::isnan(h[i]))) bad++;
+      if (cs.xmode == 0) {  // the double model, from the model dots of both matrices
+        const double gd = std::min((double)ref_dot(PG, x, cs, tk, r, true, sct[tk]), (double)lim), ud = std::min(std::max((double)ref_dot(PU, x, cs, tk, r, true, sct[tk]), -(double)lim), (double)lim);
+        const double hd = gd / (1.0 + std::exp(-gd)) * ud;
+        worst_rel = std::max(worst_rel, std::fabs(h[i] - hd) / (std::fabs(hd) + 1e-3));
+        if (std::fabs(h[i] - hd) > 8e-3 * std::fabs(hd) + 1e-4) off++;  // bf16: 2^-9 relative, plus the fp32 sum order of the two dots
+      }
+    }
+  const bool vacuous = xscale != 1.0 && inside * 5 < (size_t)T * rows;
+  const bool ok = bad == 0 && off == 0 && !vacuous && guard_intact(h, (size_t)T * rows);
+  std::printf("swiglu %-28s rows %4d k %4d T %2d lim %5.2f  vs single GEMMs + swiglu: %zu bit differences, vs the double model: %zu off (worst rel %.1e), %.0f%% of the pairs inside the clamps, guards %s  %s\n", name, rows, k, T,
+              lim, bad, off, worst_rel, 100.0 * inside / ((double)T * rows), guard_intact(h, (size_t)T * rows) ? "intact" : "WRITTEN", vacuous ? "VACUOUS" : ok ? "ok" : "FAIL");
+  if (!ok) note_fail();
+}
+
 int main() {
   Rng rng;
   const bool full = std::getenv("FULL") != nullptr;
@@ -347,6 +446,7 @@ int main() {
   impulses(37, 768, 16, 32, 16);
   impulses(37, 768, 8, 32, 8);
   impulses(37, 512, 3, 16, 8);
+  for (int bn : {32, 16}) { impulses(40, 512, 8, bn, 51); impulses(37, 1536, 3, bn, 51); impulses(50, 1024, 1, bn, 51); }
   // random planes: plain GEMVs (rpg = rows) and grouped ones, at emulation scale
   const char *names[] = {"gaussian", "outlier channels", "huge x (1e30)", "tiny x (1e-30)", "zero token row", "inf element", "nan element"};
   check("plain", Case{96, 512, 8, 96, 0, 512, 0}, rng, 0);
@@ -363,6 +463,33 @@ int main() {
   check("grouped (o_a like) T=32", Case{128, 512, 32, 64, 512, 1024, 0}, rng, 0);
   for (int xm = 1; xm <= 6; xm++) check(names[xm], Case{64, 512, 16, 64, 0, 512, xm}, rng, 0);
   for (int xm = 1; xm <= 6; xm++) check(names[xm], Case{64, 512, 8, 64, 0, 512, xm}, rng, 0);
+  // Wave 11B: the pair (q_a + kv: 1280 + 512 rows, sh_gate + sh_up: 2304 + 2304, scaled down), including the boundary block of a row count that is not a multiple of 16
+  const int pair_rows[][2] = {{80, 32}, {37, 50}, {16, 16}, {1, 1}, {33, 17}, {48, 16}, {5, 100}, {64, 64}};
+  for (int T : {1, 4, 8})
+    for (const auto &pr : pair_rows) check_pair("q_a/kv-like k=768", pr[0], pr[1], 768, T, rng, T == 8 ? 2 : 0);
+  check_pair("k=512 extreme codes", 40, 24, 512, 8, rng, 1);
+  check_pair("k=5120 (the real K)", 48, 32, 5120, 8, rng, 0);
+  check_pair("k=5120 T=5", 80, 32, 5120, 5, rng, 2);
+  check_pair("k=256 (one chunk)", 20, 10, 256, 3, rng, 0);
+  for (int xm = 1; xm <= 4; xm++) check_pair(names[xm], 40, 24, 768, 8, rng, 0, xm);
+  // the fused gate + up + swiglu: lim 10 (clamps rarely), 0.7 (clamps both sides often)
+  for (int T : {1, 4, 8})
+    for (float lim : {10.f, 0.7f}) {
+      check_swiglu("rows 64", 64, 768, T, lim, rng, 0);
+      check_swiglu("rows 37 (boundary block)", 37, 512, T, lim, rng, T == 8 ? 2 : 0);
+      check_swiglu("rows 5", 5, 256, T, lim, rng, 0);
+    }
+  // gate and up O(1): the interior of the clamps (and no clamp at all: 1e30), where every accumulator bit moves h
+  for (int T : {1, 4, 8})
+    for (float lim : {1e30f, 2.f, 1.f}) {
+      check_swiglu("unsaturated rows 64", 64, 768, T, lim, rng, 0, 0, 1.0 / (3.4 * std::sqrt(768.0)));
+      check_swiglu("unsaturated rows 37", 37, 512, T, lim, rng, 0, 0, 1.0 / (3.4 * std::sqrt(512.0)));
+    }
+  check_swiglu("unsaturated k=5120", 48, 5120, 8, 2.f, rng, 0, 0, 1.0 / (3.4 * std::sqrt(5120.0)));
+  check_swiglu("k=5120 (the real K)", 48, 5120, 8, 10.f, rng, 0);
+  check_swiglu("k=5120 T=5 all codes", 40, 5120, 5, 7.f, rng, 2);
+  check_swiglu("extreme codes", 32, 512, 8, 3.f, rng, 1);
+  for (int xm = 1; xm <= 4; xm++) check_swiglu(names[xm], 32, 768, 8, 10.f, rng, 0, xm);
   // the real matrices of a decode step (rows x k): the model's dense Q6 planes. The K loop, the pass count and the d fold are the real ones; rows are capped
   // (a block never reads another block's rows) to 80 = 5 tiles of 16 = 2.5 of 32, so the half-empty last r32 block and the tail rows are in the run
   struct Real { const char *name; int rows, k, groups; };

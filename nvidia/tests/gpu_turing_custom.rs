@@ -11,6 +11,9 @@
 //!      gemv_q6g4 / gemv_q6s8 in tiles of 8 tokens: the model's matrix shapes, M = 1 .. 32, outlier / huge / tiny activations, odd N, speed
 //!   8. q6k_gemm_hmma75_m8_{r32,r16} (DSX_Q6K_B8_OPT, the B = 4 .. 8 decode step): bit for bit the m16 kernels on every shape and token count 1 .. 8,
 //!      against the exact decode, and the per-call and per-step time of old (m16) against new (m8) with the weights cycled out of the L2
+//!   9. Wave 11B: q6k_gemm_hmma75_m8_r16_pair (q_a + kv, sh_gate + sh_up in one launch), q6k_gemm_hmma75_m8_r16_swiglu (gate + up + SwiGLU in one launch) and
+//!      q6k_gemm_hmma75_m8_{r32,r16}_k512 (the head): bit for bit the single-matrix m8 kernels (the swiglu: within 1 bf16 ulp of the `swiglu` kernel), and the
+//!      per-call and per-step time of the separate launches against the new ones (test_q6k_b8_suite_pair_swiglu_head)
 //!
 //! Run on a Turing (sm_75) GPU, e.g. the second GPU of a 2x RTX 2080 Ti box:
 //!   CUDA_VISIBLE_DEVICES=1 cargo test --release -p dsx --features cuda --test gpu_turing_custom -- --nocapture
@@ -1547,6 +1550,422 @@ fn test_q6k_b8_suite_speed_and_parity() {
         );
         if *b >= 4 {
             assert!(tot[1][bi] <= tot[0][bi] * 1.02, "at B = {b} the step of m8 GEMMs ({:.2} ms) is slower than the m16 ones ({:.2} ms)", tot[1][bi], tot[0][bi]);
+        }
+    }
+}
+
+// =============================================================================================================
+// Wave 11B: q6k_gemm_hmma75_m8_r16_pair, q6k_gemm_hmma75_m8_r16_swiglu, q6k_gemm_hmma75_m8_{r32,r16}_k512
+// =============================================================================================================
+
+/// a matrix's planes on the device
+fn q6_upload(g: &Gpu, hp: &Q6Host) -> Q6Dev {
+    Q6Dev { lo: g.upload(&hp.lo).unwrap(), hi: g.upload(&hp.hi).unwrap(), sc: g.upload(&hp.sc).unwrap(), d: g.upload(&hp.d).unwrap() }
+}
+
+/// the Wave 11B kernels, resolved once, and dsx.cu's `swiglu` (the separate launch the fused kernel replaces)
+struct Q6W {
+    pair: Kernel,
+    fused: Kernel,
+    k512_r32: Kernel,
+    k512_r16: Kernel,
+    swiglu: Kernel,
+}
+impl Q6W {
+    fn new(g: &Gpu) -> Self {
+        g.bind();
+        let k = |n: &str| {
+            let kern = g.kernel(n).unwrap();
+            let _ = g.set_smem_carveout(kern, 100); // as the host loads them (gpumodel.rs)
+            kern
+        };
+        Q6W {
+            pair: k("q6k_gemm_hmma75_m8_r16_pair"),
+            fused: k("q6k_gemm_hmma75_m8_r16_swiglu"),
+            k512_r32: k("q6k_gemm_hmma75_m8_r32_k512"),
+            k512_r16: k("q6k_gemm_hmma75_m8_r16_k512"),
+            swiglu: g.kernel("swiglu").unwrap(),
+        }
+    }
+
+    /// y0 = p0 x, y1 = p1 x (plain GEMVs, ldx = k) on the f16 copy of x in `x16`: ONE launch, what `GpuModel::gemv_q6k_pair` runs
+    #[allow(clippy::too_many_arguments)]
+    fn pair(&self, g: &Gpu, p0: &Q6Dev, p1: &Q6Dev, x16: u64, y0: u64, y1: u64, rows0: usize, rows1: usize, k: usize, t: usize) -> anyhow::Result<()> {
+        g.launch(
+            self.pair,
+            ((rows0.div_ceil(16) + rows1.div_ceil(16)) as u32, 1, 1),
+            128,
+            0,
+            &[
+                Arg::P(p0.lo.ptr),
+                Arg::P(p0.hi.ptr),
+                Arg::P(p0.sc.ptr),
+                Arg::P(p0.d.ptr),
+                Arg::P(y0),
+                Arg::I(rows0 as i32),
+                Arg::P(p1.lo.ptr),
+                Arg::P(p1.hi.ptr),
+                Arg::P(p1.sc.ptr),
+                Arg::P(p1.d.ptr),
+                Arg::P(y1),
+                Arg::I(rows1 as i32),
+                Arg::P(x16),
+                Arg::P(x16 + (t * k * 2) as u64),
+                Arg::I(k as i32),
+                Arg::I(t as i32),
+                Arg::I(k as i32),
+            ],
+        )
+    }
+
+    /// h [t][rows] = swiglu(gate x, up x) with the clamp `lim`: ONE launch, what `GpuModel::gemv_q6k_gate_up` runs with DSX_Q6K_SWIGLU
+    #[allow(clippy::too_many_arguments)]
+    fn fused(&self, g: &Gpu, pg: &Q6Dev, pu: &Q6Dev, x16: u64, h: u64, rows: usize, k: usize, t: usize, lim: f32) -> anyhow::Result<()> {
+        g.launch(
+            self.fused,
+            (rows.div_ceil(16) as u32, 1, 1),
+            128,
+            0,
+            &[
+                Arg::P(pg.lo.ptr),
+                Arg::P(pg.hi.ptr),
+                Arg::P(pg.sc.ptr),
+                Arg::P(pg.d.ptr),
+                Arg::P(pu.lo.ptr),
+                Arg::P(pu.hi.ptr),
+                Arg::P(pu.sc.ptr),
+                Arg::P(pu.d.ptr),
+                Arg::P(x16),
+                Arg::P(x16 + (t * k * 2) as u64),
+                Arg::P(h),
+                Arg::I(rows as i32),
+                Arg::I(k as i32),
+                Arg::I(t as i32),
+                Arg::I(k as i32),
+                Arg::F(lim),
+            ],
+        )
+    }
+
+    /// dsx.cu's `swiglu` over the gate / up rows [t][inter] f32 (the separate launch of the host's old path)
+    #[allow(clippy::too_many_arguments)]
+    fn swiglu(&self, g: &Gpu, gate: u64, up: u64, h: u64, inter: usize, t: usize, lim: f32) -> anyhow::Result<()> {
+        g.launch(self.swiglu, ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(gate), Arg::P(up), Arg::I(inter as i32), Arg::P(0), Arg::P(h), Arg::I(inter as i32), Arg::F(lim)])
+    }
+
+    /// the GEMM alone with the k512 kernel of `bn` rows per block (32 / 16), on the f16 copy `q6k_act_f16_75` left in `x16` (k % 512 == 0)
+    #[allow(clippy::too_many_arguments)]
+    fn k512(&self, g: &Gpu, p: &Q6Dev, x16: u64, y: u64, rows: usize, k: usize, t: usize, ldx: usize, rpg: usize, xgs: usize, bn: usize) -> anyhow::Result<()> {
+        g.launch(
+            if bn == 32 { self.k512_r32 } else { self.k512_r16 },
+            (rows.div_ceil(bn) as u32, 1, 1),
+            128,
+            0,
+            &[
+                Arg::P(p.lo.ptr),
+                Arg::P(x16),
+                Arg::P(x16 + (t * ldx * 2) as u64),
+                Arg::P(y),
+                Arg::I(rows as i32),
+                Arg::I(k as i32),
+                Arg::I(t as i32),
+                Arg::I(ldx as i32),
+                Arg::I(rows as i32),
+                Arg::P(p.hi.ptr),
+                Arg::P(p.sc.ptr),
+                Arg::P(p.d.ptr),
+                Arg::I(rpg as i32),
+                Arg::I(xgs as i32),
+            ],
+        )
+    }
+}
+
+/// bf16 steps between two bf16-rounded f32 (equal bits: 0)
+fn bf16_steps(a: f32, b: f32) -> u32 {
+    if a.to_bits() == b.to_bits() {
+        0
+    } else if a.is_finite() && b.is_finite() {
+        ((a.to_bits() >> 16) as i32 - (b.to_bits() >> 16) as i32).unsigned_abs()
+    } else {
+        u32::MAX
+    }
+}
+
+/// `time_ms` over a set of `copies` copies of the weights: `f(c)` runs one call on copy c, the copies taking turns so the weights come from DRAM, not the L2
+fn time_cycled(g: &Gpu, copies: usize, iters: usize, mut f: impl FnMut(usize) -> anyhow::Result<()>) -> f64 {
+    let mut i = 0usize;
+    time_ms(g, iters, || {
+        i += 1;
+        f(i % copies)
+    })
+}
+
+/// copies of a matrix set of `bytes` that put about 64 MB between two reads of one copy (at most 40; the head alone is 543 MB: one)
+fn q6_copies(bytes: f64) -> usize {
+    ((64e6 / bytes).ceil() as usize).clamp(1, 40)
+}
+
+/// Wave 11B on the real shapes, against the launches they replace:
+///  - parity, bit for bit: the pair kernel against two m8_r16 launches (q_a + kv, a 1536 + 576 pair, sh_gate + sh_up, odd rows 1000 + 37), tokens 1 .. 8, four activation modes, nothing
+///    written past either output; the k512 kernels against the m8 kernel of the same rows per block (head-like rows, o_a's 8 groups) the same way; the fused gate + up + SwiGLU against two
+///    m8_r16 launches and `swiglu` (clamps 10, 0.7 and none, saturated and unsaturated gate / up, odd rows too): within one bf16 step (the host emulation is exact; the printed count says how many of the h differ at all);
+///  - speed, B = 1, 4, 8, weights cycled out of the L2: q_a + kv (activation conversion + two GEMMs against conversion + pair), sh_gate + sh_up + swiglu as the host runs them today (two conversions,
+///    two GEMMs, swiglu) against the pair + swiglu and the fused kernel, the head's m8_r32 against both k512 kernels (and the k512 kernels on o_a, o_b, sh_gate), us per call and GB/s of weights, and the
+///    per-step ms saved (43 layers of each pair; the head once). Asserts that the default configuration (pair for q_a + kv, fused gate + up + SwiGLU) is at most 2% slower than the separate launches at B = 4
+///    and 8; the k512 head is printed, not asserted (DSX_Q6K_HEAD_OPT is off by default until this table says otherwise).
+/// Run on the RTX 2080 Ti: CUDA_VISIBLE_DEVICES=1 cargo test --release -p dsx --features cuda --test gpu_turing_custom test_q6k_b8_suite_pair_swiglu_head -- --nocapture
+#[test]
+fn test_q6k_b8_suite_pair_swiglu_head() {
+    let g = Gpu::new(0).unwrap();
+    if g.arch != 75 {
+        println!("skipping q6k_gemm_hmma75 pair / swiglu / k512 suite on sm_{}", g.arch);
+        return;
+    }
+    let kn = Q6K::new(&g);
+    let w = Q6W::new(&g);
+    let mut rng = Rng(0x11B0_C0DE_5EED_0001);
+    let sentinel = f32::from_bits(0x7fc0_0001);
+    let x16 = g.alloc(8 * (2 * 32768 + 4)).unwrap();
+    let act = |g: &Gpu, dx: u64, t: usize, ldx: usize| g.launch(kn.act, (t as u32, 1, 1), 256, 0, &[Arg::P(dx), Arg::P(x16.ptr), Arg::I(ldx as i32)]);
+
+    // ---- parity 1: the pair is two m8_r16 launches
+    for (name, r0, r1, k) in [("q_a + kv", 1280usize, 512usize, 5120usize), ("q_a 1536 + kv 576", 1536, 576, 5120), ("sh_gate + sh_up", 2304, 2304, 5120), ("odd rows 1000 + 37", 1000, 37, 1280)] {
+        let (p0, p1) = (q6_upload(&g, &q6_planes(&mut rng, r0, k)), q6_upload(&g, &q6_planes(&mut rng, r1, k)));
+        for mode in 0..4u32 {
+            let dx = g.upload(&q6_x(&mut rng, 8, k, mode)).unwrap();
+            for m in 1..=8usize {
+                act(&g, dx.ptr, m, k).unwrap();
+                let (y0, y1) = (g.alloc_zeroed(m * r0 * 4).unwrap(), g.alloc_zeroed(m * r1 * 4).unwrap());
+                kn.gemm_x(&g, &p0, x16.ptr, y0.ptr, r0, k, m, k, r0, 0, 16, true).unwrap();
+                kn.gemm_x(&g, &p1, x16.ptr, y1.ptr, r1, k, m, k, r1, 0, 16, true).unwrap();
+                let (z0, z1) = (g.alloc((m * r0 + 1024) * 4).unwrap(), g.alloc((m * r1 + 1024) * 4).unwrap());
+                g.htod(z0.ptr, &vec![sentinel; m * r0 + 1024]).unwrap();
+                g.htod(z1.ptr, &vec![sentinel; m * r1 + 1024]).unwrap();
+                w.pair(&g, &p0, &p1, x16.ptr, z0.ptr, z1.ptr, r0, r1, k, m).unwrap();
+                for (zi, yi, rows, which) in [(&z0, &y0, r0, 0), (&z1, &y1, r1, 1)] {
+                    let all: Vec<f32> = g.download(zi.ptr, m * rows + 1024).unwrap();
+                    let want: Vec<f32> = g.download(yi.ptr, m * rows).unwrap();
+                    assert!(all[m * rows..].iter().all(|v| v.to_bits() == sentinel.to_bits()), "{name} mode {mode} m {m}: the pair kernel wrote past output {which}");
+                    let bad = all[..m * rows].iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    assert_eq!(bad, 0, "{name} mode {mode} m {m}: {bad} of {} outputs of matrix {which} differ bitwise between the pair and the single m8_r16 kernel", m * rows);
+                }
+            }
+        }
+    }
+    println!("pair: bit for bit two m8_r16 launches on q_a + kv, 1536 + 576, sh_gate + sh_up, odd rows; tokens 1 .. 8, four activation modes, no write past either output");
+
+    // ---- parity 2: the k512 kernels are the m8 kernel of the same rows per block
+    for sh in [
+        Q6Shape { name: "head-like 2000 rows", groups: 1, rpg: 2000, k: 5120 },
+        Q6Shape { name: "o_a (8 groups)", groups: 8, rpg: 1024, k: 4096 },
+        Q6Shape { name: "o_b", groups: 1, rpg: 5120, k: 8192 },
+    ] {
+        let (rows, k, ldx, xgs, rpg) = (sh.rows(), sh.k, sh.ldx(), sh.xgs(), sh.rpg);
+        let dp = q6_upload(&g, &q6_planes(&mut rng, rows, k));
+        let x16s = g.alloc(8 * (2 * ldx + 4)).unwrap();
+        for mode in 0..3u32 {
+            let dx = g.upload(&q6_x(&mut rng, 8, ldx, mode)).unwrap();
+            for &bn in &[32usize, 16] {
+                for m in 1..=8usize {
+                    g.launch(kn.act, (m as u32, 1, 1), 256, 0, &[Arg::P(dx.ptr), Arg::P(x16s.ptr), Arg::I(ldx as i32)]).unwrap();
+                    let (ya, yb) = (g.alloc_zeroed(m * rows * 4).unwrap(), g.alloc_zeroed((m * rows + 1024) * 4).unwrap());
+                    g.htod(yb.ptr, &vec![sentinel; m * rows + 1024]).unwrap();
+                    kn.gemm_x(&g, &dp, x16s.ptr, ya.ptr, rows, k, m, ldx, rpg, xgs, bn, true).unwrap();
+                    w.k512(&g, &dp, x16s.ptr, yb.ptr, rows, k, m, ldx, rpg, xgs, bn).unwrap();
+                    let all: Vec<f32> = g.download(yb.ptr, m * rows + 1024).unwrap();
+                    let want: Vec<f32> = g.download(ya.ptr, m * rows).unwrap();
+                    assert!(all[m * rows..].iter().all(|v| v.to_bits() == sentinel.to_bits()), "{} r{bn} m {m}: the k512 kernel wrote past its output", sh.name);
+                    let bad = all[..m * rows].iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    assert_eq!(bad, 0, "{} mode {mode} r{bn} m {m}: {bad} outputs differ bitwise between the k512 and the m8 kernel", sh.name);
+                }
+            }
+        }
+    }
+    println!("k512: bit for bit the m8 kernels (r32 and r16) on head-like rows, o_a (8 groups) and o_b; tokens 1 .. 8");
+
+    // ---- parity 3: the fused gate + up + SwiGLU
+    for (name, rows, k) in [("sh_gate / sh_up", 2304usize, 5120usize), ("odd rows 1000", 1000, 1280)] {
+        let (pg, pu) = (q6_upload(&g, &q6_planes(&mut rng, rows, k)), q6_upload(&g, &q6_planes(&mut rng, rows, k)));
+        // modes 0 and 1 put gate and up far beyond the clamps (rms ~350 at k 5120: h is mostly silu(lim) * lim or 0); mode 4 scales x so that they are O(1) and every accumulator
+        // bit moves h; the clamp 1e30 never clamps
+        for lim in [10.0f32, 0.7, 1e30] {
+            for (mode, xscale) in [(0u32, 1.0f32), (1, 1.0), (4, 1.5 / (4.9 * (k as f32).sqrt()))] {
+                let mut hx = q6_x(&mut rng, 8, k, mode);
+                hx.iter_mut().for_each(|v| *v *= xscale);
+                let dx = g.upload(&hx).unwrap();
+                for m in 1..=8usize {
+                    act(&g, dx.ptr, m, k).unwrap();
+                    let (yg, yu, hw) = (g.alloc_zeroed(m * rows * 4).unwrap(), g.alloc_zeroed(m * rows * 4).unwrap(), g.alloc_zeroed(m * rows * 4).unwrap());
+                    kn.gemm_x(&g, &pg, x16.ptr, yg.ptr, rows, k, m, k, rows, 0, 16, true).unwrap();
+                    kn.gemm_x(&g, &pu, x16.ptr, yu.ptr, rows, k, m, k, rows, 0, 16, true).unwrap();
+                    w.swiglu(&g, yg.ptr, yu.ptr, hw.ptr, rows, m, lim).unwrap();
+                    let hf = g.alloc((m * rows + 1024) * 4).unwrap();
+                    g.htod(hf.ptr, &vec![sentinel; m * rows + 1024]).unwrap();
+                    w.fused(&g, &pg, &pu, x16.ptr, hf.ptr, rows, k, m, lim).unwrap();
+                    let got: Vec<f32> = g.download(hf.ptr, m * rows + 1024).unwrap();
+                    let want: Vec<f32> = g.download(hw.ptr, m * rows).unwrap();
+                    assert!(got[m * rows..].iter().all(|v| v.to_bits() == sentinel.to_bits()), "{name} lim {lim} m {m}: the fused kernel wrote past h");
+                    let (mut diff, mut worst) = (0usize, 0u32);
+                    for (a, b) in got[..m * rows].iter().zip(&want) {
+                        let s = bf16_steps(*a, *b);
+                        diff += (s != 0) as usize;
+                        worst = worst.max(s);
+                    }
+                    assert!(worst <= 1, "{name} lim {lim} mode {mode} m {m}: the fused h is {worst} bf16 steps from gate + up + swiglu");
+                    if m == 8 {
+                        println!("swiglu {name:16} lim {lim:4} mode {mode}: {diff} of {} h differ bitwise from gate + up + swiglu (worst {worst} bf16 steps)", m * rows);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- speed
+    let bs = [1usize, 4, 8];
+    // per layer ms, [B = 1, 4, 8]: q_a + kv (old, pair), sh_gate + sh_up + swiglu (old, pair + swiglu, fused), head (m8, k512 r32, k512 r16)
+    let (mut qa_kv, mut gu, mut head) = ([[0f64; 2]; 3], [[0f64; 3]; 3], [[0f64; 3]; 3]);
+    println!("{:34} {:>2} {:>9} {:>6} {:>9} {:>6} {:>8}   (per call, weights cycled out of the L2; GB/s of weights)", "what", "B", "old us", "GB/s", "new us", "GB/s", "speedup");
+    {
+        let (qa_rows, kv_rows, k) = (1280usize, 512usize, 5120usize);
+        let bytes = q6_bytes(qa_rows, k) + q6_bytes(kv_rows, k);
+        let copies: Vec<(Q6Dev, Q6Dev)> = (0..q6_copies(bytes)).map(|_| (q6_upload(&g, &q6_planes(&mut rng, qa_rows, k)), q6_upload(&g, &q6_planes(&mut rng, kv_rows, k)))).collect();
+        let dx = g.upload(&q6_x(&mut rng, 8, k, 0)).unwrap();
+        let (ya, yb) = (g.alloc_zeroed(8 * qa_rows * 4).unwrap(), g.alloc_zeroed(8 * kv_rows * 4).unwrap());
+        for (bi, &b) in bs.iter().enumerate() {
+            let old = time_cycled(&g, copies.len(), 40, |c| {
+                act(&g, dx.ptr, b, k)?;
+                kn.gemm_x(&g, &copies[c].0, x16.ptr, ya.ptr, qa_rows, k, b, k, qa_rows, 0, 16, true)?;
+                kn.gemm_x(&g, &copies[c].1, x16.ptr, yb.ptr, kv_rows, k, b, k, kv_rows, 0, 16, true)
+            });
+            let new = time_cycled(&g, copies.len(), 40, |c| {
+                act(&g, dx.ptr, b, k)?;
+                w.pair(&g, &copies[c].0, &copies[c].1, x16.ptr, ya.ptr, yb.ptr, qa_rows, kv_rows, k, b)
+            });
+            println!(
+                "{:34} {b:2} {:9.1} {:6.0} {:9.1} {:6.0} {:7.2}x{}",
+                "q_a + kv: conv + 2 GEMMs vs conv + pair",
+                old * 1e3,
+                bytes / old / 1e6,
+                new * 1e3,
+                bytes / new / 1e6,
+                old / new,
+                if new > old * 1.03 { "   <-- slower" } else { "" }
+            );
+            qa_kv[bi] = [old, new];
+        }
+    }
+    {
+        let (rows, k, lim) = (2304usize, 5120usize, 10.0f32);
+        let bytes = 2.0 * q6_bytes(rows, k);
+        let copies: Vec<(Q6Dev, Q6Dev)> = (0..q6_copies(bytes)).map(|_| (q6_upload(&g, &q6_planes(&mut rng, rows, k)), q6_upload(&g, &q6_planes(&mut rng, rows, k)))).collect();
+        let dx = g.upload(&q6_x(&mut rng, 8, k, 0)).unwrap();
+        let (yg, yu, hh) = (g.alloc_zeroed(8 * rows * 4).unwrap(), g.alloc_zeroed(8 * rows * 4).unwrap(), g.alloc_zeroed(8 * rows * 4).unwrap());
+        for (bi, &b) in bs.iter().enumerate() {
+            let old = time_cycled(&g, copies.len(), 40, |c| {
+                act(&g, dx.ptr, b, k)?;
+                kn.gemm_x(&g, &copies[c].0, x16.ptr, yg.ptr, rows, k, b, k, rows, 0, 16, true)?;
+                act(&g, dx.ptr, b, k)?; // the host converts x again for sh_up (gemv_t_step: no reuse)
+                kn.gemm_x(&g, &copies[c].1, x16.ptr, yu.ptr, rows, k, b, k, rows, 0, 16, true)?;
+                w.swiglu(&g, yg.ptr, yu.ptr, hh.ptr, rows, b, lim)
+            });
+            let pair = time_cycled(&g, copies.len(), 40, |c| {
+                act(&g, dx.ptr, b, k)?;
+                w.pair(&g, &copies[c].0, &copies[c].1, x16.ptr, yg.ptr, yu.ptr, rows, rows, k, b)?;
+                w.swiglu(&g, yg.ptr, yu.ptr, hh.ptr, rows, b, lim)
+            });
+            let fused = time_cycled(&g, copies.len(), 40, |c| {
+                act(&g, dx.ptr, b, k)?;
+                w.fused(&g, &copies[c].0, &copies[c].1, x16.ptr, hh.ptr, rows, k, b, lim)
+            });
+            println!(
+                "{:34} {b:2} {:9.1} {:6.0} {:9.1} {:6.0} {:7.2}x{}",
+                "sh_gate/up: 2 conv + 2 GEMM + swiglu vs pair",
+                old * 1e3,
+                bytes / old / 1e6,
+                pair * 1e3,
+                bytes / pair / 1e6,
+                old / pair,
+                if pair > old * 1.03 { "   <-- slower" } else { "" }
+            );
+            println!(
+                "{:34} {b:2} {:9.1} {:6.0} {:9.1} {:6.0} {:7.2}x{}",
+                "   ... vs fused gate + up + swiglu",
+                old * 1e3,
+                bytes / old / 1e6,
+                fused * 1e3,
+                bytes / fused / 1e6,
+                old / fused,
+                if fused > old * 1.03 { "   <-- slower" } else { "" }
+            );
+            gu[bi] = [old, pair, fused];
+        }
+    }
+    {
+        // the head and the other K % 512 == 0 matrices: the m8 kernel of the host's rows per block against both k512 kernels
+        let head_shape = Q6Shape { name: "head (once)", groups: 1, rpg: 129280, k: 5120 };
+        let others =
+            [Q6Shape { name: "o_a (8 groups)", groups: 8, rpg: 1024, k: 4096 }, Q6Shape { name: "o_b", groups: 1, rpg: 5120, k: 8192 }, Q6Shape { name: "sh_gate", groups: 1, rpg: 2304, k: 5120 }];
+        for (si, sh) in std::iter::once(&head_shape).chain(others.iter()).enumerate() {
+            let (rows, k, ldx, xgs, rpg) = (sh.rows(), sh.k, sh.ldx(), sh.xgs(), sh.rpg);
+            let bytes = q6_bytes(rows, k);
+            let copies: Vec<Q6Dev> = (0..q6_copies(bytes)).map(|_| q6_upload(&g, &q6_planes(&mut rng, rows, k))).collect();
+            let dx = g.upload(&q6_x(&mut rng, 8, ldx, 0)).unwrap();
+            let dy = g.alloc_zeroed(8 * rows * 4).unwrap();
+            let iters = if bytes > 2e8 { 8 } else { 40 };
+            for (bi, &b) in bs.iter().enumerate() {
+                let host_bn = q6k_host_bn(rows, rpg, b);
+                g.launch(kn.act, (b as u32, 1, 1), 256, 0, &[Arg::P(dx.ptr), Arg::P(x16.ptr), Arg::I(ldx as i32)]).unwrap();
+                let old = time_cycled(&g, copies.len(), iters, |c| kn.gemm_x(&g, &copies[c], x16.ptr, dy.ptr, rows, k, b, ldx, rpg, xgs, host_bn, true));
+                let mut new = [0f64; 2];
+                for (ni, bn) in [32usize, 16].into_iter().enumerate() {
+                    new[ni] = if sh.groups > 1 && rpg % bn != 0 { f64::NAN } else { time_cycled(&g, copies.len(), iters, |c| w.k512(&g, &copies[c], x16.ptr, dy.ptr, rows, k, b, ldx, rpg, xgs, bn)) };
+                }
+                println!(
+                    "{:34} {b:2} {:9.1} {:6.0}   k512 r32 {:9.1} {:6.0} {:6.2}x   k512 r16 {:9.1} {:6.0} {:6.2}x   (old = m8 r{host_bn})",
+                    sh.name,
+                    old * 1e3,
+                    bytes / old / 1e6,
+                    new[0] * 1e3,
+                    bytes / new[0] / 1e6,
+                    old / new[0],
+                    new[1] * 1e3,
+                    bytes / new[1] / 1e6,
+                    old / new[1]
+                );
+                if si == 0 {
+                    head[bi] = [old, new[0], new[1]];
+                }
+            }
+        }
+    }
+    for (bi, b) in bs.iter().enumerate() {
+        let (qk, g3, h3) = (qa_kv[bi], gu[bi], head[bi]);
+        let layers = 43.0;
+        let default_old = layers * (qk[0] + g3[0]);
+        let default_new = layers * (qk[1] + g3[2]);
+        println!(
+            "per decode step at B = {b}: q_a + kv {:5.2} -> {:5.2} ms (saves {:5.2}); sh_gate + sh_up + swiglu {:5.2} -> pair {:5.2} / fused {:5.2} ms (saves {:5.2} / {:5.2}); head {:5.2} -> k512 r32 {:5.2} / r16 {:5.2} ms (saves {:5.2} / {:5.2});\n  default (pair + fused) saves {:5.2} ms of {:5.2} ms ({:.1}%), and with the better k512 head {:5.2} ms",
+            layers * qk[0],
+            layers * qk[1],
+            layers * (qk[0] - qk[1]),
+            layers * g3[0],
+            layers * g3[1],
+            layers * g3[2],
+            layers * (g3[0] - g3[1]),
+            layers * (g3[0] - g3[2]),
+            h3[0],
+            h3[1],
+            h3[2],
+            h3[0] - h3[1],
+            h3[0] - h3[2],
+            default_old - default_new,
+            default_old,
+            100.0 * (default_old - default_new) / default_old,
+            default_old - default_new + (h3[0] - h3[1].min(h3[2]).min(h3[0]))
+        );
+        if *b >= 4 {
+            assert!(default_new <= default_old * 1.02, "at B = {b} the pair + fused gate / up launches ({default_new:.2} ms) are slower than the separate ones ({default_old:.2} ms)");
         }
     }
 }

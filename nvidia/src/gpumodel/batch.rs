@@ -818,9 +818,12 @@ impl GpuModel<'_> {
             let mut qr_act: ActRows = None;
             {
                 let l = &self.layers[li];
-                let x_act = self.gemv_t_b_act(&l.q_a, scratch.x.ptr, scratch.qr.ptr, b, None)?;
-                if fuse {
-                    self.gemv_t_b_act(&l.kv, scratch.x.ptr, scratch.kv.ptr, b, x_act)?;
+                // q_a and kv as one launch over one f16 copy of x (DSX_Q6K_PAIR=0, or a shape it does not take: the two GEMMs)
+                if !(fuse && self.gemv_q6k_pair(&l.q_a, &l.kv, scratch.x.ptr, scratch.qr.ptr, scratch.kv.ptr, b)?) {
+                    let x_act = self.gemv_t_b_act(&l.q_a, scratch.x.ptr, scratch.qr.ptr, b, None)?;
+                    if fuse {
+                        self.gemv_t_b_act(&l.kv, scratch.x.ptr, scratch.kv.ptr, b, x_act)?;
+                    }
                 }
                 self.rms_rows(scratch.qr.ptr, &l.q_a_norm, scratch.qr.ptr, c.q_lora, b, true)?;
                 let act = self.gemv_t_b_act(&l.q_b, scratch.qr.ptr, scratch.q.ptr, b, None)?;
