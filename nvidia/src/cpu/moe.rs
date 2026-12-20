@@ -22,13 +22,13 @@ const RU: usize = 64; // gate/up rows per work unit (4 units per 256-block of h)
 // were 80 units, which 18 workers share in 5 rounds, the last with 8 of them busy (an 11% tail); 160 units are 9 rounds,
 // the last 16 of 18 busy (1.2%). Smaller units cost only a `dot_rows_sel` call and one atomic each.
 const RD: usize = 32;
-/// the smallest units `DSX_CPU_W10=1` cuts to (gate/up rows, down rows); both keep the kernels' 2-row blocks whole
+/// the smallest units the default (`DSX_CPU_W10=0` turns it off) cuts to (gate/up rows, down rows); both keep the kernels' 2-row blocks whole
 const RU_MIN: usize = 16;
 const RD_MIN: usize = 8;
-/// units per worker a phase is cut to by default under `DSX_CPU_W10=1` (`DSX_CPU_UNIT_ROUNDS` overrides)
+/// units per worker a phase is cut to by default (`DSX_CPU_UNIT_ROUNDS` overrides, `DSX_CPU_W10=0` keeps the fixed units)
 const UNIT_ROUNDS: usize = 8;
 
-/// Gate/up rows and down rows per work unit for a call of `ne` experts on `threads` workers (`DSX_CPU_W10=1`).
+/// Gate/up rows and down rows per work unit for a call of `ne` experts on `threads` workers (default on, `DSX_CPU_W10=0` keeps `RU` / `RD`).
 ///
 /// Workers take units from a shared counter, so a phase lasts `ceil(units / threads)` unit-times and the workers idle for
 /// the rounding: with `RD` = 32 and dim 5120 the down phase is 160 units, 4.44 rounds on 36 workers (5 unit-times, 11% of
@@ -112,7 +112,7 @@ pub struct CpuMoe {
     /// per expert of the current call: the 2-bit shadows of its gate, up and down matrices (`iq1s_shadow`), None where the
     /// matrix has none and `dot_rows_sel` reads the weights as given
     sh: Vec<[Option<&'static [u8]>; 3]>,
-    /// `DSX_CPU_W10=1`: units per worker each phase of `forward` is cut to (`unit_rows`); 0 keeps the fixed `RU` / `RD`
+    /// units per worker each phase of `forward` is cut to (`unit_rows`; default on, `DSX_CPU_W10=0` sets 0); 0 keeps the fixed `RU` / `RD`
     pub w10_rounds: usize,
 }
 
@@ -231,14 +231,14 @@ fn dot_rows_or_r2(ty: GType, raw: &[u8], r2: Option<&[u8]>, r0: usize, nr: usize
 
 impl CpuMoe {
     pub fn new(pool: Pool) -> CpuMoe {
-        let w10_rounds = if std::env::var("DSX_CPU_W10").is_ok_and(|v| v == "1") {
+        let w10_rounds = if std::env::var("DSX_CPU_W10").map_or(true, |v| v != "0") {
             std::env::var("DSX_CPU_UNIT_ROUNDS").ok().and_then(|v| v.trim().parse().ok()).filter(|&r| r > 0).unwrap_or(UNIT_ROUNDS)
         } else {
             0
         };
         if w10_rounds > 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| eprintln!("cpu moe: DSX_CPU_W10=1, each phase cut to {w10_rounds} work units per worker (or the smallest unit)"));
+            ONCE.call_once(|| eprintln!("cpu moe: DSX_CPU_W10 (default on; =0 keeps the fixed units), each phase cut to {w10_rounds} work units per worker (or the smallest unit)"));
         }
         CpuMoe {
             pool,
