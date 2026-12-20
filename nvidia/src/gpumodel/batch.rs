@@ -563,7 +563,7 @@ impl Drop for RowGather {
 /// that builds a GGUF model, which is the one `bench-batch` and the server's engine thread step it on; this covers a model
 /// stepped from any other thread or loaded from another source, which would otherwise float over the CPU expert pool's
 /// cores and stall its barriers. `topology()` is read first: its first use must come before any thread pins itself.
-fn pin_issue_thread() {
+pub(super) fn pin_issue_thread() {
     thread_local!(static PINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
     if !PINNED.with(|p| p.replace(true)) {
         let main = crate::cpu::pool::topology().main;

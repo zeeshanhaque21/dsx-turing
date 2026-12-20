@@ -1175,7 +1175,7 @@ impl GpuModel<'_> {
             self.rms_rows(hrow(pb.x.ptr, d), &l.attn_norm, hrow(pb.x.ptr, d), d, n, true)?;
             let tq = std::time::Instant::now();
             self.loop_swap_ring(li, pass);
-            let r = self.prefill_attention(pb, li, r0, n, tn, p0);
+            let r = self.prefill_attention(pb, li, r0, n, tn, p0 + r0);
             self.loop_swap_ring(li, pass);
             r?;
             if self.prof.is_some() {
@@ -1236,7 +1236,11 @@ impl GpuModel<'_> {
         self.g.launch(self.k["engram_gate_t"], (c.hc as u32, tn as u32, 1), 1024, 0, &[Arg::P(pb.h.ptr), Arg::P(pb.tmp_ptr()), Arg::P(l.engram_qk.as_ref().unwrap().ptr), Arg::I(c.dim as i32), Arg::F(c.eps)])
     }
 
-    fn prefill_attention(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, tn: usize, p0: usize) -> Result<()> {
+    /// Attention half of layer `li` for chunk rows `r0..r0 + n` (`x` and `a` rows, the position and window-index tables
+    /// and the indexer's candidate rows are indexed by chunk row). `pr0` is the absolute position of row `r0` in the
+    /// sequence whose state is swapped in; `tn` = `r0 + n`. A packed pass calls it once per sequence with the sequence's
+    /// own rows, so nothing of one sequence can reach another's caches.
+    fn prefill_attention(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, tn: usize, pr0: usize) -> Result<()> {
         let m = self.m;
         let c = &m.cfg;
         let (d, hd, nh, w) = (c.dim, c.head_dim, c.n_heads, c.window);
@@ -1270,7 +1274,7 @@ impl GpuModel<'_> {
         self.g.dtod(pb.wins.ptr, l.window.ptr, w * hd * 2)?;
         self.store_bf16(pb.kv.ptr, pb.wins.ptr + ((w + r0) * hd * 2) as u64, n * hd)?;
         // the ring keeps the newest W positions for decode
-        self.g.launch(self.k["ring_scatter"], (n as u32, 1, 1), 128, 0, &[Arg::P(pb.wins.ptr + ((w + r0) * hd * 2) as u64), Arg::P(l.window.ptr), Arg::I((p0 + r0) as i32), Arg::I(n as i32), Arg::I(w as i32), Arg::I(hd as i32)])?;
+        self.g.launch(self.k["ring_scatter"], (n as u32, 1, 1), 128, 0, &[Arg::P(pb.wins.ptr + ((w + r0) * hd * 2) as u64), Arg::P(l.window.ptr), Arg::I(pr0 as i32), Arg::I(n as i32), Arg::I(w as i32), Arg::I(hd as i32)])?;
         let mut kcomp = 0usize;
         if compressed {
             let is_src = c.kv_sources.contains(&li);
@@ -1282,7 +1286,7 @@ impl GpuModel<'_> {
                     self.gemm(pb, l.comp_kv.as_ref().unwrap(), x, pb.lat.ptr, n)?;
                     self.rms_rows(pb.lat.ptr, l.comp_norm.as_ref().unwrap(), pb.lat.ptr, hd, n, false)?;
                     new_lat = n;
-                    lat_pos = (0..n).map(|t| (p0 + r0 + t) as i32).collect();
+                    lat_pos = (0..n).map(|t| (pr0 + t) as i32).collect();
                 } else {
                     self.gemm(pb, l.comp_kv.as_ref().unwrap(), x, pb.ckv.ptr, n)?;
                     self.gemm(pb, l.comp_gate.as_ref().unwrap(), x, pb.csc.ptr, n)?;
@@ -1293,7 +1297,7 @@ impl GpuModel<'_> {
                         self.g.dtod(base + (crate::handoff::MAXT * hd * 4) as u64, pb.csc.ptr, n * hd * 4)?;
                     }
                     let (ks, ss) = l.comp_state.as_ref().unwrap();
-                    let off = (p0 + r0) % 2; // 1: the first group's first token is in the carried state
+                    let off = pr0 % 2; // 1: the first group's first token is in the carried state
                     let total = off + n;
                     let groups = total / 2;
                     if groups > 0 {
@@ -1308,14 +1312,14 @@ impl GpuModel<'_> {
                     }
                     new_lat = groups;
                     // group g ends at chunk row 2g + 1 - off: position p_end; the latent sits at p_end + 1 - ratio
-                    lat_pos = (0..groups).map(|gi| (p0 + r0 + 2 * gi + 1 - off + 1 - 2) as i32).collect();
+                    lat_pos = (0..groups).map(|gi| (pr0 + 2 * gi + 1 - off + 1 - 2) as i32).collect();
                 }
                 self.comp_src = li;
             }
             // index keys from this chunk's latents (owners), then queries for the n rows
             if c.index_sources.contains(&li) {
                 let tq = std::time::Instant::now();
-                self.prefill_indexer(pb, li, r0, n, p0, new_lat, &lat_pos)?;
+                self.prefill_indexer(pb, li, r0, n, pr0, new_lat, &lat_pos)?;
                 if self.prof.is_some() {
                     self.g.sync()?;
                     *self.prof.as_mut().unwrap().entry("prefill . indexer").or_default() += tq.elapsed().as_secs_f64();
@@ -1436,7 +1440,7 @@ impl GpuModel<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prefill_indexer(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, p0: usize, new_lat: usize, lat_pos: &[i32]) -> Result<()> {
+    fn prefill_indexer(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, pr0: usize, new_lat: usize, lat_pos: &[i32]) -> Result<()> {
         let m = self.m;
         let c = &m.cfg;
         let ratio = m.layers[li].ratio;
@@ -1474,7 +1478,7 @@ impl GpuModel<'_> {
         let tc75 = self.g.arch == 75 && nhh == 32 && id == 128 && self.k.contains_key("indexer_score_tc75");
         for s0 in (0..n).step_by(SUB) {
             let rows = SUB.min(n - s0);
-            let ns: Vec<i32> = (0..rows).map(|t| ((p0 + r0 + s0 + t + 1) / ratio) as i32).collect();
+            let ns: Vec<i32> = (0..rows).map(|t| ((pr0 + s0 + t + 1) / ratio) as i32).collect();
             let n_max = *ns.last().unwrap() as usize;
             if n_max == 0 {
                 // nothing visible yet: no compressed rows for these queries
@@ -1514,7 +1518,7 @@ impl GpuModel<'_> {
                 self.topk.topk(&self.g, &rr, c.idx_topk, 0, nbmax, c.cand_block, out, c.idx_topk, self.topk_scratch.ptr)?;
                 // keep the candidate masks of the decoder tail's queries for layers 24..36
                 for t in 0..rows {
-                    let q = s0 + t;
+                    let q = r0 + s0 + t; // chunk row (r0 is 0 in a single sequence's pass, a sequence's first row in a packed one)
                     if q >= tail_start {
                         self.g.dtod(pb.keep_tail.ptr + ((q - tail_start) * nbmax) as u64, pb.keep.ptr + (t * nbmax) as u64, nbmax)?;
                     }
@@ -1848,6 +1852,290 @@ impl GpuModel<'_> {
     }
 }
 
+/// DSX_PACKED_PREFILL=0: one sequence per prefill pass, as before (kill switch and the A/B baseline). Default 1: sequences
+/// waiting in `--parallel` slots share one pass (`GpuModel::prefill_packed`).
+pub fn packed_prefill_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("DSX_PACKED_PREFILL").is_ok_and(|v| v == "0"))
+}
+
+/// One sequence of a packed prefill pass: the KV slot it lives in, the prompt tokens of this chunk (the slot's `pos` is
+/// where they start) and whether the chunk ends the prompt (then its last token's logits come back).
+pub struct PackedSeq<'t> {
+    pub slot: usize,
+    pub tokens: &'t [u32],
+    pub last: bool,
+}
+
+/// Where each sequence of a packed pass sits in the flat `[total][..]` row buffers. Sequences that end their prompt go last:
+/// only they run the decoder half, so their rows `fin0..total` are the one contiguous range its layers work on.
+pub(crate) struct PackLayout {
+    /// `order[k]`: index in the caller's list of the k-th sequence in the flat buffers (stable: the caller's order within
+    /// each of the two groups)
+    pub order: Vec<usize>,
+    /// flat row of the k-th sequence's first token
+    pub off: Vec<usize>,
+    pub total: usize,
+    /// first row of a sequence that ends its prompt (`total` when none does)
+    pub fin0: usize,
+}
+
+/// `chunks`: (tokens, ends the prompt) per sequence in the caller's order
+pub(crate) fn pack_layout(chunks: &[(usize, bool)]) -> PackLayout {
+    let mut order: Vec<usize> = (0..chunks.len()).collect();
+    order.sort_by_key(|&i| chunks[i].1); // stable: false (more to come) before true
+    let (mut off, mut total, mut fin0) = (Vec::with_capacity(order.len()), 0, None);
+    for &i in &order {
+        if chunks[i].1 && fin0.is_none() {
+            fin0 = Some(total);
+        }
+        off.push(total);
+        total += chunks[i].0;
+    }
+    PackLayout { order, off, total, fin0: fin0.unwrap_or(total) }
+}
+
+/// The per-row tables of a packed chunk, `seqs` = (absolute position of the sequence's first token, tokens, flat row of its
+/// first token) in packed order, `w` the attention window. Returns (position per flat row, window entries per flat row).
+/// Row t of a sequence at position p attends the positions p - (w - 1)..=p. An entry older than the chunk is its ring slot
+/// (`q % w`); a chunk row is row `w + off + (q - first position)` of `PrefillBufs::wins`, which holds the sequence's ring in
+/// its first `w` rows and every sequence's chunk rows after them: so a row only ever names its own sequence's rows.
+pub(crate) fn pack_tables(seqs: &[(usize, usize, usize)], w: usize) -> (Vec<i32>, Vec<i32>) {
+    let total = seqs.iter().map(|s| s.2 + s.1).max().unwrap_or(0);
+    let (mut posv, mut widx) = (vec![0i32; total], vec![-1i32; total * w]);
+    for &(p0, len, off) in seqs {
+        for t in 0..len {
+            let p = p0 + t;
+            posv[off + t] = p as i32;
+            for i in 0..w {
+                let q = p as i64 - (w as i64 - 1) + i as i64;
+                if q < 0 {
+                    continue;
+                }
+                let q = q as usize;
+                widx[(off + t) * w + i] = if q >= p0 { (w + off + q - p0) as i32 } else { (q % w) as i32 };
+            }
+        }
+    }
+    (posv, widx)
+}
+
+/// One Engram layer's rows of every packed sequence, in flat row order: each sequence's n-grams are hashed from that
+/// sequence's own token history (`hist`, `tn` = the tokens of this chunk), so none reaches across a boundary.
+pub(crate) fn engram_gather_packed(m: &Model, seqs: &[(Vec<i64>, usize)], eidx: usize) -> Result<EngramRows> {
+    let mut out = EngramRows { eidx, rows: vec![], n: 0, distinct: 0, hash_s: 0.0, gather_s: 0.0 };
+    for (hist, tn) in seqs {
+        let r = engram_gather(m, hist, *tn, eidx)?;
+        out.rows.extend_from_slice(&r.rows);
+        out.n += r.n;
+        out.distinct += r.distinct;
+        out.hash_s += r.hash_s;
+        out.gather_s += r.gather_s;
+    }
+    Ok(out)
+}
+
+impl GpuModel<'_> {
+    /// Prefill one chunk of each of `seqs` (each in its own KV slot) in a single pass and return, per sequence in the caller's
+    /// order, the logits of its last token when its chunk ends the prompt.
+    ///
+    /// Everything that does not depend on which sequence a row belongs to runs once over all `total` rows as one
+    /// `[total][..]` pass: the embeddings, hyper-connection mixes and norms, the router, the shared expert, the routed
+    /// experts (each streamed or computed once for every row that picked it, where `total` single passes read it `total`
+    /// times), the Engram gate. What is per sequence runs once per sequence on that sequence's rows, with its KV slot swapped
+    /// in (`swap_slot`): the window, compressed KV and indexer caches, the RoPE positions (`pack_tables`), the sparse indexer
+    /// and the causal attention. The head runs on the last row of each sequence that ends its prompt.
+    ///
+    /// Falls back to one `prefill_slot_chunk` per sequence (same results as calling them yourself) with
+    /// DSX_PACKED_PREFILL=0, a single sequence, or when the pass cannot be packed (`can_pack`).
+    pub fn prefill_packed(&mut self, slots: &mut [KvSlot], seqs: &[PackedSeq<'_>]) -> Result<Vec<Option<Vec<f32>>>> {
+        if let Some(s) = seqs.iter().find(|s| s.slot >= slots.len()) {
+            bail!("prefill_packed: slot {} of {} KV slots", s.slot, slots.len());
+        }
+        if !self.can_pack(slots, seqs) {
+            return seqs.iter().map(|s| self.prefill_slot_chunk(&mut slots[s.slot], s.tokens, s.last)).collect();
+        }
+        super::batch::pin_issue_thread();
+        let pb = self.pb.take().ok_or_else(|| anyhow::anyhow!("prefill buffers not allocated"))?;
+        let r = self.prefill_packed_pass(&pb, slots, seqs);
+        self.pb = Some(pb);
+        r
+    }
+
+    /// whether `seqs` can run as one packed pass: two or more, in distinct slots that hold them, within the prefill buffers
+    /// and the rows of candidate masks the decoder half keeps (`cone`), on the plain path (no verify pass, loop adapter,
+    /// DSpark hidden-state capture or images)
+    fn can_pack(&self, slots: &[KvSlot], seqs: &[PackedSeq<'_>]) -> bool {
+        let Some(pb) = self.pb.as_ref() else { return false };
+        let mut ids: Vec<usize> = seqs.iter().map(|s| s.slot).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let total: usize = seqs.iter().map(|s| s.tokens.len()).sum();
+        packed_prefill_enabled()
+            && seqs.len() >= 2
+            && ids.len() == seqs.len()
+            && seqs.iter().all(|s| !s.tokens.is_empty() && slots[s.slot].pos + s.tokens.len() <= self.max_ctx)
+            && total <= pb.tmax.min(self.cone())
+            && self.lp.is_none()
+            && self.hid_layers.is_empty()
+            && self.images.is_empty()
+            && self.verify_t == 0
+    }
+
+    fn prefill_packed_pass(&mut self, pb: &PrefillBufs, slots: &mut [KvSlot], seqs: &[PackedSeq<'_>]) -> Result<Vec<Option<Vec<f32>>>> {
+        self.mark_tp2_kv_dirty();
+        if let Some(t) = self.tier {
+            t.note_busy();
+        }
+        self.adapt_flush()?;
+        if pb.stage_off.get() > 0 {
+            // the previous pass's staged uploads may still be in flight
+            self.g.sync()?;
+            pb.stage_off.set(0);
+        }
+        let m = self.m;
+        let c = &m.cfg;
+        let (d, hc, w) = (c.dim, c.hc, c.window);
+        let lay = pack_layout(&seqs.iter().map(|s| (s.tokens.len(), s.last)).collect::<Vec<_>>());
+        let total = lay.total;
+        let ord: Vec<&PackedSeq<'_>> = lay.order.iter().map(|&i| &seqs[i]).collect();
+        // where each sequence's chunk starts: its slot's position
+        let p0s: Vec<usize> = ord.iter().map(|s| slots[s.slot].pos).collect();
+        let tab: Vec<(usize, usize, usize)> = (0..ord.len()).map(|k| (p0s[k], ord[k].tokens.len(), lay.off[k])).collect();
+        let (posv, widx) = pack_tables(&tab, w);
+        self.g.bind();
+        self.g.htod_sync(pb.pos.ptr, &posv)?;
+        self.g.htod_sync(pb.winidx.ptr, &widx)?;
+        self.img_rows.clear();
+        // each sequence's token history grows in its own slot; the n-grams of a row are hashed from that history alone
+        let mut hists: Vec<(Vec<i64>, usize)> = Vec::with_capacity(ord.len());
+        for s in &ord {
+            let sl = &mut slots[s.slot];
+            sl.engram_hist.extend(s.tokens.iter().map(|&tk| c.engram_token_map[tk as usize] as i64));
+            hists.push((sl.engram_hist.clone(), s.tokens.len()));
+        }
+        // as `prefill_pass`: the Engram rows of every Engram layer (layer 1's first) are gathered on a helper thread while the
+        // GPUs run the layers before them. Always (DSX_ENGRAM_PREFETCH=0 does not apply): the inline gather in `prefill_engram`
+        // reads the history of the slot swapped into the model, which is none of the packed sequences'
+        let prefetch = m.engram.is_some() && !c.engram_layers.is_empty();
+        std::thread::scope(|sc| -> Result<()> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if prefetch {
+                let hists = &hists;
+                sc.spawn(move || {
+                    for eidx in 0..c.engram_layers.len() {
+                        if tx.send(engram_gather_packed(m, hists, eidx)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            let mut hbuf = vec![0f32; total * hc * d];
+            let mut e = vec![0f32; d];
+            let mut row = 0;
+            for s in &ord {
+                for &tk in s.tokens {
+                    m.embed.dequant(tk as usize, &mut e);
+                    for k in 0..hc {
+                        hbuf[(row * hc + k) * d..(row * hc + k + 1) * d].copy_from_slice(&e);
+                    }
+                    row += 1;
+                }
+            }
+            self.g.htod_sync(pb.h.ptr, &hbuf)?;
+            let mut pre = vec![0f32; total * 24];
+            for t in 0..total {
+                pre[t * 24] = 1.0;
+            }
+            self.g.htod_sync(pb.mix_f.ptr, &pre)?;
+            self.prefill_packed_layers(pb, slots, &ord, &lay, &p0s, prefetch.then_some(&rx))
+        })?;
+        // as `prefill_pass`: no copy queued ahead of a layer may outlive the pass
+        self.g.side_sync()?;
+        for a in &self.aux {
+            if a.pre.as_ref().is_some_and(|p| !p.ring.is_empty()) {
+                a.g.side_sync()?;
+            }
+        }
+        self.g.bind();
+        if self.prof.is_some() {
+            self.ring_stats(pb);
+        }
+        for s in &ord {
+            slots[s.slot].pos += s.tokens.len();
+        }
+        let mut out: Vec<Option<Vec<f32>>> = vec![None; seqs.len()];
+        if lay.fin0 == total {
+            self.g.sync()?;
+            return Ok(out);
+        }
+        // the head on the last row of each sequence that ends its prompt: the same ops as a single sequence's pass
+        for (k, s) in ord.iter().enumerate() {
+            if !s.last {
+                continue;
+            }
+            let t = lay.off[k] + s.tokens.len() - 1;
+            let off = |base: u64, width: usize| base + (t * width * 4) as u64;
+            self.g.launch(self.k["hc_pre"], (1, 1, 1), 256, 0, &[Arg::P(off(pb.h.ptr, hc * d)), Arg::P(off(pb.mix_f.ptr, 24)), Arg::I(0), Arg::P(off(pb.x.ptr, d)), Arg::I(d as i32)])?;
+            self.rms_rows(off(pb.x.ptr, d), &self.out_norm, off(pb.x.ptr, d), d, 1, false)?;
+            self.gemv(&self.head, off(pb.x.ptr, d), pb.logits.ptr)?;
+            out[lay.order[k]] = Some(self.g.download(pb.logits.ptr, c.vocab)?);
+        }
+        Ok(out)
+    }
+
+    /// The layers of a packed pass (`prefill_layers` for several sequences): everything token-independent over the flat rows,
+    /// the attention half once per sequence. The encoder half works on all `total` rows; the decoder half only on the rows of
+    /// the sequences that end their prompt (`lay.fin0..total`, all of their rows: each is at most the decoder window, which
+    /// is what a single sequence's pass would compute too).
+    fn prefill_packed_layers(&mut self, pb: &PrefillBufs, slots: &mut [KvSlot], ord: &[&PackedSeq<'_>], lay: &PackLayout, p0s: &[usize], rx: Option<&std::sync::mpsc::Receiver<Result<EngramRows>>>) -> Result<()> {
+        let m = self.m;
+        let c = &m.cfg;
+        let (d, hc) = (c.dim, c.hc);
+        let total = lay.total;
+        for vi in 0..self.n_visits() {
+            let (li, pass) = self.visit(vi);
+            let enc = li <= c.cand_layer; // layers 0..=20 see every row
+            if !enc && lay.fin0 == total {
+                break;
+            }
+            let (r0, n) = if enc { (0, total) } else { (lay.fin0, total - lay.fin0) };
+            self.cur_visit = vi;
+            self.cur_pass = pass;
+            self.prefill_prefetch(pb, li, n)?;
+            if let Some(eidx) = c.engram_layers.iter().position(|&x| x == li) {
+                self.prefill_engram(pb, li, eidx, total, 0, rx)?;
+            }
+            let hrow = |base: u64, width: usize| base + (r0 * width * 4) as u64;
+            // attention half
+            let l = &self.layers[li];
+            self.hc_mixes_rows(&l.hc_attn, hrow(pb.h.ptr, hc * d), hrow(pb.mix_a.ptr, 24), n)?;
+            self.g.launch(self.k["hc_pre"], (n as u32, 1, 1), 256, 0, &[Arg::P(hrow(pb.h.ptr, hc * d)), Arg::P(hrow(pb.mix_f.ptr, 24)), Arg::I(0), Arg::P(hrow(pb.x.ptr, d)), Arg::I(d as i32)])?;
+            self.rms_rows(hrow(pb.x.ptr, d), &l.attn_norm, hrow(pb.x.ptr, d), d, n, true)?;
+            for (k, s) in ord.iter().enumerate() {
+                if !enc && !s.last {
+                    continue;
+                }
+                let slot = &mut slots[s.slot];
+                self.swap_slot(slot);
+                let r = self.prefill_attention(pb, li, lay.off[k], s.tokens.len(), lay.off[k] + s.tokens.len(), p0s[k]);
+                self.swap_slot(slot);
+                r?;
+            }
+            self.g.launch(self.k["hc_post"], (n as u32, 1, 1), 256, 0, &[Arg::P(hrow(pb.h.ptr, hc * d)), Arg::P(hrow(pb.a.ptr, d)), Arg::P(hrow(pb.mix_a.ptr, 24)), Arg::I(d as i32)])?;
+            // ffn half
+            let l = &self.layers[li];
+            self.g.launch(self.k["hc_pre"], (n as u32, 1, 1), 256, 0, &[Arg::P(hrow(pb.h.ptr, hc * d)), Arg::P(hrow(pb.mix_a.ptr, 24)), Arg::I(0), Arg::P(hrow(pb.x.ptr, d)), Arg::I(d as i32)])?;
+            self.hc_mixes_rows(&l.hc_ffn, hrow(pb.h.ptr, hc * d), hrow(pb.mix_f.ptr, 24), n)?;
+            self.rms_rows(hrow(pb.x.ptr, d), &l.ffn_norm, hrow(pb.x.ptr, d), d, n, true)?;
+            self.prefill_moe(pb, li, r0, n)?;
+            self.g.launch(self.k["hc_post"], (n as u32, 1, 1), 256, 0, &[Arg::P(hrow(pb.h.ptr, hc * d)), Arg::P(hrow(pb.a.ptr, d)), Arg::P(hrow(pb.mix_f.ptr, 24)), Arg::I(d as i32)])?;
+        }
+        (self.cur_visit, self.cur_pass, self.cur_lora) = (0, 0, None);
+        Ok(())
+    }
+}
+
 /// One Engram layer's rows for the last `tn` tokens of `hist`, in per-token order ([tn][(ngram-1)*heads][dim]).
 pub(crate) struct EngramRows {
     eidx: usize,
@@ -2025,6 +2313,74 @@ mod tests {
         // (the weight is read from the environment once: skipped when it is set)
         if std::env::var_os("DSX_STREAM_MAIN_W").is_none() {
             assert_eq!((stream_main_weight(true), stream_main_weight(false)), (1.0, 2.0));
+        }
+    }
+
+    #[test]
+    fn a_packed_pass_puts_the_sequences_that_end_their_prompt_last() {
+        // (rows, ends its prompt): two continuing chunks and two final ones, interleaved
+        let l = pack_layout(&[(10, true), (20, false), (5, true), (7, false)]);
+        assert_eq!(l.order, vec![1, 3, 0, 2], "continuing sequences first, each group in the caller's order");
+        assert_eq!(l.off, vec![0, 20, 27, 37]);
+        assert_eq!((l.total, l.fin0), (42, 27));
+        // none ends its prompt: no decoder rows; all end: the decoder half works on every row
+        let none = pack_layout(&[(8, false), (9, false)]);
+        assert_eq!((none.total, none.fin0, none.order.clone()), (17, 17, vec![0, 1]));
+        let all = pack_layout(&[(8, true), (9, true)]);
+        assert_eq!((all.total, all.fin0), (17, 0));
+    }
+
+    /// what `prefill_pass` builds for one sequence of `tn` tokens from `p0`
+    fn single_tables(p0: usize, tn: usize, w: usize) -> (Vec<i32>, Vec<i32>) {
+        let posv: Vec<i32> = (0..tn).map(|t| (p0 + t) as i32).collect();
+        let mut widx = vec![-1i32; tn * w];
+        for t in 0..tn {
+            let p = p0 + t;
+            for i in 0..w {
+                let q = p as i64 - (w as i64 - 1) + i as i64;
+                if q < 0 {
+                    continue;
+                }
+                let q = q as usize;
+                widx[t * w + i] = if q >= p0 { (w + q - p0) as i32 } else { (q % w) as i32 };
+            }
+        }
+        (posv, widx)
+    }
+
+    #[test]
+    fn one_packed_sequence_has_the_tables_of_a_single_pass() {
+        for (p0, tn) in [(0, 1), (0, 40), (5, 33), (127, 9), (128, 64), (1000, 200)] {
+            assert_eq!(pack_tables(&[(p0, tn, 0)], 128), single_tables(p0, tn, 128), "p0 {p0} tn {tn}");
+        }
+    }
+
+    #[test]
+    fn a_packed_row_names_only_its_own_sequences_rows() {
+        let w = 16;
+        // three sequences at different positions, one starting inside a ring that has wrapped, laid out back to back
+        let seqs = [(0usize, 7usize, 0usize), (40, 12, 7), (3, 5, 19)];
+        let (posv, widx) = pack_tables(&seqs, w);
+        assert_eq!(posv.len(), 24);
+        for &(p0, len, off) in &seqs {
+            let own = (w + off) as i32..(w + off + len) as i32;
+            for t in 0..len {
+                let row = off + t;
+                assert_eq!(posv[row], (p0 + t) as i32);
+                for (i, &e) in widx[row * w..(row + 1) * w].iter().enumerate() {
+                    let q = (p0 + t) as i64 - (w as i64 - 1) + i as i64;
+                    if q < 0 {
+                        assert_eq!(e, -1, "before position 0 nothing is attended");
+                    } else if (q as usize) < p0 {
+                        assert_eq!(e, (q as usize % w) as i32, "older than the chunk: the ring slot");
+                    } else {
+                        // a chunk row of this sequence (never another's), and never ahead of the row itself
+                        assert!(own.contains(&e), "row {row} entry {i} = {e} outside its own rows {own:?}");
+                        assert_eq!(e, (w + off) as i32 + (q as usize - p0) as i32);
+                        assert!(e <= (w + row) as i32, "causal: row {row} reads ahead of itself");
+                    }
+                }
+            }
         }
     }
 }
