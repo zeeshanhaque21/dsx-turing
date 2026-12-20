@@ -1,9 +1,12 @@
 #!/bin/sh
 # Builds and runs the host emulation of the IQ1_S decode tile (tile_iq1s + iq1s_fill + repack_expert) on the kernel source as it is in
-# nvidia/src/kernels/expert_fast.cuh, against an independent double model and bit for bit against the previous tile (BASE).
+# nvidia/src/kernels/expert_fast.cuh, against an independent double model and bit for bit against the previous tile (BASE); and (Wave 12A) the
+# IQ1_S-only kernels moe_gu_fast_iq1s / moe_down_fast_iq1s (between the `iq1s2:begin` / `iq1s2:end` markers: block-wide, RT row tiles per block, the
+# shared table fill, the partial sums through the dead table, the arrival counters) bit for bit against the merged moe_gu_fast_k / moe_down_fast_k
+# they replace for an IQ1_S layer (extracted unchanged, their format dispatch folded to tile_iq1s).
 # usage: nvidia/tools/iq1s_host_emu.sh [outdir]   (default: <repo>/logs/iq1s-host-emu, gitignored)
-#   BASE=<git rev of the previous kernel, default 9cb6494>   FULL=1: every row tile of the big shapes (minutes)
-#   MUTANT=1..15: inject one bug into the extracted text, the run must FAIL (see the table below)
+#   BASE=<git rev of the previous kernel, default 9cb6494>   FULL=1: every row tile of the big shapes (minutes)   SMALL=1: the small shapes only (the mutant runs; far shorter than the full run)
+#   MUTANT=1..25: inject one bug into the extracted text, the run must FAIL (see the table below)
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-"$here/../../logs/iq1s-host-emu"}
@@ -51,6 +54,11 @@ helpers = "".join([
 ])
 gridinc = array(grid, "__device__ const unsigned iq1s_grid4[2048] = {") + array(grid, "__device__ const unsigned long long iq1s_grid[2048] = {") \
     + grab(grid, "__device__ __forceinline__ float iq1s_value(")
+# the IQ1_S-only kernels (Wave 12A) and the merged kernels they replace, and ExpSlot
+a2, b2 = src.index("// iq1s2:begin"), src.index("// iq1s2:end")
+v2 = src[a2:b2]
+slot = grab(open(f"{kdir}/moe.cuh").read(), "struct ExpSlot {", True)
+oldk = grab(src, "template <bool DP>\n__device__ __forceinline__ void moe_gu_fast_k(") + grab(src, "template <bool DP>\n__device__ __forceinline__ void moe_down_fast_k(")
 r0 = src.index("// ---------------------------------------------------------------- upload-time repacking")
 r1 = src.index("// weight (r, c) of a repacked matrix")
 repack = src[r0:r1]
@@ -71,21 +79,34 @@ MUT = {
     11: ("new", "l1 = 2 + (L.q >> 1)", "l1 = 1 + (L.q >> 1)"),
     12: ("new", "    iq1s_fill();\n    __syncthreads();", "    iq1s_fill();"),   # no barrier between the fill and the first lookup
     13: ("new", "const unsigned wa = (unsigned)comp4(A2, ib >> 1), wb = (unsigned)comp4(B2, ib >> 1);", "const unsigned wa = (unsigned)comp4(A2, ib >> 1), wb = (unsigned)comp4(B2, (ib >> 1) ^ 1);"),
-    14: ("repack", "dst[bid * body + j] = s[2 + j];", "dst[bid * body + j] = s[3 + j];"),
-    15: ("repack", "dst[rows * nb * (body + tail) + bid * 2 + 1] = s[1];", "dst[rows * nb * (body + tail) + bid * 2 + 1] = s[0];"),
+    14: ("repack", "else if (j <= WB) body[blk * WB + (j - 1)] = v;", "else if (j <= WB) body[blk * WB + ((j - 1) ^ 1)] = v;"),   # repack_move (Wave 10A: the IQ1_S path of repack_expert) swaps two body words
+    15: ("repack", "if (j == 0) dd[blk] = v;", "if (j == 0) dd[blk] = (uint16_t)(v >> 8 | v << 8);"),                                  # repack_move writes d byte swapped
+    # the IQ1_S-only kernels (v2): each must make the kernel-level comparison FAIL
+    16: ("v2", "if (i < 2048) iq_tab[i] = v[u];", "if (i < 2040) iq_tab[i] = v[u];"),                                          # table fill short
+    17: ("v2", "sh[((tw * (KS - 1) + kw - 1) * NM * 4 + j) * 32 + lane] = acc[j >> 2][j & 3];", "sh[((kw - 1) * NM * 4 + j) * 32 + lane] = acc[j >> 2][j & 3];"),  # the tiles of a block share partial slots
+    18: ("v2", "const int r0 = ((int)blockIdx.x * ((int)blockDim.x / (32 * KS)) + w / KS) * 16;", "const int r0 = ((int)blockIdx.x * ((int)blockDim.x / (32 * KS)) + w % KS) * 16;"),  # a warp's row tile
+    19: ("v2", "const uint8_t *mj[1] = {store + (j ? s.up : s.gate)};", "const uint8_t *mj[1] = {store + s.gate};"),                # the up pass reads the gate matrix
+    20: ("v2", "last[threadIdx.x] = tj * 16 < dim && atomicAdd(cnt + tj, 1) == n - 1;", "last[threadIdx.x] = atomicAdd(cnt + tj, 1) == n - 1;"),  # counts a tile past the last row tile (out of cnt)
+    21: ("v2", "if (threadIdx.x == 0) cnt[tj] = 0;", ""),                                                                         # the arrival counter is not reset
+    22: ("v2", "if (jt >= 0 && r < inter) {", "if (jt >= 0) {"),                                                                  # gate / up store past the last row
+    23: ("v2", "  __syncthreads();  // every warp is out of its x-block loop: the table is dead\n", ""),                           # partials written while a warp still reads the table
+    24: ("v2", "for (int v = 0; v < KS - 1; v++)", "for (int v = KS - 1; v < KS - 1; v++)"),                                       # warp 0 does not add the other warp's partial
+    25: ("v2", "if (r < dim) part[((size_t)u * 8 + t) * dim + r] = acc[0][i];  // inactive tokens: 0", "part[((size_t)u * 8 + t) * dim + r] = acc[0][i];"),  # part written past dim
 }
 m = int(mutant)
 if m:
     reg, was, now = MUT[m]
-    tgt = {"new": new, "repack": repack}[reg]
+    tgt = {"new": new, "repack": repack, "v2": v2}[reg]
     assert tgt.count(was) >= 1, f"mutant {m}: text not found: {was!r}"
     tgt = tgt.replace(was, now)
     if reg == "new":
         new = tgt
+    elif reg == "v2":
+        v2 = tgt
     else:
         repack = tgt
     print(f"MUTANT {m}: {reg}: {was!r} -> {now!r}")
-for name, text in [("helpers", helpers), ("grid", gridinc), ("tile_new", new), ("tile_old", oldtile), ("repack", repack)]:
+for name, text in [("helpers", helpers), ("grid", gridinc), ("tile_new", new), ("tile_old", oldtile), ("repack", repack), ("v2", v2), ("slot", slot), ("oldk", oldk)]:
     open(f"{out}/{name}.inc", "w").write(text)
 PY
 grep -q tile_iq1s "$out/tile_new.inc"  # the markers still wrap the tile

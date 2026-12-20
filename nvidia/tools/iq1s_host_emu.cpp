@@ -5,7 +5,11 @@
 // tile_iq1s. This file is only the CUDA shim around them: every CUDA thread of a block is a host thread, __syncthreads and the warp-wide imma8816
 // (mma.sync m8n8k16 s8: A row-major thread T = row T / 4, k 4 (T % 4) ..; B col-major thread T = column T / 4, same k; D thread T = row T / 4, columns
 // 2 (T % 4), +1) are barrier based, so the bit unpacking, the shared-table fill, the lookups, the scale / delta terms and the k split run as written.
-// Not emulated: timing, bank conflicts, register allocation (use nvcc -Xptxas=-v and cuobjdump for those).
+// Wave 12A: the IQ1_S-only kernels (moe_gu_fast_iq1s_k / moe_down_fast_iq1s_k and their fill / reduction helpers, the text between the `iq1s2:` markers) run as
+// whole blocks (64 or 128 host threads, any block of the grid, any plan entry) against the merged moe_gu_fast_k / moe_down_fast_k they replace, extracted
+// unchanged with their format dispatch folded to tile_iq1s: h, the partial sums, the arrival counters and out must agree bit for bit, with nothing written
+// outside the tiles a block owns (NaN poison and canaries), over plans with a non-resident pick and with nothing resident, and a second launch on the
+// counters the first one left (moe_down_fast_iq1s must have reset them), and the merged kernel must have written something (no vacuous comparison). Not emulated: timing, bank conflicts, register allocation (use nvcc -Xptxas=-v and cuobjdump for those).
 //
 // Checks: (1) repack_expert's IQ1_S output against the layout written out independently (bodies, then d); (2) the nibble table iq1s_grid4 against the
 // byte table iq1s_grid, and iq1s_value against an independent decoder; (3) per shape, token count and row tile: the repacked matrix through the new tile
@@ -67,8 +71,8 @@ struct Bar {
   }
 };
 static Bar *g_bar;
-static Bar *g_wbar[KS];
-static unsigned g_a[KS][32], g_b[KS][32];
+static Bar *g_wbar[8];  // a warp's barrier: up to 8 warps a block
+static unsigned g_a[8][32], g_b[8][32];
 static inline void __syncthreads() { g_bar->wait(); }
 
 static inline int8_t sbyte(unsigned w, int i) { return (int8_t)(w >> (8 * i)); }
@@ -92,6 +96,22 @@ static void mma32(int (&)[4], unsigned, unsigned, unsigned, unsigned, int, int) 
 
 static unsigned iq_tab_mem[2048 + 64];  // the block's dynamic shared memory (8 KB used)
 #define iq_tab iq_tab_mem
+#define PLAN_W 10
+#define RP_IQ1S 2019
+using std::max;
+using std::min;
+static inline float bf16r(float x) {  // round to nearest even to bf16, as __float2bfloat16
+  uint32_t u;
+  std::memcpy(&u, &x, 4);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return x;
+  u += 0x7fffu + ((u >> 16) & 1);
+  u &= 0xffff0000u;
+  std::memcpy(&x, &u, 4);
+  return x;
+}
+static inline int atomicAdd(int *p, int v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
+static inline void __threadfence() { std::atomic_thread_fence(std::memory_order_seq_cst); }
+static inline float __ldcg(const float *p) { return *p; }
 
 // ------------------------------------------------------------------ the kernel source
 #include "grid.inc"
@@ -101,6 +121,14 @@ namespace old_impl {
 #include "tile_old.inc"
 }
 #include "repack.inc"
+#include "slot.inc"
+// tile_dot of the merged kernels, folded to the one format
+template <int NM, bool DP>
+static inline void tile_dot(int, const uint8_t *const (&m)[NM], int rows, int k, int ra, int rb, const XQ &x, const Lane &L, float (&acc)[NM][4], bool fill = true) {
+  tile_iq1s<NM, DP>(m, rows, k, ra, rb, x, L, acc, fill);
+}
+#include "oldk.inc"
+#include "v2.inc"
 
 // ------------------------------------------------------------------ independent model
 struct Rng {
@@ -317,6 +345,250 @@ static void run_shape(const char *name, int rows, int k, const vector<int> &Ts, 
   std::printf("  (running: %ld outputs, %ld bit-identical to the previous tile, %ld failures)\n", g_checked, g_bits_equal, g_fail);
 }
 
+// ------------------------------------------------------------------ the kernels, block by block
+template <class Fn>
+static void run_kernel_block(int nt, unsigned bx, unsigned by, Fn fn) {
+  Bar blk(nt);
+  vector<Bar *> wb;
+  for (int w = 0; w < nt / 32; w++) {
+    wb.push_back(new Bar(32));
+    g_wbar[w] = wb.back();
+  }
+  g_bar = &blk;
+  blockDim = {(unsigned)nt, 1, 1};
+  std::memset(iq_tab_mem, 0xAA, sizeof(iq_tab_mem));
+  vector<std::thread> th;
+  for (int id = 0; id < nt; id++)
+    th.emplace_back([&, id] {
+      threadIdx = {(unsigned)id, 0, 0};
+      blockIdx = {bx, by, 0};
+      t_lane = id & 31;
+      t_warp = id >> 5;
+      fn();
+    });
+  for (auto &t : th) t.join();
+  for (auto *b : wb) delete b;
+}
+
+static vector<uint8_t> repack_matrix(const vector<uint8_t> &gguf, int rows, int k) {
+  vector<uint8_t> rp(gguf.size(), 0xEE);
+  const size_t blocks = (size_t)rows * (k / 256);
+  const Dim saved = blockDim;
+  blockDim = {256, 1, 1};  // repack_expert's launch: a kernel run before left the block size of its own launch here
+  for (size_t bx = 0; bx < (blocks + 255) / 256; bx++)
+    for (unsigned tx = 0; tx < 256; tx++) {
+      blockIdx = {(unsigned)bx, 0, 0};
+      threadIdx = {tx, 0, 0};
+      repack_expert(19, gguf.data(), rp.data(), rows, k);
+    }
+  blockDim = saved;
+  for (size_t b = 0; b < blocks; b++) {  // the whole matrix is repacked (bodies, then d), whatever ran before
+    bool ok = rp[blocks * 48 + b * 2] == gguf[b * 50] && rp[blocks * 48 + b * 2 + 1] == gguf[b * 50 + 1];
+    for (int i = 0; ok && i < 48; i++) ok = rp[b * 48 + i] == gguf[b * 50 + 2 + i];
+    if (!ok) {
+      std::printf("FAIL repack_matrix rows %d k %d: block %zu is not repacked\n", rows, k, b);
+      g_fail++;
+      break;
+    }
+  }
+  return rp;
+}
+
+struct KStore {
+  vector<uint8_t> bytes;
+  vector<ExpSlot> tab;
+};
+// E experts (gate, up [inter][dim], down [dim][inter]), the last one not resident
+static KStore build_store(int inter, int dim, int E, Rng &rg) {
+  KStore ks;
+  auto put = [&](const vector<uint8_t> &m) {
+    while (ks.bytes.size() % 256) ks.bytes.push_back(0);
+    const size_t o = ks.bytes.size();
+    ks.bytes.insert(ks.bytes.end(), m.begin(), m.end());
+    return (unsigned long long)o;
+  };
+  for (int e = 0; e < E; e++) {
+    ExpSlot s;
+    s.gate = put(repack_matrix(make_matrix(inter, dim, rg), inter, dim));
+    s.up = put(repack_matrix(make_matrix(inter, dim, rg), inter, dim));
+    s.down = put(repack_matrix(make_matrix(dim, inter, rg), dim, inter));
+    s.gu = s.dn = RP_IQ1S;
+    ks.tab.push_back(s);
+  }
+  ks.tab[E - 1].gate = ~0ull;
+  ks.bytes.resize(ks.bytes.size() + 4096, 0);
+  return ks;
+}
+
+// the plan quant_act builds: the distinct resident experts in first-occurrence order, each with every token's last pick of it (-1: none)
+static vector<int> make_plan(const vector<int> &sel, int T, int K, const vector<ExpSlot> &tab) {
+  vector<int> order;
+  for (int i = 0; i < T * K; i++) {
+    const int e = sel[i];
+    if (e >= 0 && e < (int)tab.size() && tab[e].gate != ~0ull && std::find(order.begin(), order.end(), e) == order.end()) order.push_back(e);
+  }
+  vector<int> plan(1 + 64 * PLAN_W, -7);
+  plan[0] = (int)order.size();
+  for (size_t u = 0; u < order.size(); u++) {
+    int *ent = &plan[1 + u * PLAN_W];
+    ent[0] = order[u];
+    ent[1] = 0;
+    for (int t = 0; t < 8; t++) {
+      int jt = -1;
+      if (t < T)
+        for (int j = 0; j < K; j++)
+          if (sel[t * K + j] == order[u]) jt = j;
+      ent[2 + t] = jt;
+    }
+  }
+  return plan;
+}
+
+static long g_kchecked = 0;
+static bool same_bits(const vector<float> &a, const vector<float> &b, const char *what, const char *name, int T, int nt) {
+  g_kchecked += (long)a.size();
+  for (size_t i = 0; i < a.size(); i++)
+    if (!bits_eq(a[i], b[i])) {
+      std::printf("FAIL %s %s T=%d block %d threads: [%zu] merged %.9g, IQ1_S-only %.9g\n", name, what, T, nt, i, a[i], b[i]);
+      g_fail++;
+      return false;
+    }
+  return true;
+}
+
+static vector<unsigned> sample_blocks(unsigned n, bool full) {
+  vector<unsigned> v;
+  if (full || n <= 8) for (unsigned i = 0; i < n; i++) v.push_back(i);
+  else for (unsigned i : {0u, 1u, n / 2, n - 2, n - 1}) v.push_back(i);
+  return v;
+}
+
+// moe_gu_fast_iq1s (RT = 2 and 1) against moe_gu_fast_k over the row tiles of the sampled RT = 2 blocks
+static void kernel_gu(const char *name, int inter, int dim, int E, int K, const vector<int> &Ts, bool full, Rng &rg) {
+  KStore st = build_store(inter, dim, E, rg);
+  const int ntiles = (inter + 15) / 16;
+  const vector<unsigned> b2 = sample_blocks((ntiles + 1) / 2, full);
+  vector<unsigned> tiles;
+  for (unsigned b : b2)
+    for (unsigned t : {2 * b, 2 * b + 1})
+      if ((int)t < ntiles) tiles.push_back(t);
+  for (int T : Ts)
+    for (int variant = 0; variant < 2; variant++) {  // 1: every pick is the non-resident expert (nothing runs)
+      vector<int> sel(T * K);
+      for (int t = 0; t < T; t++) {
+        vector<int> pick;
+        while ((int)pick.size() < K) {
+          const int e = variant ? E - 1 : (int)(rg.next() % E);
+          if (variant || std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e);
+        }
+        for (int j = 0; j < K; j++) sel[t * K + j] = pick[j];
+      }
+      const vector<int> plan = make_plan(sel, T, K, st.tab);
+      const int n = plan[0];
+      vector<float> wts(T * K);
+      for (auto &w : wts) w = 0.05f + (float)(rg.next() % 100) * 0.003f;
+      Act a = make_act(T, dim, rg);
+      const XQ x{a.q.data(), a.d.data(), a.s.data()};
+      const float lim = 10.f;
+      const vector<float> poison((size_t)T * K * inter + 64, std::nanf(""));
+      vector<float> h0 = poison, h2 = poison, h1 = poison;
+      for (unsigned t : tiles)
+        for (int u = 0; u <= n; u++)  // u == n: a block past the plan returns at once
+          run_kernel_block(64, t, u, [&] { moe_gu_fast_k<true>(st.tab.data(), 0, E, plan.data(), wts.data(), K, st.bytes.data(), x.q, x.d, x.s, h0.data(), inter, dim, lim); });
+      for (unsigned b : b2)
+        for (int u = 0; u <= n; u++)
+          run_kernel_block(128, b, u, [&] { moe_gu_fast_iq1s_k<true>(st.tab.data(), 0, E, plan.data(), wts.data(), K, st.bytes.data(), x.q, x.d, x.s, h2.data(), inter, dim, lim); });
+      for (unsigned t : tiles)
+        for (int u = 0; u <= n; u++)
+          run_kernel_block(64, t, u, [&] { moe_gu_fast_iq1s_k<true>(st.tab.data(), 0, E, plan.data(), wts.data(), K, st.bytes.data(), x.q, x.d, x.s, h1.data(), inter, dim, lim); });
+      if (!variant) {
+        long live = 0;
+        for (float v : h0) live += !std::isnan(v);
+        if (!live) { std::printf("FAIL %s T=%d: the merged kernel wrote no h (vacuous comparison)\n", name, T); g_fail++; }
+      }
+      same_bits(h0, h2, "moe_gu_fast_iq1s", name, T, 128);
+      same_bits(h0, h1, "moe_gu_fast_iq1s", name, T, 64);
+    }
+  std::printf("%-22s moe_gu_fast_iq1s: inter %d dim %d, %zu row tiles, picks %d of %d experts (one not resident), T in", name, inter, dim, tiles.size(), K, E);
+  for (int T : Ts) std::printf(" %d", T);
+  std::printf("  (running: %ld values compared, %ld failures)\n", g_kchecked, g_fail);
+}
+
+// moe_down_fast_iq1s (RT = 2 and 1) against moe_down_fast_k: out, the partial sums and the counters, twice on the same counters
+static void kernel_down(const char *name, int inter, int dim, int E, int K, const vector<int> &Ts, bool full, Rng &rg) {
+  KStore st = build_store(inter, dim, E, rg);
+  const int ntiles = (dim + 15) / 16;
+  const vector<unsigned> b2 = sample_blocks((ntiles + 1) / 2, full);
+  vector<unsigned> tiles;
+  for (unsigned b : b2)
+    for (unsigned t : {2 * b, 2 * b + 1})
+      if ((int)t < ntiles) tiles.push_back(t);
+  for (int T : Ts)
+    for (int variant = 0; variant < 2; variant++) {
+      vector<int> sel(T * K);
+      for (int t = 0; t < T; t++) {
+        vector<int> pick;
+        while ((int)pick.size() < K) {
+          const int e = variant ? E - 1 : (int)(rg.next() % E);
+          if (variant || std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e);
+        }
+        for (int j = 0; j < K; j++) sel[t * K + j] = pick[j];
+      }
+      const vector<int> plan = make_plan(sel, T, K, st.tab);
+      const int n = plan[0];
+      Act a = make_act(T * K, inter, rg);  // h of every (token, pick): vector g * K + pick
+      const XQ x{a.q.data(), a.d.data(), a.s.data()};
+      const size_t part_n = (size_t)std::max(n, 1) * 8 * dim;
+      auto poison = [&](vector<float> &part, vector<float> &out) {
+        part.assign(part_n + 4096, std::nanf(""));
+        out.assign((size_t)T * dim + 64, std::nanf(""));
+      };
+      auto counters = [&](vector<int> &cnt) {
+        cnt.assign(ntiles + 16, 0);
+        for (int i = 0; i < 16; i++) cnt[ntiles + i] = 0x5a5a5a5a;  // canaries past the counters
+      };
+      vector<float> part0, out0, part2, out2, part1, out1;
+      vector<int> cnt0, cnt2, cnt1;
+      for (int rep = 0; rep < 2; rep++) {  // the second launch finds the counters as the first one left them (all zero: the last block resets them)
+        poison(part0, out0);
+        poison(part2, out2);
+        poison(part1, out1);
+        if (!rep) {
+          counters(cnt0);
+          counters(cnt2);
+          counters(cnt1);
+        }
+        for (unsigned t : tiles)
+          for (int u = 0; u <= n; u++)
+            run_kernel_block(64, t, u, [&] { moe_down_fast_k<true>(st.tab.data(), 0, E, plan.data(), K, st.bytes.data(), x.q, x.d, x.s, out0.data(), inter, dim, T, part0.data(), cnt0.data()); });
+        for (unsigned b : b2)
+          for (int u = 0; u <= n; u++)
+            run_kernel_block(128, b, u, [&] { moe_down_fast_iq1s_k<true>(st.tab.data(), 0, E, plan.data(), K, st.bytes.data(), x.q, x.d, x.s, out2.data(), inter, dim, T, part2.data(), cnt2.data()); });
+        for (unsigned t : tiles)
+          for (int u = 0; u <= n; u++)
+            run_kernel_block(64, t, u, [&] { moe_down_fast_iq1s_k<true>(st.tab.data(), 0, E, plan.data(), K, st.bytes.data(), x.q, x.d, x.s, out1.data(), inter, dim, T, part1.data(), cnt1.data()); });
+        if (!variant) {  // a plan that ran nothing would leave poison in both kernels and agree
+          long live = 0;
+          for (float v : out0) live += !std::isnan(v);
+          if (!live) { std::printf("FAIL %s T=%d: the merged kernel wrote no output (vacuous comparison)\n", name, T); g_fail++; }
+        }
+        same_bits(out0, out2, "moe_down_fast_iq1s out", name, T, 128);
+        same_bits(out0, out1, "moe_down_fast_iq1s out", name, T, 64);
+        same_bits(part0, part2, "moe_down_fast_iq1s part", name, T, 128);
+        same_bits(part0, part1, "moe_down_fast_iq1s part", name, T, 64);
+        for (int i = 0; i < ntiles + 16; i++)
+          if (cnt0[i] != cnt2[i] || cnt0[i] != cnt1[i] || (i < ntiles && cnt2[i] != 0)) {
+            std::printf("FAIL %s counters T=%d [%d]: merged %d, IQ1_S-only %d / %d\n", name, T, i, cnt0[i], cnt2[i], cnt1[i]);
+            g_fail++;
+            break;
+          }
+      }
+    }
+  std::printf("%-22s moe_down_fast_iq1s: inter %d dim %d, %zu row tiles, picks %d of %d experts (one not resident), T in", name, inter, dim, tiles.size(), K, E);
+  for (int T : Ts) std::printf(" %d", T);
+  std::printf("  (running: %ld values compared, %ld failures)\n", g_kchecked, g_fail);
+}
+
 int main() {
   const bool full = std::getenv("FULL") != nullptr;
   Rng rg{0x1b5e7a11c0def00dull};
@@ -341,9 +613,22 @@ int main() {
   // (1) + (3): small shapes with a partial last tile and odd x-block counts (all tiles), then the Maya shapes
   run_shape<2>("small gate/up", 40, 768, {1, 2, 3, 4, 5, 8}, true, rg);
   run_shape<1>("small down", 37, 512, {1, 4, 7, 8}, true, rg);
-  run_shape<2>("gate/up 2304x5120", 2304, 5120, {1, 4, 8}, full, rg);
-  run_shape<1>("down 5120x2304", 5120, 2304, {1, 4, 8}, full, rg);
+  const bool small_only = std::getenv("SMALL") != nullptr;  // SMALL=1: the small shapes only (the mutant runs: seconds)
+  if (!small_only) {
+    run_shape<2>("gate/up 2304x5120", 2304, 5120, {1, 4, 8}, full, rg);
+    run_shape<1>("down 5120x2304", 5120, 2304, {1, 4, 8}, full, rg);
+  }
+  // (4) the IQ1_S-only kernels as whole blocks against the merged kernels: small shapes with a partial last row tile (and, at RT = 2, a block whose second
+  // tile is past the last one), then the Maya shapes
+  kernel_gu("small gate/up", 40, 768, 4, 2, {1, 2, 3, 5, 8}, true, rg);
+  kernel_down("small down", 512, 37, 4, 2, {1, 2, 3, 5, 8}, true, rg);
+  kernel_gu("small gate/up (odd tiles)", 48, 512, 4, 3, {4, 8}, true, rg);
+  kernel_down("small down (odd tiles)", 256, 48, 4, 3, {4, 8}, true, rg);
+  if (!small_only) {
+    kernel_gu("gate/up 2304x5120", 2304, 5120, 4, 3, {1, 4, 8}, full, rg);
+    kernel_down("down 5120x2304", 2304, 5120, 4, 3, {1, 4, 8}, full, rg);
+  }
   std::printf("max |err| / sum |block terms|: new tile %.2e, previous tile %.2e (bound 1e-5)\n", g_max_rel_new, g_max_rel_old);
-  std::printf("%s: %ld outputs checked against the model and bit for bit against the previous tile (%ld identical), %ld more from blocks that reuse the table with fill = false, %ld failures\n", g_fail ? "FAIL" : "PASS", g_checked, g_bits_equal, g_reuse, g_fail);
+  std::printf("%s: %ld outputs checked against the model and bit for bit against the previous tile (%ld identical), %ld more from blocks that reuse the table with fill = false, %ld values of the IQ1_S-only kernels bit for bit against the merged ones, %ld failures\n", g_fail ? "FAIL" : "PASS", g_checked, g_bits_equal, g_reuse, g_kchecked, g_fail);
   return g_fail ? 1 : 0;
 }

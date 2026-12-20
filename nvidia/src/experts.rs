@@ -60,6 +60,23 @@ pub(crate) fn moe_batch32() -> bool {
     *ON.get_or_init(|| std::env::var("DSX_MOE_BATCH32").map_or(true, |v| v != "0"))
 }
 
+/// DSX_IQ1S_TILE_V2=0 (read once): run IQ1_S layers through the merged `moe_gu_fast` / `moe_down_fast` as before Wave 12A.
+/// Default: `moe_gu_fast_iq1s` / `moe_down_fast_iq1s` (expert_fast.cuh) for a layer whose experts are all IQ1_S, the same bits.
+pub(crate) fn iq1s_tile_v2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DSX_IQ1S_TILE_V2").map_or(true, |v| v != "0"))
+}
+
+/// 16-row tiles per block of the IQ1_S kernels (read once; DSX_IQ1S_RT=1 or 2, default 2): the tiles of a block share one fill of
+/// the 8 KB table and the block has `32 * KS * RT` threads (the kernels are bounded to `RT <= 2` at the default KS).
+fn iq1s_rt() -> u32 {
+    static RT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *RT.get_or_init(|| match std::env::var("DSX_IQ1S_RT").ok().as_deref() {
+        Some("1") => 1,
+        _ => 2,
+    })
+}
+
 /// ints of a plan entry of `moe_plan32` / `moe_gu_fast32` (MOE32_PLAN_W in batch32_kernels.cuh): expert, 0, and the pick
 /// index of each of the `MAX_BATCH` tokens
 const PLAN_W32: usize = 2 + MAX_BATCH;
@@ -119,6 +136,11 @@ pub struct GpuExperts {
     fast: Option<Fast>,
     /// adaptive residency (enable_swaps): in-flight replacements
     swap: Option<Swapper>,
+    /// DSX_IQ1S_TILE_V2 of this store (`set_iq1s_v2` flips it: the speed test runs both kernels side by side)
+    iq1s_v2: bool,
+    /// per layer: every resident expert's (gate / up, down) type is IQ1_S, so the IQ1_S-only kernels apply (a replacement of another
+    /// type clears it); false for a layer with no experts
+    iq1s_layer: Vec<(bool, bool)>,
     /// per layer: (gate / up, down) bits x 2 when the layer's experts are T16
     t16: Vec<Option<(usize, usize)>>,
     t16b: Option<T16Bufs>,
@@ -503,6 +525,9 @@ impl GpuExperts {
         for n in ["gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "gemv_q8_0", "swiglu_s", "add_inplace", "moe_gu", "moe_down", "quant_act", "moe_gu_fast", "moe_down_fast", "moe_plan32", "moe_gu_fast32", "moe_down_fast32"] {
             k.insert(n, g.kernel(n)?);
         }
+        for n in ["moe_gu_fast_iq1s", "moe_down_fast_iq1s"] {
+            k.insert(n, g.kernel(n)?);
+        }
         let mut t16 = vec![None; c.n_layers];
         for ((l, _), x) in &slots {
             if let (Some(a), Some(b)) = (crate::t16::k2(x.gu), crate::t16::k2(x.dn)) {
@@ -563,6 +588,13 @@ impl GpuExperts {
             None
         };
         let smem = slots.values().flat_map(|s| [tile_smem(s.gu), tile_smem(s.dn)]).max().unwrap_or(0);
+        let mut iq1s_layer = vec![(false, false); c.n_layers];
+        for (l, flags) in iq1s_layer.iter_mut().enumerate() {
+            let mut of_layer = slots.iter().filter(|((sl, _), _)| *sl == l).map(|(_, s)| (s.gu == GType::Iq1S, s.dn == GType::Iq1S));
+            if let Some(first) = of_layer.next() {
+                *flags = of_layer.fold(first, |a, b| (a.0 && b.0, a.1 && b.1));
+            }
+        }
         let mut s = GpuExperts {
             buf,
             tab,
@@ -587,6 +619,8 @@ impl GpuExperts {
             smem,
             fast,
             swap: None,
+            iq1s_v2: iq1s_tile_v2(),
+            iq1s_layer,
             t16,
             t16b,
             t16_split: (sgu, sd),
@@ -802,6 +836,8 @@ impl GpuExperts {
         let mut out = vec![];
         for p in done {
             self.write_entry(g, p.l, p.e, Some(&p.slot))?;
+            let f = &mut self.iq1s_layer[p.l];
+            *f = (f.0 && p.slot.gu == GType::Iq1S, f.1 && p.slot.dn == GType::Iq1S);
             self.slots.insert((p.l, p.e), p.slot);
             self.swap.as_mut().unwrap().free.push(p.stage);
             out.push((p.l, p.e));
@@ -823,6 +859,33 @@ impl GpuExperts {
     /// true when the weights are in the fast-kernel layout
     pub fn is_fast(&self) -> bool {
         self.fast.is_some()
+    }
+
+    /// Use the IQ1_S-only kernels (true, the DSX_IQ1S_TILE_V2 default) or the merged ones for IQ1_S layers; same bits either way.
+    pub fn set_iq1s_v2(&mut self, on: bool) {
+        self.iq1s_v2 = on;
+    }
+
+    /// whether the IQ1_S-only kernels are in use for IQ1_S layers (see `set_iq1s_v2`)
+    pub fn iq1s_v2(&self) -> bool {
+        self.iq1s_v2
+    }
+
+    /// whether layer `l`'s gate / up launch and its down launch run the IQ1_S-only kernels now
+    pub fn iq1s_kernels_in_use(&self, l: usize) -> (bool, bool) {
+        let [(gu, _, _), (dn, _, _)] = self.moe_fast_kernels(l);
+        (gu == "moe_gu_fast_iq1s", dn == "moe_down_fast_iq1s")
+    }
+
+    /// Kernel, 16-row tiles per block (the grid divisor) and block threads (x `32 * KS`) of layer `l`'s gate / up and down launches.
+    fn moe_fast_kernels(&self, l: usize) -> [(&'static str, u32, u32); 2] {
+        let rt = iq1s_rt();
+        let (gu, dn) = self.iq1s_layer[l];
+        let on = self.iq1s_v2 && KS <= 5; // the partial sums of KS warps fit the 8 KB table up to KS = 5
+        let (gu, dn) = (gu && on, dn && on);
+        let gu = if gu { ("moe_gu_fast_iq1s", rt, rt) } else { ("moe_gu_fast", ROWT, 1) };
+        let dn = if dn { ("moe_down_fast_iq1s", rt, rt) } else { ("moe_down_fast", ROWT, 1) };
+        [gu, dn]
     }
 
     fn gemv(&self, g: &Gpu, ty: GType, w: u64, x: u64, y: u64, rows: usize, cols: usize) -> Result<()> {
@@ -1037,10 +1100,11 @@ impl GpuExperts {
             0,
             &[Arg::P(x), Arg::I(dim as i32), Arg::P(f.xq.ptr), Arg::P(f.xd.ptr), Arg::P(f.xs.ptr), Arg::P(sel), tab, Arg::I(l as i32), e, Arg::I(k as i32), Arg::I(t as i32), Arg::P(f.plan.ptr), Arg::I(rot)],
         )?;
+        let [(gu_k, gu_div, gu_thr), (dn_k, dn_div, dn_thr)] = self.moe_fast_kernels(l);
         g.launch(
-            self.k["moe_gu_fast"],
-            ((inter as u32).div_ceil(16 * ROWT), (t * k) as u32, 1),
-            32 * KS,
+            self.k[gu_k],
+            ((inter as u32).div_ceil(16 * gu_div), (t * k) as u32, 1),
+            32 * KS * gu_thr,
             self.smem,
             &[tab, Arg::I(l as i32), e, Arg::P(f.plan.ptr), Arg::P(wts), Arg::I(k as i32), Arg::P(self.buf.ptr), Arg::P(f.xq.ptr), Arg::P(f.xd.ptr), Arg::P(f.xs.ptr), Arg::P(f.h.ptr), Arg::I(inter as i32), Arg::I(dim as i32), Arg::F(self.lim)],
         )?;
@@ -1052,9 +1116,9 @@ impl GpuExperts {
             &[Arg::P(f.h.ptr), Arg::I(inter as i32), Arg::P(f.hq.ptr), Arg::P(f.hd.ptr), Arg::P(f.hs.ptr), Arg::P(0), tab, Arg::I(0), e, Arg::I(0), Arg::I(0), Arg::P(0), Arg::I(rot)],
         )?;
         g.launch(
-            self.k["moe_down_fast"],
-            ((dim as u32).div_ceil(16 * ROWT), (t * k) as u32, 1),
-            32 * KS,
+            self.k[dn_k],
+            ((dim as u32).div_ceil(16 * dn_div), (t * k) as u32, 1),
+            32 * KS * dn_thr,
             self.smem,
             &[tab, Arg::I(l as i32), e, Arg::P(f.plan.ptr), Arg::I(k as i32), Arg::P(self.buf.ptr), Arg::P(f.hq.ptr), Arg::P(f.hd.ptr), Arg::P(f.hs.ptr), Arg::P(out), Arg::I(inter as i32), Arg::I(dim as i32), Arg::I(t as i32), Arg::P(f.part.ptr), Arg::P(f.cnt.ptr)],
         )

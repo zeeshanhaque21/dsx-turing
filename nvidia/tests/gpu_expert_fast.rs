@@ -613,6 +613,8 @@ fn batch_attention_matches_single_stream_launches() {
 /// the same rig for the new figure and A/B it against a build of 9cb6494:
 /// `cargo test --release --features cuda --test gpu_expert_fast test_iq1s_moe_fast_speed_and_parity -- --nocapture`.
 /// The timed call includes its two quant_act launches (not subtracted); GB/s counts each distinct expert's gate + up + down bytes once.
+/// Wave 12A: at B = 1, 4, 8 the same call also runs through the merged `moe_gu_fast` / `moe_down_fast` (DSX_IQ1S_TILE_V2=0, `set_iq1s_v2(false)`) and
+/// through the IQ1_S-only kernels (=1): outputs bit for bit, then the two timed side by side (merged, only, merged, only: the legs alternate).
 #[test]
 fn test_iq1s_moe_fast_speed_and_parity() {
     let g = Gpu::new(0).unwrap();
@@ -733,6 +735,30 @@ fn test_iq1s_moe_fast_speed_and_parity() {
             g.htod_sync(new.x.ptr, &x).unwrap();
         }
         bench(&new, &sel, t, true, "");
+        // the merged kernels (DSX_IQ1S_TILE_V2=0) against the IQ1_S-only kernels (=1): the same bits, then the same call timed both ways
+        let call = |e: &GpuExperts| {
+            let (sel, wts, x, out) = (e.sel.ptr, e.wts.ptr, e.x.ptr, e.out.ptr);
+            e.run_device_fast(&g, 1, sel, wts, k, t, x, out).unwrap();
+        };
+        let was = new.iq1s_v2();
+        new.set_iq1s_v2(false);
+        assert_eq!(new.iq1s_kernels_in_use(1), (false, false), "the merged kernels run with DSX_IQ1S_TILE_V2=0");
+        call(&new);
+        let merged: Vec<f32> = g.download(new.out.ptr, t * c.dim).unwrap();
+        new.set_iq1s_v2(true);
+        assert_eq!(new.iq1s_kernels_in_use(1), (true, true), "layer 1 is all IQ1_S: the IQ1_S-only kernels run");
+        call(&new);
+        let only: Vec<f32> = g.download(new.out.ptr, t * c.dim).unwrap();
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let msg = format!("B={t}: the IQ1_S-only kernels differ from the merged ones");
+        assert!(bits(&merged) == bits(&only), "{msg}");
+        eprintln!("iq1s moe B={t}: the IQ1_S-only kernels are bit-identical to the merged ones");
+        for on in [false, true, false, true] {
+            new.set_iq1s_v2(on);
+            let what = if on { "V2=1 (IQ1_S-only kernels)" } else { "V2=0 (merged kernels)" };
+            bench(&new, &sel, t, true, what);
+        }
+        new.set_iq1s_v2(was);
     }
     // B > 8: moe_gu_fast32 / moe_down_fast32 (the same tile, the table filled once per block for all groups of 8 tokens) against tiles of 8
     let max_batch = dsx::handoff::MAX_BATCH;
