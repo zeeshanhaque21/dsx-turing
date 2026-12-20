@@ -9,7 +9,10 @@
 // Checks, per shape / T / BN: (1) the output against a double model of what the kernel promises (weights decoded by the independent q6.rs code(),
 // (code - 32) * sc rounded to f16, x scaled by its power of two and rounded to f16, d in fp32): only fp32 summation order may differ; (2) against the exact
 // decode with exact f32 x (the accuracy the model sees); (3) impulse tests: one weight per row, so every weight slot (row, k) must land on its own
-// activation; (4) m16 and m32 give identical bits for a row.
+// activation; (4) m8, m16 and m32 give identical bits for a row (the same K order: m8 reads a 256-weight chunk per pass, m16 / m32 two passes of 128);
+// (5) the real K of every dense Q6 matrix of the model at T = 1, 4, 8 (rows capped at 80 unless FULL=1: a block does not look at the other blocks' rows), every one
+// of the 64 codes, negative and positive d and scales.
+// Env: FULL=1 real row counts (slow), Q6EMU_FAILFAST=1 exit at the first failure (the mutation runs of q6k_hmma75_host_emu.sh).
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -195,14 +198,19 @@ static Planes random_planes(int rows, int k, Rng &rng, int mode) {
     for (int c = 0; c < k; c++) {
       uint8_t q = (uint8_t)(rng.next() & 63);
       if (mode == 1) q = (rng.next() & 1) ? 0 : 63;  // extreme codes
+      if (mode == 2) q = (uint8_t)((r + c) & 63);   // every one of the 64 codes in every row and every 16-weight sub-block
       ref::put(P.lo.data() + (size_t)r * k / 2, P.hi.data() + (size_t)r * k / 4, c, q);
     }
     for (int i = 0; i < k / 16; i++) {
       int s = (int)(rng.next() % 256) - 128;  // the full int8 range, -128 included
       if (mode == 1) s = (rng.next() & 1) ? -128 : 127;
+      if (mode == 2) s = ((r + i) & 1 ? -1 : 1) * (1 + (int)((r * 7 + i * 13) % 127));  // both signs, 1 .. 127
       P.sc[(size_t)r * (k / 16) + i] = (int8_t)s;
     }
-    for (int i = 0; i < k / 256; i++) P.d[(size_t)r * (k / 256) + i] = ref::d2h((rng.next() & 1 ? -1.0 : 1.0) * 1e-4 * std::exp(rng.uni() * 4.6));  // llama.cpp's Q6_K d is usually negative
+    for (int i = 0; i < k / 256; i++) {
+      P.d[(size_t)r * (k / 256) + i] = ref::d2h((rng.next() & 1 ? -1.0 : 1.0) * 1e-4 * std::exp(rng.uni() * 4.6));  // llama.cpp's Q6_K d is usually negative
+      if (mode == 2) P.d[(size_t)r * (k / 256) + i] = ref::d2h(((r + i) & 1 ? -1.0 : 1.0) * 0.0123 * (1 + i % 5));      // negative d on every other row and chunk
+    }
   }
   return P;
 }
@@ -213,9 +221,13 @@ struct Case {
 };
 
 static int g_fail = 0;
+static void note_fail() {
+  g_fail++;
+  if (std::getenv("Q6EMU_FAILFAST")) { std::printf("FAILED (first failure, Q6EMU_FAILFAST)\n"); std::exit(1); }
+}
 
 // runs one kernel variant (bn: 64 / 32 / 16) on the case; returns y [T][rows]
-static std::vector<float> run_gemm(const Planes &P, const std::vector<float> &x, const Case &cs, int bn, bool tile32) {
+static std::vector<float> run_gemm(const Planes &P, const std::vector<float> &x, const Case &cs, int bn, int tile) {
   const int T = cs.T;
   std::vector<__half> x16((size_t)T * cs.ldx + (size_t)(2 * T));  // the scale floats follow the f16 rows
   launch(T, 256, [&] { q6k_act_f16_75(x.data(), x16.data(), cs.ldx); });
@@ -225,7 +237,8 @@ static std::vector<float> run_gemm(const Planes &P, const std::vector<float> &x,
   auto call = [&](auto kern) {
     launch(grid, 128, [&] { kern(P.lo.data(), x16.data(), xs, y.data(), cs.rows, cs.k, T, cs.ldx, cs.rows, P.hi.data(), P.sc.data(), (const __half *)P.d.data(), cs.rpg, cs.xgs); });
   };
-  if (!tile32) { bn == 64 ? call(q6k_gemm_hmma75_m16_r64) : bn == 32 ? call(q6k_gemm_hmma75_m16_r32) : call(q6k_gemm_hmma75_m16_r16); }
+  if (tile == 8) { bn == 32 ? call(q6k_gemm_hmma75_m8_r32) : call(q6k_gemm_hmma75_m8_r16); }  // no m8_r64
+  else if (tile == 16) { bn == 64 ? call(q6k_gemm_hmma75_m16_r64) : bn == 32 ? call(q6k_gemm_hmma75_m16_r32) : call(q6k_gemm_hmma75_m16_r16); }
   else { bn == 64 ? call(q6k_gemm_hmma75_m32_r64) : bn == 32 ? call(q6k_gemm_hmma75_m32_r32) : call(q6k_gemm_hmma75_m32_r16); }
   return y;
 }
@@ -254,7 +267,7 @@ static double ref_dot(const Planes &P, const std::vector<float> &x, const Case &
   return s;
 }
 
-static void check(const char *name, const Case &cs, Rng &rng, int mode) {
+static void check(const char *name, const Case &cs, Rng &rng, int mode, bool real = false) {
   const Planes P = random_planes(cs.rows, cs.k, rng, mode);
   const std::vector<float> x = make_x(cs, rng);
   // per-token scale 2^e as q6k_act_f16_75 picks it
@@ -266,12 +279,14 @@ static void check(const char *name, const Case &cs, Rng &rng, int mode) {
     sct[t] = std::ldexp(1.0, e);
   }
   std::vector<std::vector<float>> outs;
-  std::vector<int> bns;
+  std::vector<int> keys;  // bn * 100 + tile
   for (int bn : {64, 32, 16}) {
     if (cs.rpg % bn != 0 && cs.rpg < cs.rows) continue;  // the host only picks a BN that divides rpg
-    for (bool t32 : {false, true}) {
-      if (!t32 && cs.T > 16) continue;
-      const std::vector<float> y = run_gemm(P, x, cs, bn, t32);
+    for (int tile : {8, 16, 32}) {
+      if (tile == 16 && cs.T > 16) continue;
+      if (tile == 8 && (cs.T > 8 || bn == 64)) continue;
+      if (real && (bn == 64 || tile == 32)) continue;  // the real shapes: the decode step's kernels (m8 / m16, r32 / r16); m32 and r64 run on the small cases
+      const std::vector<float> y = run_gemm(P, x, cs, bn, tile);
       double e_model = 0, n_model = 0, e_true = 0, n_true = 0;
       bool nonfinite = false;
       for (int t = 0; t < cs.T; t++) {
@@ -288,22 +303,23 @@ static void check(const char *name, const Case &cs, Rng &rng, int mode) {
       }
       const double nm = std::sqrt(e_model / std::max(n_model, 1e-300)), nt = std::sqrt(e_true / std::max(n_true, 1e-300));
       const bool ok = !nonfinite && nm < 5e-6 && nt < 1e-3;
-      std::printf("%-34s rows %4d k %4d T %2d rpg %4d  r%-2d m%-2d  nrms vs model %.2e, vs exact %.2e  %s\n", name, cs.rows, cs.k, cs.T, cs.rpg, bn, t32 ? 32 : 16, nm, nt, ok ? "ok" : "FAIL");
-      if (!ok) g_fail++;
+      std::printf("%-34s rows %4d k %4d T %2d rpg %4d  r%-2d m%-2d  nrms vs model %.2e, vs exact %.2e  %s\n", name, cs.rows, cs.k, cs.T, cs.rpg, bn, tile, nm, nt, ok ? "ok" : "FAIL");
+      if (!ok) note_fail();
       outs.push_back(y);
-      bns.push_back(bn * 100 + (t32 ? 32 : 16));
+      keys.push_back(bn * 100 + tile);
     }
   }
-  // a row is the same bits whatever the token tile: m16 vs m32 of the same BN (same K order)
-  for (size_t i = 0; i + 1 < outs.size(); i++)
-    if (bns[i] / 100 == bns[i + 1] / 100 && bns[i] % 100 == 16 && bns[i + 1] % 100 == 32 && cs.xmode < 5 && std::memcmp(outs[i].data(), outs[i + 1].data(), outs[i].size() * 4) != 0) {
-      std::printf("  FAIL: m16 and m32 differ bitwise (%s, r%d)\n", name, bns[i] / 100);
-      g_fail++;
-    }
+  // a row is the same bits whatever the token tile and the pass width: m8, m16 and m32 of the same BN (same K order)
+  for (size_t i = 0; i < outs.size(); i++)
+    for (size_t j = i + 1; j < outs.size(); j++)
+      if (keys[i] / 100 == keys[j] / 100 && cs.xmode < 5 && std::memcmp(outs[i].data(), outs[j].data(), outs[i].size() * 4) != 0) {
+        std::printf("  FAIL: m%d and m%d differ bitwise (%s, r%d)\n", keys[i] % 100, keys[j] % 100, name, keys[i] / 100);
+        note_fail();
+      }
 }
 
 // every weight slot lands on its own activation: row r has a single weight (code 33 = +1, sc 1, d 1) at column (r * 37 + 11) % k, the others are code 32 (= 0)
-static void impulses(int rows, int k, int T, int bn, bool t32) {
+static void impulses(int rows, int k, int T, int bn, int tile) {
   Planes P(rows, k);
   for (int r = 0; r < rows; r++) {
     for (int c = 0; c < k; c++) ref::put(P.lo.data() + (size_t)r * k / 2, P.hi.data() + (size_t)r * k / 4, c, (c == (r * 37 + 11) % k) ? 33 : 32);
@@ -313,32 +329,58 @@ static void impulses(int rows, int k, int T, int bn, bool t32) {
   Case cs{rows, k, T, rows, 0, k, 0};
   std::vector<float> x((size_t)T * k);
   for (int t = 0; t < T; t++) for (int c = 0; c < k; c++) x[(size_t)t * k + c] = (float)(((t * 131 + c * 17) % 509) - 254) * 0.25f;  // exact in f16, distinct
-  const std::vector<float> y = run_gemm(P, x, cs, bn, t32);
+  const std::vector<float> y = run_gemm(P, x, cs, bn, tile);
   int bad = 0;
   for (int t = 0; t < T; t++) for (int r = 0; r < rows; r++) if (y[(size_t)t * rows + r] != x[(size_t)t * k + (r * 37 + 11) % k]) bad++;
-  std::printf("impulse rows %3d k %4d T %2d r%-2d m%-2d: %d wrong of %d  %s\n", rows, k, T, bn, t32 ? 32 : 16, bad, T * rows, bad ? "FAIL" : "ok");
-  if (bad) g_fail++;
+  std::printf("impulse rows %3d k %4d T %2d r%-2d m%-2d: %d wrong of %d  %s\n", rows, k, T, bn, tile, bad, T * rows, bad ? "FAIL" : "ok");
+  if (bad) note_fail();
 }
 
 int main() {
   Rng rng;
+  const bool full = std::getenv("FULL") != nullptr;
   for (int bn : {64, 32, 16}) {
-    impulses(96, 512, 5, bn, false);
-    impulses(96, 512, 32, bn, true);
+    impulses(96, 512, 5, bn, 16);
+    impulses(96, 512, 32, bn, 32);
+    if (bn != 64) { impulses(96, 512, 5, bn, 8); impulses(96, 768, 8, bn, 8); impulses(50, 1280, 1, bn, 8); }
   }
-  impulses(37, 768, 16, 32, false);
+  impulses(37, 768, 16, 32, 16);
+  impulses(37, 768, 8, 32, 8);
+  impulses(37, 512, 3, 16, 8);
   // random planes: plain GEMVs (rpg = rows) and grouped ones, at emulation scale
   const char *names[] = {"gaussian", "outlier channels", "huge x (1e30)", "tiny x (1e-30)", "zero token row", "inf element", "nan element"};
   check("plain", Case{96, 512, 8, 96, 0, 512, 0}, rng, 0);
   check("plain T=1", Case{50, 256, 1, 50, 0, 256, 0}, rng, 0);
+  check("plain T=4 k=768 (odd chunks)", Case{40, 768, 4, 40, 0, 768, 0}, rng, 0);
   check("plain T=9 odd rows", Case{37, 768, 9, 37, 0, 768, 0}, rng, 0);
   check("plain T=17", Case{64, 512, 17, 64, 0, 512, 0}, rng, 0);
   check("plain T=31 k=1280 (q_b like)", Case{64, 1280, 31, 64, 0, 1280, 0}, rng, 0);
   check("plain T=32 extreme codes/scales", Case{64, 512, 32, 64, 0, 512, 0}, rng, 1);
+  check("all 64 codes, +- d, +- sc T=8", Case{64, 768, 8, 64, 0, 768, 0}, rng, 2);
+  check("all 64 codes, +- d, +- sc T=5", Case{48, 512, 5, 48, 0, 512, 0}, rng, 2);
   // grouped o_a: groups of rpg rows read x at gi * xgs, k = the group's width
   check("grouped (o_a like) T=8", Case{128, 256, 8, 32, 256, 1024, 0}, rng, 0);
   check("grouped (o_a like) T=32", Case{128, 512, 32, 64, 512, 1024, 0}, rng, 0);
   for (int xm = 1; xm <= 6; xm++) check(names[xm], Case{64, 512, 16, 64, 0, 512, xm}, rng, 0);
+  for (int xm = 1; xm <= 6; xm++) check(names[xm], Case{64, 512, 8, 64, 0, 512, xm}, rng, 0);
+  // the real matrices of a decode step (rows x k): the model's dense Q6 planes. The K loop, the pass count and the d fold are the real ones; rows are capped
+  // (a block never reads another block's rows) to 80 = 5 tiles of 16 = 2.5 of 32, so the half-empty last r32 block and the tail rows are in the run
+  struct Real { const char *name; int rows, k, groups; };
+  const Real shapes[] = {
+      {"576x5120", 576, 5120, 1},  {"1536x5120", 1536, 5120, 1}, {"2304x5120 sh_gate/up", 2304, 5120, 1}, {"5120x2304 sh_down", 5120, 2304, 1}, {"5120x8192 o_b", 5120, 8192, 1},
+      {"512x5120 kv", 512, 5120, 1}, {"1280x5120 q_a", 1280, 5120, 1}, {"32768x1280 q_b", 32768, 1280, 1}, {"129280x5120 head", 129280, 5120, 1}, {"8192x4096 o_a (8 groups)", 8192, 4096, 8},
+  };
+  for (const Real &sh : shapes) {
+    for (int T : {1, 4, 8}) {
+      const int rows = full ? sh.rows : std::min(sh.rows, sh.groups > 1 ? 64 : 80);
+      const int rpg = sh.groups > 1 ? (full ? sh.rows / sh.groups : 32) : rows;
+      const int ldx = sh.groups > 1 ? (rows / rpg) * sh.k : sh.k;
+      const int xgs = sh.groups > 1 ? sh.k : 0;
+      char nm[96];
+      std::snprintf(nm, sizeof nm, "real %s", sh.name);
+      check(nm, Case{rows, sh.k, T, rpg, xgs, ldx, 0}, rng, sh.k == 5120 && T == 8 ? 2 : 0, true);
+    }
+  }
   std::printf("\n%s (%d failures)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
   return g_fail ? 1 : 0;
 }

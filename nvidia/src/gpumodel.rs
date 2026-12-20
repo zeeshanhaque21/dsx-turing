@@ -500,6 +500,7 @@ pub const KERNELS: &[&str] = &[
     "gemv_q8r1_col", "gemv_q6g4_1_col", "gemv_q5g4_1_col", "tp2_publish", "tp2_fetch", "add_inplace_vol",
     "hc_add_post_rows", "argmax_f32",
     "q6k_act_f16_75", "q6k_gemm_hmma75_m16_r64", "q6k_gemm_hmma75_m16_r32", "q6k_gemm_hmma75_m16_r16", "q6k_gemm_hmma75_m32_r64", "q6k_gemm_hmma75_m32_r32", "q6k_gemm_hmma75_m32_r16",
+    "q6k_gemm_hmma75_m8_r32", "q6k_gemm_hmma75_m8_r16",
     "kv_norm_rope_store_batch", "sparse_attn_tile75_batch", "sparse_attn_merge_rf_batch", "hc_pre_norm_rows",
 ];
 
@@ -528,6 +529,27 @@ pub fn q6k_auto_bn(rows: usize, t: usize) -> usize {
         32
     } else {
         16
+    }
+}
+
+/// DSX_Q6K_B8_OPT: on unless "0" / "off" / "false". Up to 8 rows of x the fused Q6 GEMM runs `q6k_gemm_hmma75_m8_r{32,16}` (one token tile, a whole 256-weight
+/// chunk per pass: half the HMMAs and twice the bytes in flight per block) instead of the m16 kernels; every row is bit-identical either way. 0 is the A/B baseline.
+pub fn q6k_b8_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("DSX_Q6K_B8_OPT").as_deref(), Ok("0" | "off" | "false")))
+}
+
+/// The fused Q6 GEMM kernel for `t` rows of x and `bn` rows per block (16 / 32 / 64). `b8_opt`: `q6k_b8_opt()`; the m8 kernels exist for r32 and r16 only, so a forced r64 keeps m16.
+pub fn q6k_kernel_name(t: usize, bn: usize, b8_opt: bool) -> &'static str {
+    match (t <= 8 && b8_opt && bn != 64, t <= 16, bn) {
+        (true, _, 32) => "q6k_gemm_hmma75_m8_r32",
+        (true, _, _) => "q6k_gemm_hmma75_m8_r16",
+        (false, true, 64) => "q6k_gemm_hmma75_m16_r64",
+        (false, true, 32) => "q6k_gemm_hmma75_m16_r32",
+        (false, true, _) => "q6k_gemm_hmma75_m16_r16",
+        (false, false, 64) => "q6k_gemm_hmma75_m32_r64",
+        (false, false, 32) => "q6k_gemm_hmma75_m32_r32",
+        (false, false, _) => "q6k_gemm_hmma75_m32_r16",
     }
 }
 
@@ -609,7 +631,7 @@ impl<'m> GpuModel<'m> {
             g.bind();
             let _ = g.set_smem_carveout(k["sparse_attn_tile75"], 100);
             // 3 blocks of up to 19.5 KB static smem per SM need the 64 KB carve-out (ptxas: 0 spills at 72..140 registers)
-            for n in ["q6k_gemm_hmma75_m16_r64", "q6k_gemm_hmma75_m16_r32", "q6k_gemm_hmma75_m16_r16", "q6k_gemm_hmma75_m32_r64", "q6k_gemm_hmma75_m32_r32", "q6k_gemm_hmma75_m32_r16"] {
+            for n in ["q6k_gemm_hmma75_m16_r64", "q6k_gemm_hmma75_m16_r32", "q6k_gemm_hmma75_m16_r16", "q6k_gemm_hmma75_m32_r64", "q6k_gemm_hmma75_m32_r32", "q6k_gemm_hmma75_m32_r16", "q6k_gemm_hmma75_m8_r32", "q6k_gemm_hmma75_m8_r16"] {
                 let _ = g.set_smem_carveout(k[n], 100);
             }
             let _ = g.set_smem_carveout(k["sparse_attn_tile75_batch"], 100);
@@ -2335,14 +2357,7 @@ impl<'m> GpuModel<'m> {
         // rows per block: one x slice per block (rpg % bn == 0, or a single group), and enough blocks to fill the SMs
         let auto = q6k_auto_bn(rows, t);
         let Some(bn) = [self.q6k_bn.unwrap_or(auto), 32, 16].into_iter().find(|&b| rpg >= rows || rpg % b == 0) else { return Ok(false) };
-        let kn = match (t <= 16, bn) {
-            (true, 64) => "q6k_gemm_hmma75_m16_r64",
-            (true, 32) => "q6k_gemm_hmma75_m16_r32",
-            (true, _) => "q6k_gemm_hmma75_m16_r16",
-            (false, 64) => "q6k_gemm_hmma75_m32_r64",
-            (false, 32) => "q6k_gemm_hmma75_m32_r32",
-            (false, _) => "q6k_gemm_hmma75_m32_r16",
-        };
+        let kn = q6k_kernel_name(t, bn, q6k_b8_opt());
         let [lo, hi, sc, d] = *p;
         let x16 = self.actq.ptr; // [t][ldx] f16 rows, then the t f32 inverse scales
         if !reuse_act {
@@ -4332,6 +4347,23 @@ impl crate::tier::ExpertBytes for ModelExperts {
 #[cfg(test)]
 mod verify_q6k_tests {
     use super::*;
+
+    /// the fused Q6 GEMM kernel: DSX_Q6K_B8_OPT=0 is the old m16 / m32 table; with it on, up to 8 rows of x and r32 / r16 run the m8 kernels (r64 keeps m16)
+    #[test]
+    fn q6k_kernel_name_table() {
+        for t in 1..=32 {
+            for bn in [16, 32, 64] {
+                let old = q6k_kernel_name(t, bn, false);
+                assert_eq!(old, format!("q6k_gemm_hmma75_{}_r{bn}", if t <= 16 { "m16" } else { "m32" }), "{t} rows of x, r{bn}");
+                let new = q6k_kernel_name(t, bn, true);
+                if t <= 8 && bn != 64 {
+                    assert_eq!(new, format!("q6k_gemm_hmma75_m8_r{bn}"), "{t} rows of x, r{bn}");
+                } else {
+                    assert_eq!(new, old, "{t} rows of x, r{bn}");
+                }
+            }
+        }
+    }
 
     /// the rows per block of the fused Q6 GEMM: up to 8 rows of x r16 below 8192 matrix rows and r32 from there (kv 512 ... head 129280), the older
     /// rule (64 from 8192, 32 from 2048, else 16) for 9 to 32 rows
