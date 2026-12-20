@@ -3459,3 +3459,6 @@ extern "C" __global__ void chase(const uint32_t *__restrict__ next, int steps, u
   for (int s = 0; s < steps; s++) i = __ldcg(next + i);
   *out = i;
 }
+
+// Wave 10A: fused launches of the batched decode step (hc mixes, activation conversions, the MoE half's end); last, they use helpers defined above
+#include "wave10a_kernels.cuh"
