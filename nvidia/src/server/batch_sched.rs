@@ -239,6 +239,38 @@ pub fn prefill_chunk_end(start: usize, total: usize, tmax: usize, cone: usize) -
     Ok(end)
 }
 
+/// Which of the requests still prefilling share one packed prefill pass (`GpuModel::prefill_packed`): a burst of short prompts
+/// otherwise prefills one request per pass, and every pass streams the experts no GPU holds again.
+///
+/// `cands`: the requests in arrival order, each as (rows of its next chunk, that chunk ends its prompt); a chunk that
+/// `prefill_chunk_end` rejects is `(0, false)` and never joins. Returns the indices into `cands` that share the pass: the
+/// first request always leads (a lone result is a plain single-sequence chunk), and each later one joins while the pass stays
+/// within `budget` rows and, when its chunk ends its prompt, within `fin_max` rows (the decoder window: such a chunk runs
+/// every decoder layer on all its rows, as a single sequence's pass does).
+pub fn pack_plan(cands: &[(usize, bool)], budget: usize, fin_max: usize) -> Vec<usize> {
+    let ok = |&(len, last): &(usize, bool)| len > 0 && len <= budget && (!last || len <= fin_max);
+    let Some(first) = cands.first() else { return vec![] };
+    if !ok(first) {
+        return vec![0];
+    }
+    let (mut picked, mut rows) = (vec![0], first.0);
+    for (i, c) in cands.iter().enumerate().skip(1) {
+        if ok(c) && rows + c.0 <= budget {
+            picked.push(i);
+            rows += c.0;
+        }
+    }
+    picked
+}
+
+/// DSX_PACKED_PREFILL_FIN_MAX: the most rows a chunk that ends its prompt may have to join a packed pass. Default `window` (128):
+/// every decoder layer then works on all of the chunk's rows, exactly the rows a single sequence's pass gives it. A larger
+/// value packs longer final chunks too; their decoder layers then compute rows a single pass's cone would skip (results for
+/// the rows that matter are the same, the extra rows are wasted work): only validated against the single pass up to `window`.
+pub fn pack_fin_max(window: usize) -> usize {
+    std::env::var("DSX_PACKED_PREFILL_FIN_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(window)
+}
+
 /// Decision returned by [`DpTimeSlicer::next_action`]: never overlaps D and P.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepKind {
@@ -597,5 +629,61 @@ mod tests {
         assert_eq!(parse_slo_ms("nan"), None);
         assert_eq!(parse_slo_ms("inf"), None);
         assert_eq!(parse_slo_ms("fast"), None);
+    }
+
+    #[test]
+    fn a_burst_of_short_prompts_packs_into_one_pass_within_the_budget() {
+        // 8 prompts of 32 tokens, each ending its prompt: all 8 fit 256 rows
+        let burst = [(32, true); 8];
+        assert_eq!(pack_plan(&burst, 512, 128), (0..8).collect::<Vec<_>>());
+        // a 100-row budget takes the first three (96 rows); the rest wait for the next pass, in order
+        assert_eq!(pack_plan(&burst, 100, 128), vec![0, 1, 2]);
+        // nothing waiting: nothing to run
+        assert!(pack_plan(&[], 512, 128).is_empty());
+    }
+
+    #[test]
+    fn the_first_request_always_leads_and_an_unpackable_one_goes_alone() {
+        // the first chunk ends a 300-row prompt (past the decoder window): a plain single pass, nobody joins it
+        assert_eq!(pack_plan(&[(300, true), (32, true), (32, true)], 512, 128), vec![0]);
+        // a chunk the budget cannot hold, and a rejected one (0 rows), go alone too
+        assert_eq!(pack_plan(&[(600, false), (32, true)], 512, 128), vec![0]);
+        assert_eq!(pack_plan(&[(0, false), (32, true)], 512, 128), vec![0]);
+    }
+
+    #[test]
+    fn a_later_request_that_does_not_fit_is_skipped_not_a_barrier() {
+        // the middle one ends a 300-row prompt: it waits, the ones after it still join
+        assert_eq!(pack_plan(&[(32, true), (300, true), (40, true)], 512, 128), vec![0, 2]);
+        // a non-final chunk may be long (it skips the decoder half); only the budget limits it
+        assert_eq!(pack_plan(&[(32, true), (400, false), (90, false)], 512, 128), vec![0, 1]);
+        // a skipped one is not lost: with it out of the way the plan of the rest is the same
+        assert_eq!(pack_plan(&[(400, false), (32, true), (32, true)], 512, 128), vec![0, 1, 2]);
+        // the final-chunk cap is the knob: 512 packs the 300-row chunk
+        assert_eq!(pack_plan(&[(32, true), (300, true), (40, true)], 512, 512), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn a_plan_never_exceeds_the_budget_and_keeps_arrival_order() {
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..2000 {
+            let n = 1 + (next() % 12) as usize;
+            let cands: Vec<(usize, bool)> = (0..n).map(|_| ((next() % 700) as usize, next() % 2 == 0)).collect();
+            let (budget, fin_max) = (1 + (next() % 600) as usize, 1 + (next() % 200) as usize);
+            let plan = pack_plan(&cands, budget, fin_max);
+            assert!(!plan.is_empty() && plan[0] == 0, "the first request leads: {plan:?}");
+            assert!(plan.windows(2).all(|w| w[0] < w[1]), "arrival order: {plan:?}");
+            if plan.len() > 1 {
+                let rows: usize = plan.iter().map(|&i| cands[i].0).sum();
+                assert!(rows <= budget, "{rows} rows over a {budget} budget: {plan:?} of {cands:?}");
+                assert!(plan.iter().all(|&i| cands[i].0 > 0 && (!cands[i].1 || cands[i].0 <= fin_max)));
+            }
+        }
     }
 }

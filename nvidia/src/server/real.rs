@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 
-use super::batch_sched::{prefill_chunk_end, slo_ms_from_env, DramBudgetAdmission, DramBudgetConfig, DpTimeSlicer, StepKind};
+use super::batch_sched::{pack_fin_max, pack_plan, prefill_chunk_end, slo_ms_from_env, DramBudgetAdmission, DramBudgetConfig, DpTimeSlicer, StepKind};
 use super::engine::{BatchEngine, Engine, Finish, GenParams, GenStats};
 use super::prefix::{
     best_rewind_point, choose_prefix_reuse, classify_lineage, longest_common_prefix, select_session, CacheAction,
@@ -1341,6 +1341,8 @@ struct RealBatch {
     admission: DramBudgetAdmission,
     slicer: DpTimeSlicer,
     chunk: usize,
+    /// most rows a chunk that ends its prompt may have to join a packed prefill pass (`pack_fin_max`)
+    pack_fin_max: usize,
 }
 
 unsafe impl Send for RealBatch {}
@@ -1446,6 +1448,7 @@ pub fn real_batch_engine(args: &RealEngineArgs) -> Result<Box<dyn BatchEngine>> 
         admission: DramBudgetAdmission::new(cfg),
         slicer: DpTimeSlicer::new(0.50, 250.0),
         chunk,
+        pack_fin_max: pack_fin_max(m.cfg.window),
     }))
 }
 
@@ -1457,6 +1460,67 @@ impl RealBatch {
         let chunk = self.reqs[ri].prompt[start..end].to_vec();
         let logits = self.gm.prefill_slot_chunk(&mut self.slots[slot_idx], &chunk, end == total)?;
         Ok((end, logits))
+    }
+
+    /// The requests that share the next prefill pass (`pack_plan`), each as (request, first prompt position, end position); `None`
+    /// when fewer than two fit one (the first request's chunk then runs on its own) or DSX_PACKED_PREFILL=0.
+    fn pack_prefill_plan(&self) -> Option<Vec<(usize, usize, usize)>> {
+        if !crate::gpumodel::packed_prefill_enabled() {
+            return None;
+        }
+        let cone = self.gm.cone();
+        let waiting: Vec<(usize, usize, usize)> = (0..self.reqs.len())
+            .filter(|&ri| !self.reqs[ri].ready_decode)
+            .map(|ri| {
+                let r = &self.reqs[ri];
+                // a chunk `prefill_chunk_end` rejects has no rows: it never joins, and reports its error when it leads
+                (ri, r.prefilled, prefill_chunk_end(r.prefilled, r.prompt.len(), self.chunk, cone).unwrap_or(r.prefilled))
+            })
+            .collect();
+        let cands: Vec<(usize, bool)> = waiting.iter().map(|&(ri, s, e)| (e - s, e > s && e == self.reqs[ri].prompt.len())).collect();
+        let picked = pack_plan(&cands, self.chunk.min(cone), self.pack_fin_max);
+        (picked.len() >= 2).then(|| picked.into_iter().map(|k| waiting[k]).collect())
+    }
+
+    /// One prefill pass over `jobs` (request, first position, end position) from `pack_prefill_plan`: their chunks run packed
+    /// (`GpuModel::prefill_packed`), and each request whose chunk ended its prompt gets its first token.
+    fn prefill_packed_step(&mut self, jobs: &[(usize, usize, usize)]) -> Result<Vec<(u64, u32)>> {
+        let t0 = Instant::now();
+        let seqs: Vec<crate::gpumodel::PackedSeq<'_>> = jobs
+            .iter()
+            .map(|&(ri, s, e)| crate::gpumodel::PackedSeq { slot: self.reqs[ri].slot_idx, tokens: &self.reqs[ri].prompt[s..e], last: e == self.reqs[ri].prompt.len() })
+            .collect();
+        let r = self.gm.prefill_packed(&mut self.slots, &seqs);
+        // as for one chunk: the step ends here whether the pass ran or failed
+        self.slicer.finish_prefill(t0.elapsed().as_secs_f64() * 1e3);
+        let logits = r?;
+        let mut out = Vec::new();
+        for (&(ri, _, end), lg) in jobs.iter().zip(logits) {
+            self.reqs[ri].prefilled = end;
+            if let Some(raw) = lg {
+                out.push(self.first_token(ri, raw));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Request `ri`'s first token from the logits of its prompt's last token. The single-chunk path in `step` does the same
+    /// inline and stays as it was.
+    fn first_token(&mut self, ri: usize, mut raw: Vec<f32>) -> (u64, u32) {
+        if let Some(h) = &self.reqs[ri].hes {
+            for &id in h.ids.iter() {
+                if let Some(v) = raw.get_mut(id as usize) {
+                    *v -= h.lambda;
+                }
+            }
+        }
+        let tok = self.reqs[ri].sampler.sample(&raw);
+        if self.reqs[ri].hes.as_ref().is_some_and(|h| tok == h.close) {
+            self.reqs[ri].hes = None;
+        }
+        self.reqs[ri].next_tok = Some(tok);
+        self.reqs[ri].ready_decode = true;
+        (self.reqs[ri].id, tok)
     }
 }
 
@@ -1488,6 +1552,9 @@ impl BatchEngine for RealBatch {
         match self.slicer.next_action(has_decode, has_prefill) {
             StepKind::Idle => Ok(vec![]),
             StepKind::Prefill => {
+                if let Some(jobs) = self.pack_prefill_plan() {
+                    return self.prefill_packed_step(&jobs);
+                }
                 let t0 = Instant::now();
                 let ri = self.reqs.iter().position(|r| !r.ready_decode).unwrap();
                 // `next_action` marked this step in flight: it ends here whether the chunk ran or failed. Propagating the

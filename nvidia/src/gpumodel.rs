@@ -21,7 +21,7 @@ pub use batch::{BatchScratch, KvSlot};
 pub use dspark::DsparkGpu;
 pub use vision::{VisionWeights, encode_image};
 pub use vram::{HEADROOM_ENV, KV_GAP_WARN, LOW_FREE_MIB, batch_headroom, free_line};
-pub use prefill::PrefillBufs;
+pub use prefill::{PackedSeq, PrefillBufs, packed_prefill_enabled};
 use std::collections::HashMap;
 
 struct DMat {
