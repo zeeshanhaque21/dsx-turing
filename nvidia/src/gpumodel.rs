@@ -17,7 +17,7 @@ mod prefill;
 mod tp2;
 mod vision;
 mod vram;
-pub use batch::{BatchScratch, KvSlot};
+pub use batch::{device_sampling, BatchScratch, KvSlot, RowOut, RowRead};
 pub use dspark::DsparkGpu;
 pub use vision::{VisionWeights, encode_image};
 pub use vram::{HEADROOM_ENV, KV_GAP_WARN, LOW_FREE_MIB, batch_headroom, free_line};
@@ -500,7 +500,9 @@ pub const KERNELS: &[&str] = &[
     "gemv_q8r1_col", "gemv_q6g4_1_col", "gemv_q5g4_1_col", "tp2_publish", "tp2_fetch", "add_inplace_vol",
     "hc_add_post_rows", "argmax_f32",
     "q6k_act_f16_75", "q6k_gemm_hmma75_m16_r64", "q6k_gemm_hmma75_m16_r32", "q6k_gemm_hmma75_m16_r16", "q6k_gemm_hmma75_m32_r64", "q6k_gemm_hmma75_m32_r32", "q6k_gemm_hmma75_m32_r16",
+    "q6k_gemm_hmma75_m8_r32", "q6k_gemm_hmma75_m8_r16",
     "kv_norm_rope_store_batch", "sparse_attn_tile75_batch", "sparse_attn_merge_rf_batch", "hc_pre_norm_rows",
+    "sample_f32_batch",
 ];
 
 /// The rows the fused Q6 GEMM's f16 copy in `actq` was made from: (x pointer, row stride in floats, row count). `gemv_t_b_act` threads it from one
@@ -528,6 +530,27 @@ pub fn q6k_auto_bn(rows: usize, t: usize) -> usize {
         32
     } else {
         16
+    }
+}
+
+/// DSX_Q6K_B8_OPT: on unless "0" / "off" / "false". Up to 8 rows of x the fused Q6 GEMM runs `q6k_gemm_hmma75_m8_r{32,16}` (one token tile, a whole 256-weight
+/// chunk per pass: half the HMMAs and twice the bytes in flight per block) instead of the m16 kernels; every row is bit-identical either way. 0 is the A/B baseline.
+pub fn q6k_b8_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("DSX_Q6K_B8_OPT").as_deref(), Ok("0" | "off" | "false")))
+}
+
+/// The fused Q6 GEMM kernel for `t` rows of x and `bn` rows per block (16 / 32 / 64). `b8_opt`: `q6k_b8_opt()`; the m8 kernels exist for r32 and r16 only, so a forced r64 keeps m16.
+pub fn q6k_kernel_name(t: usize, bn: usize, b8_opt: bool) -> &'static str {
+    match (t <= 8 && b8_opt && bn != 64, t <= 16, bn) {
+        (true, _, 32) => "q6k_gemm_hmma75_m8_r32",
+        (true, _, _) => "q6k_gemm_hmma75_m8_r16",
+        (false, true, 64) => "q6k_gemm_hmma75_m16_r64",
+        (false, true, 32) => "q6k_gemm_hmma75_m16_r32",
+        (false, true, _) => "q6k_gemm_hmma75_m16_r16",
+        (false, false, 64) => "q6k_gemm_hmma75_m32_r64",
+        (false, false, 32) => "q6k_gemm_hmma75_m32_r32",
+        (false, false, _) => "q6k_gemm_hmma75_m32_r16",
     }
 }
 
@@ -609,7 +632,7 @@ impl<'m> GpuModel<'m> {
             g.bind();
             let _ = g.set_smem_carveout(k["sparse_attn_tile75"], 100);
             // 3 blocks of up to 19.5 KB static smem per SM need the 64 KB carve-out (ptxas: 0 spills at 72..140 registers)
-            for n in ["q6k_gemm_hmma75_m16_r64", "q6k_gemm_hmma75_m16_r32", "q6k_gemm_hmma75_m16_r16", "q6k_gemm_hmma75_m32_r64", "q6k_gemm_hmma75_m32_r32", "q6k_gemm_hmma75_m32_r16"] {
+            for n in ["q6k_gemm_hmma75_m16_r64", "q6k_gemm_hmma75_m16_r32", "q6k_gemm_hmma75_m16_r16", "q6k_gemm_hmma75_m32_r64", "q6k_gemm_hmma75_m32_r32", "q6k_gemm_hmma75_m32_r16", "q6k_gemm_hmma75_m8_r32", "q6k_gemm_hmma75_m8_r16"] {
                 let _ = g.set_smem_carveout(k[n], 100);
             }
             let _ = g.set_smem_carveout(k["sparse_attn_tile75_batch"], 100);
@@ -1825,21 +1848,71 @@ impl<'m> GpuModel<'m> {
             return Ok(());
         }
         let sc = |l: usize, e: usize| f32::from_bits(w.score[l * ne + e].load(std::sync::atomic::Ordering::Relaxed));
-        let mut cand: Vec<(f32, usize, usize)> = (0..w.score.len())
-            .filter_map(|i| {
+        // only the `room * 4` hottest candidates and, per store and quant type, the `room` coldest residents are ever looked at (the loop below starts
+        // at most `room` replacements): DSX_ADAPT_SELECT keeps just those as the experts stream by, in place of sorting every eligible candidate and
+        // every resident each token (measured on the rig with DSX_BATCH_PROF=1: the `after_pass` of a B = 8 step falls from 1.40 to 0.55 ms, 1.41 to 0.61 ms at
+        // B = 4). Same sets, except that equal scores break by first seen where the unstable sort left them in no defined order.
+        let select = adapt_select();
+        let mut cand: Vec<(f32, usize, usize)> = Vec::new();
+        if select {
+            let k = room * 4;
+            for i in 0..w.score.len() {
                 let (l, e) = (i / ne, i % ne);
                 let v = sc(l, e);
-                (v >= 1.0 && w.on_cpu[i].load(std::sync::atomic::Ordering::Relaxed) && !pending.contains(&(l, e)) && arena.get(l, e).is_some()).then_some((v, l, e))
-            })
-            .collect();
-        cand.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        cand.truncate(room * 4);
+                // the cheap tests first; a score no hotter than the coldest kept cannot enter
+                if !(v >= 1.0) || !w.on_cpu[i].load(std::sync::atomic::Ordering::Relaxed) || (cand.len() == k && v.total_cmp(&cand[k - 1].0) != std::cmp::Ordering::Greater) {
+                    continue;
+                }
+                if !pending.contains(&(l, e)) && arena.get(l, e).is_some() {
+                    keep_best(&mut cand, k, (v, l, e), |a, b| b.0.total_cmp(&a.0));
+                }
+            }
+        } else {
+            cand = (0..w.score.len())
+                .filter_map(|i| {
+                    let (l, e) = (i / ne, i % ne);
+                    let v = sc(l, e);
+                    (v >= 1.0 && w.on_cpu[i].load(std::sync::atomic::Ordering::Relaxed) && !pending.contains(&(l, e)) && arena.get(l, e).is_some()).then_some((v, l, e))
+                })
+                .collect();
+            cand.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            cand.truncate(room * 4);
+        }
         // per store: residents by quant types, coldest last (popped first)
         type Victims = std::collections::HashMap<(crate::gguf::GType, crate::gguf::GType), Vec<(f32, usize, usize)>>;
         let mut victims: Vec<Victims> = stores
             .iter()
             .map(|(_, s)| {
                 let mut v: Victims = Default::default();
+                if select {
+                    // a handful of quant types: a linear scan of their lists is cheaper than hashing the pair of every resident
+                    let mut lists: Vec<((crate::gguf::GType, crate::gguf::GType), Vec<(f32, usize, usize)>)> = Vec::new();
+                    for ((vl, ve), key) in s.residents_typed() {
+                        let score = sc(vl, ve);
+                        let at = match lists.iter().position(|(k, _)| *k == key) {
+                            Some(at) => at,
+                            None => {
+                                lists.push((key, Vec::new()));
+                                lists.len() - 1
+                            }
+                        };
+                        let list = &mut lists[at].1;
+                        // the list is coldest first: a resident not colder than its hottest (once `room` are kept) cannot enter
+                        if list.len() == room && score.total_cmp(&list[room - 1].0) != std::cmp::Ordering::Less {
+                            continue;
+                        }
+                        // an expert tiering exchanged in to take work off a late GPU stays while it rests
+                        if tier.is_some_and(|t| t.rests(vl, ve)) {
+                            continue;
+                        }
+                        keep_best(list, room, (score, vl, ve), |a, b| a.0.total_cmp(&b.0));
+                    }
+                    for (key, mut list) in lists {
+                        list.reverse(); // coldest last
+                        v.insert(key, list);
+                    }
+                    return v;
+                }
                 for (vl, ve) in s.residents() {
                     // an expert tiering exchanged in to take work off a late GPU stays while it rests
                     if tier.is_some_and(|t| t.rests(vl, ve)) {
@@ -2335,14 +2408,7 @@ impl<'m> GpuModel<'m> {
         // rows per block: one x slice per block (rpg % bn == 0, or a single group), and enough blocks to fill the SMs
         let auto = q6k_auto_bn(rows, t);
         let Some(bn) = [self.q6k_bn.unwrap_or(auto), 32, 16].into_iter().find(|&b| rpg >= rows || rpg % b == 0) else { return Ok(false) };
-        let kn = match (t <= 16, bn) {
-            (true, 64) => "q6k_gemm_hmma75_m16_r64",
-            (true, 32) => "q6k_gemm_hmma75_m16_r32",
-            (true, _) => "q6k_gemm_hmma75_m16_r16",
-            (false, 64) => "q6k_gemm_hmma75_m32_r64",
-            (false, 32) => "q6k_gemm_hmma75_m32_r32",
-            (false, _) => "q6k_gemm_hmma75_m32_r16",
-        };
+        let kn = q6k_kernel_name(t, bn, q6k_b8_opt());
         let [lo, hi, sc, d] = *p;
         let x16 = self.actq.ptr; // [t][ldx] f16 rows, then the t f32 inverse scales
         if !reuse_act {
@@ -3624,6 +3690,58 @@ fn adapt_early() -> bool {
     std::env::var("DSX_ADAPT_EARLY").is_ok_and(|v| v == "1")
 }
 
+/// DSX_ADAPT_SELECT=0 (read once): `adapt_step` sorts every eligible candidate and every resident by score, as it did before it kept only the few
+/// it can use (the A/B baseline). Default: `keep_best`.
+fn adapt_select() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DSX_ADAPT_SELECT").map_or(true, |v| v != "0"))
+}
+
+/// The `k` best of a stream, kept in `v` best first (`by`: `Less` = ranks before): `x` goes after every kept element that ranks before it or ties
+/// with it, then the worst past `k` drops. O(1) for an element that does not make it, O(k) for one that does; `v` ends as the first `k` of a
+/// stable sort of the stream.
+fn keep_best<T>(v: &mut Vec<T>, k: usize, x: T, by: impl Fn(&T, &T) -> std::cmp::Ordering) {
+    if k == 0 || (v.len() == k && by(&x, &v[k - 1]) != std::cmp::Ordering::Less) {
+        return;
+    }
+    let at = v.partition_point(|y| by(y, &x) != std::cmp::Ordering::Greater);
+    v.insert(at, x);
+    v.truncate(k);
+}
+
+#[cfg(test)]
+mod keep_best_tests {
+    use super::keep_best;
+
+    #[test]
+    fn keeps_the_first_k_of_a_stable_sort() {
+        let mut s = 7u64;
+        for k in [1usize, 3, 8, 32] {
+            for n in [0usize, 1, 5, 40, 500] {
+                let xs: Vec<(u32, usize)> = (0..n)
+                    .map(|i| {
+                        s ^= s << 13;
+                        s ^= s >> 7;
+                        s ^= s << 17;
+                        ((s % 9) as u32, i)
+                    })
+                    .collect();
+                let mut got = vec![];
+                for &x in &xs {
+                    keep_best(&mut got, k, x, |a, b| b.0.cmp(&a.0));
+                }
+                let mut want = xs.clone();
+                want.sort_by(|a, b| b.0.cmp(&a.0));
+                want.truncate(k);
+                assert_eq!(got, want, "k {k} n {n}");
+            }
+        }
+        let mut none: Vec<i32> = vec![];
+        keep_best(&mut none, 0, 1, |a, b| a.cmp(b));
+        assert!(none.is_empty());
+    }
+}
+
 /// What a batched decode step (batch.rs) hands `moe_fast_rows` so DSX_DEFER can add each row's deferred CPU experts to
 /// that row's own residual: `h` [t][hc * dim] f32, and `prev_mix` [t][24] f32, the previous layer's ffn mixes (post
 /// weights at +4). The step alternates two mix buffers by layer, so these are still intact one layer later.
@@ -4332,6 +4450,23 @@ impl crate::tier::ExpertBytes for ModelExperts {
 #[cfg(test)]
 mod verify_q6k_tests {
     use super::*;
+
+    /// the fused Q6 GEMM kernel: DSX_Q6K_B8_OPT=0 is the old m16 / m32 table; with it on, up to 8 rows of x and r32 / r16 run the m8 kernels (r64 keeps m16)
+    #[test]
+    fn q6k_kernel_name_table() {
+        for t in 1..=32 {
+            for bn in [16, 32, 64] {
+                let old = q6k_kernel_name(t, bn, false);
+                assert_eq!(old, format!("q6k_gemm_hmma75_{}_r{bn}", if t <= 16 { "m16" } else { "m32" }), "{t} rows of x, r{bn}");
+                let new = q6k_kernel_name(t, bn, true);
+                if t <= 8 && bn != 64 {
+                    assert_eq!(new, format!("q6k_gemm_hmma75_m8_r{bn}"), "{t} rows of x, r{bn}");
+                } else {
+                    assert_eq!(new, old, "{t} rows of x, r{bn}");
+                }
+            }
+        }
+    }
 
     /// the rows per block of the fused Q6 GEMM: up to 8 rows of x r16 below 8192 matrix rows and r32 from there (kv 512 ... head 129280), the older
     /// rule (64 from 8192, 32 from 2048, else 16) for 9 to 32 rows

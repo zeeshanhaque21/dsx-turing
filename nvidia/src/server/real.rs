@@ -32,7 +32,7 @@ use super::prefix::{
 };
 use super::sample::Sampler;
 use super::session_cache::{CacheContextFingerprint, PrefixAnchor, PromptCheckpoint, SessionCache, SessionId};
-use crate::gpumodel::{GpuModel, HostRewindState, Placement, Snapshot, VisionWeights};
+use crate::gpumodel::{device_sampling, GpuModel, HostRewindState, Placement, RowOut, RowRead, Snapshot, VisionWeights};
 use crate::hostcache::HostCacheArena;
 use crate::model::Model;
 
@@ -1504,9 +1504,9 @@ impl RealBatch {
         Ok(out)
     }
 
-    /// Request `ri`'s first token from the logits of its prompt's last token. The single-chunk path in `step` does the same
-    /// inline and stays as it was.
-    fn first_token(&mut self, ri: usize, mut raw: Vec<f32>) -> (u64, u32) {
+    /// The host's pick from one full logits row of request `ri`: its hesitation penalty, then its sampler. The first token (single chunk or
+    /// packed pass) and a decode step's full-row streams all draw through here, so every path samples the same way.
+    fn sample_row(&mut self, ri: usize, mut raw: Vec<f32>) -> u32 {
         if let Some(h) = &self.reqs[ri].hes {
             for &id in h.ids.iter() {
                 if let Some(v) = raw.get_mut(id as usize) {
@@ -1514,7 +1514,12 @@ impl RealBatch {
                 }
             }
         }
-        let tok = self.reqs[ri].sampler.sample(&raw);
+        self.reqs[ri].sampler.sample(&raw)
+    }
+
+    /// Request `ri`'s first token from the logits of its prompt's last token: a lone chunk and a packed pass both end here.
+    fn first_token(&mut self, ri: usize, raw: Vec<f32>) -> (u64, u32) {
+        let tok = self.sample_row(ri, raw);
         if self.reqs[ri].hes.as_ref().is_some_and(|h| tok == h.close) {
             self.reqs[ri].hes = None;
         }
@@ -1563,21 +1568,8 @@ impl BatchEngine for RealBatch {
                 self.slicer.finish_prefill(t0.elapsed().as_secs_f64() * 1e3);
                 let (end, logits) = r?;
                 self.reqs[ri].prefilled = end;
-                if let Some(mut raw) = logits {
-                    if let Some(h) = &self.reqs[ri].hes {
-                        for &id in h.ids.iter() {
-                            if let Some(v) = raw.get_mut(id as usize) {
-                                *v -= h.lambda;
-                            }
-                        }
-                    }
-                    let tok = self.reqs[ri].sampler.sample(&raw);
-                    if self.reqs[ri].hes.as_ref().is_some_and(|h| tok == h.close) {
-                        self.reqs[ri].hes = None;
-                    }
-                    self.reqs[ri].next_tok = Some(tok);
-                    self.reqs[ri].ready_decode = true;
-                    return Ok(vec![(self.reqs[ri].id, tok)]);
+                if let Some(raw) = logits {
+                    return Ok(vec![self.first_token(ri, raw)]);
                 }
                 Ok(vec![])
             }
@@ -1586,13 +1578,33 @@ impl BatchEngine for RealBatch {
                 let dec_indices: Vec<usize> = self.reqs.iter().enumerate().filter(|(_, r)| r.ready_decode).map(|(i, _)| i).collect();
                 let active_slots: Vec<usize> = dec_indices.iter().map(|&i| self.reqs[i].slot_idx).collect();
                 let tokens: Vec<u32> = dec_indices.iter().map(|&i| self.reqs[i].next_tok.unwrap()).collect();
+                // what each stream needs of its logits: a greedy stream (temperature <= 0, the sampler's argmax) and an untruncated temperature stream (top_p >= 1,
+                // one draw of its sampler) the device's pick of the token (`sample_f32_batch`, 8 bytes); a stream with a hesitation penalty (it edits the logits) or
+                // top_p < 1 (a nucleus) its whole row. DSX_GPU_SAMPLE=0 reads every row.
+                // (A single stream steps through `GpuModel::step`, which returns its logits: it draws on the host, so no uniform is taken for it.)
+                let multi = dec_indices.len() > 1;
+                let reads: Vec<RowRead> = dec_indices
+                    .iter()
+                    .map(|&i| {
+                        let r = &mut self.reqs[i];
+                        if r.hes.is_some() {
+                            RowRead::Full
+                        } else if !(r.sampler.temperature > 0.0) || !r.sampler.temperature.is_finite() {
+                            RowRead::Greedy
+                        } else if multi && r.sampler.untruncated() && device_sampling() {
+                            RowRead::Sample { temperature: r.sampler.temperature, uniform: r.sampler.uniform_draw() }
+                        } else {
+                            RowRead::Full
+                        }
+                    })
+                    .collect();
                 let cpu_before = self.gm.cpu_stats();
-                let r = self.gm.decode_batch_step(&self.scratch, &mut self.slots, &active_slots, &tokens);
+                let r = self.gm.decode_batch_step_read(&self.scratch, &mut self.slots, &active_slots, &tokens, &reads);
                 let cpu = self.gm.cpu_stats().since(&cpu_before);
                 // as for prefill: the step ends whether it succeeded or failed
                 let ms = t0.elapsed().as_secs_f64() * 1e3;
                 self.slicer.finish_decode(ms);
-                let logits_batch = r?;
+                let rows = r?;
                 // the step's CPU picks and the distinct CPU experts it read: their ratio is how many rows shared a read, which
                 // is what lets the admission control price B streams below B x one stream's DRAM traffic
                 self.admission.observe_step(dec_indices.len(), cpu.cpu_picks as usize, cpu.unique as usize);
@@ -1607,15 +1619,11 @@ impl BatchEngine for RealBatch {
                 );
 
                 let mut out = Vec::with_capacity(dec_indices.len());
-                for (&ri, mut raw) in dec_indices.iter().zip(logits_batch.into_iter()) {
-                    if let Some(h) = &self.reqs[ri].hes {
-                        for &id in h.ids.iter() {
-                            if let Some(v) = raw.get_mut(id as usize) {
-                                *v -= h.lambda;
-                            }
-                        }
-                    }
-                    let tok = self.reqs[ri].sampler.sample(&raw);
+                for (&ri, row) in dec_indices.iter().zip(rows.into_iter()) {
+                    let tok = match row {
+                        RowOut::Token(tok) => tok,
+                        RowOut::Logits(raw) => self.sample_row(ri, raw),
+                    };
                     if self.reqs[ri].hes.as_ref().is_some_and(|h| tok == h.close) {
                         self.reqs[ri].hes = None;
                     }

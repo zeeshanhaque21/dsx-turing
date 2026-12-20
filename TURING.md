@@ -264,6 +264,75 @@ After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with
   A profile of the post-7A tree (`nsys`) explains why the GPU gain does not show there: `moe_gu_fast` plus `moe_down_fast` fell from 18.9 to about 10.8 ms per step, so the step is now bounded by the CPU pool (busy 65.4 ms per step) and by idle gaps on GPU0 (35.84 ms per step).
 - Status, on 2x RTX 2080 Ti: `cargo test -p dsx --lib` 184 of 184, `gpu_expert_fast` 7 of 7, `gpu_turing_custom` 12 of 12, `gpu_pcie_offload` 6 of 6.
 
+### Wave 8 (8A + 8B): the start of a B >= 2 step and the B = 4 to 8 Q6 GEMM on Maya-XS (`--parallel 8`)
+
+- Wave 8A starts from an `nsys` of the B = 8 step on `88eba8e`, which charged 10 ms of GPU0's idle to the host before the first layer and 8 ms more to layer 1's Engram rows.
+  `decode_batch_step` began with `adapt_flush`, which blocks until every in-flight expert replacement landed (8 a step, about 0.8 ms each).
+  It now commits the finished ones (`adapt_commit`) and lets the rest copy and repack on the side stream during the step, as the single-token step always did; `DSX_ADAPT_FLUSH=1` restores the wait.
+  The Engram rows are 264-byte random reads of a 103 GB table that is not in the page cache, and layer 1 waited 7 to 10 ms for them.
+  The gather now starts first, hashes every layer's rows up front and queues the page reads of all of them at once (`madvise` WILLNEED), and the tokens' embedding rows are queued the same way; `DSX_ROWGATHER_WILLNEED=0` turns it off.
+  GPU1's 40-layer plan (about 2 ms of launches) is enqueued by the aux-enqueue helper thread, which now exists whenever aux GPUs do (it was Dense-TP2 only), and the step joins it on every exit path; `DSX_ASYNC_AUX_ENQUEUE=0` keeps it inline.
+  `DSX_BATCH_PROF=1` also prints the host phases.
+  A B >= 2 decode step now reaches its first layer 10 to 15 ms sooner.
+- Wave 8B adds `q6k_gemm_hmma75_m8_r32` and `q6k_gemm_hmma75_m8_r16` for up to 8 rows of x.
+  The m16 kernels spend their second token tile on zero tokens at B <= 8 and read only 64 B of `lo` per row and pass.
+  The m8 kernels run one token tile (half the HMMAs, activation staging and accumulators) and 8 groups per pass: twice the weight bytes in flight per block, 128 B runs per row, half the barriers.
+  They take the same groups per warp in the same order, so every row is bit-identical to the m16 kernel on the same rows in the host emulator; the old kernels are byte-identical in SASS, and VRAM and layout do not change.
+  `ptxas` for `sm_75`: `m8_r16` 76 registers and 8,960 B of shared memory, `m8_r32` 92 registers and 13,312 B, no spills.
+  `DSX_Q6K_B8_OPT=0|1` (default 1) picks the m16 or the m8 kernels in one binary, and `r64` keeps `m16`.
+  The fused GEMM runs from 4 rows of x by default (`DSX_Q6K_HMMA_MIN_M`), so B = 1 does not use it.
+- Isolated on an RTX 2080 Ti (`sm_75`, `nvcc 13.5`), `test_q6k_b8_suite_speed_and_parity`, weights cycled out of L2, time per call and the bytes of weights read per second, m16 against m8 at B = 8:
+
+| shape | m16 | m8 | x |
+|---|---|---|---|
+| `kv` | 29.0 us (74 GB/s) | 17.6 us (122 GB/s) | 1.65 |
+| `q_a` | 38.1 us (141 GB/s) | 24.5 us (219 GB/s) | 1.55 |
+| `q_b` | 92.9 us (371 GB/s) | 75.3 us (457 GB/s) | 1.23 |
+| `o_a` | 84.0 us (328 GB/s) | 58.4 us (472 GB/s) | 1.44 |
+| `o_b` | 107.3 us (321 GB/s) | 77.4 us (444 GB/s) | 1.39 |
+| `sh_gate`, `sh_up` | 47.5 us (204 GB/s) | 29.7 us (326 GB/s) | 1.60 |
+| `sh_down` | 30.9 us (313 GB/s) | 21.7 us (447 GB/s) | 1.43 |
+| `idx_q_b` | 22.4 us (385 GB/s) | 19.3 us (446 GB/s) | 1.16 |
+| `head` (once a step) | 2,385 us (228 GB/s) | 1,547 us (351 GB/s) | 1.54 |
+
+  Every one of the 12 shapes wins at B = 1, 4 and 8 (1.13 to 1.67 times), and the worst normalised rms of the m8 kernels against the exact decode is 4.73e-4.
+  The production `bn` pick is within 3% of the best of r16 and r32 on every shape, so the dispatch thresholds did not change.
+  The dense Q6 GEMMs of one decode step, simulated from the real shape mix, take 22.64 to 15.56 ms at B = 4 and 23.09 to 16.07 ms at B = 8 (7.01 ms, 30.4%).
+- Counterbalanced on Maya-XS (`IQ1_S`, 8 KV slots, `DSX_IQ1S_REPACK=auto`, `DSX_PCIE_OFFLOAD=0`, the warmed tier restored before and after every leg, a 36-thread DRAM read of 55.1 to 55.2 GB/s before every leg, 90 s cool-downs, order A B B A), aggregate tok/s unless noted.
+  Wave 8A against `88eba8e`, mean of two legs per cell:
+
+| | `88eba8e` | Wave 8A | change |
+|---|---|---|---|
+| B = 1 | 32.5 | 32.5 | 0.0% |
+| B = 4 divergent, `-n 64` | 63.3 | 71.1 | +12.3% |
+| B = 8 divergent, `-n 64` | 94.7 | 102.9 | +8.6% |
+| B = 8 one prompt on every stream (`DSX_BENCH_SAME=1`), `-n 32` | 140.2 | 152.2 | +8.5% |
+| `dsx-server --parallel 8`, 8 concurrent Rust requests, `max_tokens` 128, median decode step at B = 8 | 66.0 / 67.8 ms | 58.8 / 59.0 ms | -12.0% |
+| the same run, aggregate tok/s with prefill and tail | 60.4 / 56.1 | 64.5 / 61.6 | +8.3% |
+
+  Wave 8B on Wave 8A, `DSX_Q6K_B8_OPT=0` against `1` in one binary on a later day, two legs per cell in run order:
+
+| | Wave 8A (`OPT=0`) | Wave 8A + 8B (`OPT=1`) | change |
+|---|---|---|---|
+| B = 1 | 32.6 / 32.5 | 32.5 / 32.5 | 0.0% |
+| B = 4 divergent, `-n 64` | 70.3 / 72.7 | 77.8 / 73.0 | +5.5% |
+| B = 8 divergent, `-n 64` | 103.0 / 93.7 | 110.6 / 106.7 | +10.5% |
+| B = 8 one prompt on every stream, `-n 32` | 151.8 / 151.8 | 165.3 / 169.1 | +10.2% |
+| the same run, ms per step and per-stream tok/s | 52.7 ms, 18.97 | 47.8 ms, 20.90 | -9.3% |
+| `dsx-server --parallel 8`, median decode step at B = 8 | 58.8 / 59.6 ms | 56.2 / 53.5 ms | -7.3% |
+| the same run, aggregate tok/s with prefill and tail | 64.7 / 63.7 | 63.4 / 67.0 | +1.5% |
+
+- The sizes chain: from `88eba8e` the two waves together are about +18% at B = 4 divergent, +20% at B = 8 divergent, +20% at B = 8 with one prompt on every stream and +10% on the server burst, with the server's median decode step at B = 8 from 66.9 to about 54.6 ms (arithmetic over the two sessions' ratios, not one run) and B = 1 unchanged.
+- The B = 8 divergent legs spread by 4 to 9 tok/s inside one variant because the tier keeps adapting, so read the means.
+  Wave 8B was ahead in every leg at B = 4 and B = 8 divergent, by 0.4% at the closest (73.0 against 72.7 at B = 4).
+  The server's burst aggregate is within noise (63.7 to 64.7 against 63.4 to 67.0): it includes the prefill (median time to first token 2.5 s) and the tail, and the decode step is the cleaner figure.
+  All 4 server legs: 8 of 8 HTTP 200, each answer a Rust `fn`, finish `stop` (one stream of one leg hit `length`).
+- Token identity needs static placement (`DSX_ADAPT=0`).
+  With it, stream 0's tokens are identical between `OPT=0` (twice) and `OPT=1` at B = 1 (32 and 64 tokens), B = 4 (32) and B = 8 (32).
+  With live adaptation even the two `OPT=0` legs differ from each other (stream 0 matches 0 of 64 tokens between them at B = 8), so the divergent runs say nothing about identity.
+  The bench prints stream 0 only and no logit dump was compared on the rig; the bit comparison is the host emulator's.
+- Status, on 2x RTX 2080 Ti: `cargo test -p dsx --lib` 185 of 185, `dsx-core` 95 of 95, `gpu_turing_custom` 13 of 13, `gpu_expert_fast` 7 of 7, `gpu_pcie_offload` 6 of 6.
+
 ### Zero-VRAM suffix speculation (`DSX_SERVER_SUFFIX_SPEC=1`)
 
 `core/src/suffix/` holds an online suffix automaton, tool-result "shadow" views and a drafter with a source ladder.
