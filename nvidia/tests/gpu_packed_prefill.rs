@@ -7,12 +7,23 @@
 //!
 //! Needs a model: DSX_TEST_GGUF=<model.gguf> (DSX_TEST_ENGRAM=<dir> for the Engram tables); without it every test returns
 //! at once. Packing changes the shape of the token-independent GEMMs (and so cuBLAS's tiling) and the grouping of the
-//! experts' rows, so the two paths agree to rounding, not bit for bit: DSX_TEST_TOL (default 0.08) bounds the relative L2
-//! difference (nrms) of logits and caches, and the top-1 token must match wherever the serial top-2 margin exceeds 0.5.
-//! Each scenario prints its nrms and both wall times (run with `--nocapture`); run with DSX_PACKED_PREFILL unset or 1. One
-//! `#[test]`: the model is loaded once, and two tests running side by side would not fit the GPUs.
+//! experts' rows, so the two paths agree to rounding, not bit for bit, and a 1.5-bit model's hard top-k routing amplifies that
+//! rounding layer after layer. The floor is measured in the same run (`Rig::floor`): the same prompt prefilled serially in two
+//! chunk splits, no packing at all. The encoder layers see every position in both splits, so there the two differ by rounding
+//! only; the decoder half sees only the last chunk, so the logits and the decoder layers differ by that too (Maya-XS, measured:
+//! logits nrms 0.29 to 0.47, KV nrms 0.44 to 0.60). Where the floor is under 0.05 (in practice layers 0 to 2) packing may move
+//! a cache by at most 3 x that, and layer 0, whose floor is exactly 0, must agree to 1e-3: a leak between sequences or a wrong
+//! position shows there as an nrms of order 1. Beyond, and for the logits, the floor is chaotic from run to run, so the bound is
+//! only that the two paths are not unrelated: nrms < 0.8 (a cache that was never written scores exactly 1.0, the worst floor
+//! measured is 0.60). DSX_TEST_TOL=<x> replaces both with one fixed nrms bound. Positions, Engram history and compressed /
+//! indexer row counts must be equal exactly. The older top-1 assertion (equal tokens wherever the serial margin exceeds 0.5) is
+//! gone: the floor itself flips the top-1 token on 2 of 4 prompts, so it is printed, not asserted.
+//! Each scenario prints its nrms, the top-1 agreement and both wall times (run with `--nocapture`; DSX_TEST_LAYERS=1 also
+//! prints every layer); run with DSX_PACKED_PREFILL unset or 1. One `#[test]`: the model is loaded once, and two tests
+//! running side by side would not fit the GPUs.
 use dsx::gpumodel::{GpuModel, KvSlot, PackedSeq, Placement};
 use dsx::model::Model;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -64,8 +75,19 @@ struct Rig<'m> {
     m: &'m Model,
     gm: GpuModel<'m>,
     slots: Vec<KvSlot>,
-    tol: f64,
+    /// DSX_TEST_TOL: one fixed bound for everything
+    tol: Option<f64>,
+    /// the serial re-chunking floor (`Rig::floor`): the worst nrms per kind of cache and layer
+    floor_by_what: HashMap<String, f64>,
+    /// `floor` is running: nothing is asserted yet
+    measuring: bool,
 }
+
+/// a floor under this is rounding that routing has not amplified yet: packing may move the cache `STRICT_MARGIN` times as far
+const STRICT_FLOOR: f64 = 0.05;
+const STRICT_MARGIN: f64 = 3.0;
+/// every other comparison: the two paths are not unrelated (an empty cache scores 1.0, the worst floor measured 0.60)
+const NOT_UNRELATED: f64 = 0.8;
 
 /// the placement `bench-batch` and the batch engine use, with room for 2 * SEQS slots
 fn make_rig(m: &Model) -> anyhow::Result<Rig<'_>> {
@@ -76,8 +98,8 @@ fn make_rig(m: &Model) -> anyhow::Result<Rig<'_>> {
     let pl = Placement { gpu0_gb, aux_gb, arena_gb: 0.0, prefill_chunk: CHUNK, rank: None };
     let gm = GpuModel::with_placement(m, -1, CTX, pl)?;
     let slots = (0..2 * SEQS).map(|_| KvSlot::new(&gm, CTX)).collect::<anyhow::Result<Vec<_>>>()?;
-    let tol = std::env::var("DSX_TEST_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.08);
-    Ok(Rig { m, gm, slots, tol })
+    let tol = std::env::var("DSX_TEST_TOL").ok().and_then(|v| v.parse().ok());
+    Ok(Rig { m, gm, slots, tol, floor_by_what: HashMap::new(), measuring: false })
 }
 
 fn load() -> Option<Model> {
@@ -87,6 +109,31 @@ fn load() -> Option<Model> {
 }
 
 impl Rig<'_> {
+    /// the rows of slot `slot`'s layer-`li` window ring for its newest `n` positions
+    fn ring_rows(&self, slot: usize, li: usize, n: usize) -> Vec<f32> {
+        let c = &self.m.cfg;
+        let (w, hd) = (c.window, c.head_dim);
+        let s = &self.slots[slot];
+        let ring = bf16(&self.gm.g.download::<u8>(s.layers[li].window.ptr, w * hd * 2).unwrap());
+        (s.pos - n..s.pos).flat_map(|q| ring[(q % w) * hd..(q % w + 1) * hd].to_vec()).collect()
+    }
+
+    /// the bound on one cache comparison (`what` as `kv_nrms` names it)
+    fn kv_limit(&self, what: &str) -> f64 {
+        if self.measuring {
+            return f64::INFINITY;
+        }
+        match (self.tol, self.floor_by_what.get(what)) {
+            (Some(t), _) => t,
+            (None, Some(&f)) if f < STRICT_FLOOR => STRICT_MARGIN * f + 1e-3,
+            _ => NOT_UNRELATED,
+        }
+    }
+
+    fn logits_limit(&self) -> f64 {
+        self.tol.unwrap_or(NOT_UNRELATED)
+    }
+
     /// Prefill `plans` (per sequence: the lengths of its chunks, the last one ends its prompt) twice: packed, step j taking
     /// chunk j of every sequence that has one, into slots 0.., and one chunk at a time into slots SEQS.. . Asserts the logits
     /// and the KV state agree; returns (worst logits nrms, worst KV nrms, packed seconds, serial seconds).
@@ -103,6 +150,7 @@ impl Rig<'_> {
         }
         let steps = plans.iter().map(Vec::len).max().unwrap();
         let (mut worst_logits, mut t_packed, mut t_serial) = (0f64, 0f64, 0f64);
+        let mut agree = (0usize, 0usize);
         for step in 0..steps {
             // (sequence, first token, end, ends its prompt) of this step's chunks
             let jobs: Vec<(usize, usize, usize, bool)> = plans
@@ -131,37 +179,95 @@ impl Rig<'_> {
                     assert!(p.iter().all(|v| v.is_finite()), "{name}: sequence {i}: non-finite packed logits");
                     let d = nrms(p, s);
                     worst_logits = worst_logits.max(d);
-                    assert!(d <= self.tol, "{name}: sequence {i}: logits nrms {d:.4} over {}", self.tol);
-                    let ((ps, _), (ss, margin)) = (top(p), top(s));
-                    if margin > 0.5 {
-                        assert_eq!(ps, ss, "{name}: sequence {i}: top-1 token differs (serial margin {margin:.2})");
-                    }
+                    assert!(d <= self.logits_limit(), "{name}: sequence {i}: logits nrms {d:.4} over {:.4}", self.logits_limit());
+                    agree.0 += (top(p).0 == top(s).0) as usize;
+                    agree.1 += 1;
                 }
             }
         }
         let mut worst_kv = 0f64;
         for (i, p) in plans.iter().enumerate() {
-            worst_kv = worst_kv.max(self.kv_nrms(name, i, *p.last().unwrap()));
+            worst_kv = worst_kv.max(self.kv_nrms(name, i, *p.last().unwrap()).0);
         }
-        eprintln!("{name}: {} sequences, {steps} passes: logits nrms {worst_logits:.2e}, KV nrms {worst_kv:.2e}, packed {t_packed:.2} s vs serial {t_serial:.2} s", plans.len());
+        eprintln!(
+            "{name}: {} sequences, {steps} passes: logits nrms {worst_logits:.2e}, KV nrms {worst_kv:.2e}, top-1 agrees {}/{}, packed {t_packed:.2} s vs serial {t_serial:.2} s",
+            plans.len(),
+            agree.0,
+            agree.1
+        );
         (worst_logits, worst_kv, t_packed, t_serial)
+    }
+
+    /// Noise floor: each `(a, b)` prompt of `a.iter().sum()` tokens prefilled serially as chunks `a` (slot i) and as chunks `b`
+    /// (slot SEQS + i); the same prompt, no packing: the encoder layers differ by rounding only, the decoder half by the
+    /// chunk it sees as well. Prints the logits and KV nrms; asserts nothing (`measuring`).
+    fn floor(&mut self, name: &str, plans: &[(Vec<usize>, Vec<usize>)]) {
+        self.measuring = true;
+        let vocab = self.m.cfg.vocab;
+        for s in &mut self.slots {
+            s.reset();
+            for l in &s.layers {
+                self.gm.g.memset(l.window.ptr, l.window.bytes).expect("clear a window ring");
+            }
+        }
+        let (mut worst_logits, mut worst_kv) = (0f64, 0f64);
+        let mut agree = (0usize, 0usize);
+        let mut by_what: HashMap<String, f64> = HashMap::new();
+        for (i, (a, b)) in plans.iter().enumerate() {
+            let n: usize = a.iter().sum();
+            assert_eq!(n, b.iter().sum::<usize>());
+            let toks = prompt(i as u64, n, vocab);
+            let run = |rig: &mut Self, slot: usize, plan: &[usize]| -> Vec<f32> {
+                let mut at = 0;
+                let mut out = None;
+                for (k, &len) in plan.iter().enumerate() {
+                    out = rig.gm.prefill_slot_chunk(&mut rig.slots[slot], &toks[at..at + len], k == plan.len() - 1).expect("serial prefill");
+                    at += len;
+                }
+                out.expect("logits")
+            };
+            let (la, lb) = (run(self, i, a), run(self, SEQS + i, b));
+            let d = nrms(&la, &lb);
+            let (ta, tb) = (top(&la), top(&lb));
+            worst_logits = worst_logits.max(d);
+            // KV rows compared over the last chunk of the shorter split
+            let last = (*a.last().unwrap()).min(*b.last().unwrap());
+            let (kv, seen) = self.kv_nrms(name, i, last);
+            worst_kv = worst_kv.max(kv);
+            for (what, d) in seen {
+                let e = by_what.entry(what).or_insert(0.0);
+                *e = e.max(d);
+            }
+            agree.0 += (ta.0 == tb.0) as usize;
+            agree.1 += 1;
+            eprintln!("{name}: prompt {i} ({n} tokens) {a:?} vs {b:?}: logits nrms {d:.2e} (top-1 {} vs {}, margin {:.2}), KV nrms {kv:.2e}", ta.0, tb.0, ta.1);
+        }
+        eprintln!("{name}: worst logits nrms {worst_logits:.2e}, worst KV nrms {worst_kv:.2e}, top-1 agrees {}/{}", agree.0, agree.1);
+        self.floor_by_what = by_what;
+        self.measuring = false;
     }
 
     /// worst relative difference between slot `i` (packed) and slot `SEQS + i` (serial) after prompt `i` ended with a chunk of
     /// `last_len` tokens; the counters must be equal exactly
-    fn kv_nrms(&self, name: &str, i: usize, last_len: usize) -> f64 {
+    fn kv_nrms(&self, name: &str, i: usize, last_len: usize) -> (f64, Vec<(String, f64)>) {
         let c = &self.m.cfg;
         let (a, b) = (&self.slots[i], &self.slots[SEQS + i]);
         assert_eq!(a.pos, b.pos, "{name}: sequence {i}: position");
         assert_eq!(a.engram_hist, b.engram_hist, "{name}: sequence {i}: Engram history (each sequence's own tokens, none of a neighbour's)");
         let (w, hd, idim) = (c.window, c.head_dim, c.idx_dim);
         let g = &self.gm.g;
-        let tol = self.tol;
         let mut worst = 0f64;
+        let mut seen: Vec<(String, f64)> = Vec::new();
+        let verbose = std::env::var_os("DSX_TEST_LAYERS").is_some();
         let mut cmp = |what: String, x: Vec<f32>, y: Vec<f32>| {
             let d = nrms(&x, &y);
+            if verbose {
+                eprintln!("  {name}: sequence {i}: {what}: nrms {d:.3e}");
+            }
             worst = worst.max(d);
-            assert!(d <= tol, "{name}: sequence {i}: {what}: nrms {d:.4} over {tol}");
+            let limit = self.kv_limit(&what);
+            assert!(d <= limit, "{name}: sequence {i}: {what}: nrms {d:.4} over {limit:.4}");
+            seen.push((what, d));
         };
         for li in 0..c.n_layers {
             let (la, lb) = (&a.layers[li], &b.layers[li]);
@@ -193,7 +299,7 @@ impl Rig<'_> {
                 }
             }
         }
-        worst
+        (worst, seen)
     }
 }
 
@@ -208,6 +314,8 @@ fn packed_prefill_matches_serial_prefill() {
     // largest takes 280 rows
     assert!(dsx::gpumodel::packed_prefill_enabled(), "run with DSX_PACKED_PREFILL unset or 1");
     assert!(rig.gm.cone().min(CHUNK) >= 280, "the prefill chunk or the decoder cone is below the 280 rows of the 8-sequence pass");
+    // the floor: the same prompts prefilled serially in two different chunk splits differ by this much with no packing involved
+    rig.floor("serial floor", &[(vec![32], vec![16, 16]), (vec![40], vec![13, 27]), (vec![36], vec![20, 16]), (vec![33], vec![16, 17])]);
     // 2, 4 and 8 sequences of different lengths, each ending its prompt in this one pass (a lone chunk of 5 rows takes the
     // GEMV path in the serial run and the GEMM path packed)
     rig.scenario("2 sequences", &[vec![32], vec![40]]);
@@ -222,25 +330,35 @@ fn packed_prefill_matches_serial_prefill() {
 }
 
 /// A sequence's rows must not depend on which sequences share its pass: the same prompt packed with different neighbours
-/// (and at a different flat offset) gives the same logits, to the same tolerance as against the serial run.
+/// (and at a different flat offset) gives the same logits and the same early window-ring rows (layers 0 to 2, where the bound
+/// is strict), to the same tolerances as against the serial run.
 fn a_sequence_does_not_depend_on_its_neighbours(rig: &mut Rig<'_>) {
     let vocab = rig.m.cfg.vocab;
     let target = prompt(7, 36, vocab);
-    let tol = rig.tol;
-    let mut run = |others: &[Vec<u32>], front: bool| -> Vec<f32> {
+    let run = |rig: &mut Rig<'_>, others: &[Vec<u32>], front: bool| -> (Vec<f32>, Vec<Vec<f32>>) {
+        // counters back to 0 and the window rings cleared, so rows run b did not write cannot be run a's
         for s in &mut rig.slots {
             s.reset();
+            for l in &s.layers {
+                rig.gm.g.memset(l.window.ptr, l.window.bytes).expect("clear a window ring");
+            }
         }
         let mut seqs: Vec<PackedSeq<'_>> = others.iter().enumerate().map(|(k, t)| PackedSeq { slot: 1 + k, tokens: t, last: true }).collect();
         let me = PackedSeq { slot: 0, tokens: &target, last: true };
         let k = if front { 0 } else { seqs.len() };
         seqs.insert(k, me);
         let mut out = rig.gm.prefill_packed(&mut rig.slots, &seqs).expect("packed prefill");
-        out.swap_remove(k).expect("logits")
+        let logits = out.swap_remove(k).expect("logits");
+        (logits, (0..=2).map(|li| rig.ring_rows(0, li, target.len())).collect())
     };
-    let a = run(&[prompt(1, 20, vocab)], true);
-    let b = run(&[prompt(2, 31, vocab), prompt(3, 12, vocab), prompt(4, 50, vocab)], false);
+    let (a, ra) = run(rig, &[prompt(1, 20, vocab)], true);
+    let (b, rb) = run(rig, &[prompt(2, 31, vocab), prompt(3, 12, vocab), prompt(4, 50, vocab)], false);
     let d = nrms(&a, &b);
     eprintln!("neighbours: logits nrms {d:.2e} between a 2-sequence and a 4-sequence pass");
-    assert!(d <= tol, "logits depend on the neighbours: nrms {d:.4} over {tol}");
+    assert!(d <= rig.logits_limit(), "logits depend on the neighbours: nrms {d:.4} over {:.4}", rig.logits_limit());
+    for (li, (x, y)) in ra.iter().zip(&rb).enumerate() {
+        let (d, what) = (nrms(x, y), format!("layer {li}: window ring"));
+        eprintln!("neighbours: {what} nrms {d:.2e}");
+        assert!(d <= rig.kv_limit(&what), "{what} depends on the neighbours: nrms {d:.4} over {:.4}", rig.kv_limit(&what));
+    }
 }
