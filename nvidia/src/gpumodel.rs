@@ -553,25 +553,32 @@ pub fn q6k_b8_opt() -> bool {
 
 /// DSX_Q6K_PAIR: on unless "0" / "off" / "false". Two fused Q6 GEMMs over one x of a batched step (q_a + kv, the shared expert's gate + up) run as ONE launch of
 /// `q6k_gemm_hmma75_m8_r16_pair` (every row has the bits of the two separate launches) over one f16 copy of x: kv's 32 blocks no longer leave 36 of 68 SMs idle, and a
-/// launch, a conversion and a tail go. 0 is the A/B baseline.
+/// launch and a tail go (and a conversion, where Wave 10A's pre-norm launch has not made x's f16 copy). 0 is the A/B baseline.
 fn q6k_pair() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !matches!(std::env::var("DSX_Q6K_PAIR").as_deref(), Ok("0" | "off" | "false")))
 }
 
-/// DSX_Q6K_SWIGLU: on unless "0" / "off" / "false", and only with DSX_Q6K_PAIR on. The shared expert's gate + up + SwiGLU run as ONE launch (`q6k_gemm_hmma75_m8_r16_swiglu`: both rows
-/// tiles against one x tile, h written from the accumulators) instead of the pair kernel and the `swiglu` launch; the h rows are the same bits either way. 0 is the A/B baseline of the fusion.
+/// DSX_Q6K_SWIGLU: off unless "1" / "on" / "true", and only with DSX_Q6K_PAIR on. The shared expert's gate + up + SwiGLU run as ONE launch (`q6k_gemm_hmma75_m8_r16_swiglu`: both rows
+/// tiles against one x tile, h written from the accumulators) instead of the pair kernel and the `swiglu_act_f16` / `swiglu` launch; the h rows are those of `swiglu` up to one bf16 step. On the
+/// RTX 2080 Ti the fused launch is about 4% slower than the pair kernel plus `swiglu` (test_q6k_b8_suite_pair_swiglu_head: 66.8 / 68.6 / 69.8 us against 64.1 / 65.7 / 67.3 at B = 1 / 4 / 8) and,
+/// beside Wave 10A's `swiglu_act_f16` (which also makes the down GEMM's f16 copy), saves no launch: it stays an opt-in.
 fn q6k_swiglu() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !matches!(std::env::var("DSX_Q6K_SWIGLU").as_deref(), Ok("0" | "off" | "false")))
+    *ON.get_or_init(|| matches!(std::env::var("DSX_Q6K_SWIGLU").as_deref(), Ok("1" | "on" | "true")))
 }
 
-/// DSX_Q6K_HEAD_OPT: 0 (unset) = off, 1 = the head (`Q6K_HEAD_ROWS` rows or more) runs `q6k_gemm_hmma75_m8_r32_k512`, 2 = `q6k_gemm_hmma75_m8_r16_k512`: two 256-weight chunks per pass
-/// (twice the contiguous bytes per row and pass, half the barriers). 1 gives every row the bits of the default m8_r32; 2 the bits of m8_r16 (4 K-split partials instead of 2, so
-/// the logits move by ~1e-7 relative). Off until the hardware A/B of test_q6k_b8_suite_pair_swiglu_head shows it ahead.
+/// DSX_Q6K_HEAD_OPT: 1 (unset) = the head (`Q6K_HEAD_ROWS` rows or more) runs `q6k_gemm_hmma75_m8_r32_k512`, 2 = `q6k_gemm_hmma75_m8_r16_k512`, 0 / "off" / "false" / any other number = the m8 kernel. The k512
+/// kernels take two 256-weight chunks per pass (twice the contiguous bytes per row and pass, half the barriers). 1 gives every row the bits of the automatic m8_r32 it replaces; 2 the bits of
+/// m8_r16 (4 K-split partials instead of 2, so the logits move by ~1e-7 relative). A forced DSX_Q6K_HMMA_BN keeps its m8 kernel. On the RTX 2080 Ti the head runs 1.56x faster
+/// (1.55 ms -> 0.99 ms at B = 8, test_q6k_b8_suite_pair_swiglu_head) with 1 and 2 equal: 1 is the default, 0 the A/B baseline.
 fn q6k_head_opt() -> u8 {
     static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("DSX_Q6K_HEAD_OPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    *V.get_or_init(|| match std::env::var("DSX_Q6K_HEAD_OPT").as_deref() {
+        Ok("off" | "false") => 0,
+        Ok(v) => v.parse().unwrap_or(1),
+        Err(_) => 1,
+    })
 }
 
 /// rows from which DSX_Q6K_HEAD_OPT applies: the LM head (129280 rows in Maya); no other dense Q6 matrix has more than 32768
@@ -2504,7 +2511,8 @@ impl<'m> GpuModel<'m> {
         let bn = [self.q6k_bn.unwrap_or(auto), 32, 16].into_iter().find(|&b| rpg >= rows || rpg % b == 0)?;
         // DSX_Q6K_HEAD_OPT: the LM head (65536 rows or more) may run its k512 kernel, with its own rows per block
         let kn = q6k_kernel_name(t, bn, q6k_b8_opt());
-        let (kn, bn) = q6k_head_kernel(kn, rows, k, q6k_head_opt()).unwrap_or((kn, bn));
+        let head = if self.q6k_bn.is_none() { q6k_head_kernel(kn, rows, k, q6k_head_opt()) } else { None };
+        let (kn, bn) = head.unwrap_or((kn, bn));
         Some((bn, kn))
     }
 
@@ -2557,6 +2565,7 @@ impl<'m> GpuModel<'m> {
     /// y0 = w0 x and y1 = w1 x for the `t` rows of a batched decode step (rows [t][w0.cols] f32 at `x`), the two fused Q6 GEMMs of `gemv_q6k_hmma` as ONE launch of
     /// `q6k_gemm_hmma75_m8_r16_pair` over one f16 copy of x (q_a + kv). Every row has the bits the two separate launches write. Returns false, having launched nothing, when
     /// it does not apply (`q6k_pair_ok`): the caller runs the two GEMMs. `act`: x's f16 rows when `actq` already holds them (`ActRows`): the conversion is not launched again.
+    #[allow(clippy::too_many_arguments)]
     fn gemv_q6k_pair(&self, w0: &DMat, w1: &DMat, x: u64, y0: u64, y1: u64, t: usize, act: ActRows) -> Result<bool> {
         if !self.q6k_pair_ok(w0, w1, t) {
             return Ok(false);

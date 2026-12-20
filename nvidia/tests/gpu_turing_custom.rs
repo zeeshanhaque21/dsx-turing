@@ -21,6 +21,14 @@
 use dsx::gpu::*;
 use half::{bf16, f16};
 
+/// The tests of this file share one GPU and time kernels with a 2% margin: each takes this lock first (`_one_at_a_time`, dropped after its `Gpu`), so none runs
+/// beside another (cargo runs them on parallel threads, and a neighbour's launches skewed the per-step timing of `test_q6k_b8_suite_pair_swiglu_head`).
+fn gpu0() -> (std::sync::MutexGuard<'static, ()>, Gpu) {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    (lock, Gpu::new(0).unwrap())
+}
+
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -57,7 +65,7 @@ fn time_ms(g: &Gpu, iters: usize, mut f: impl FnMut() -> anyhow::Result<()>) -> 
 
 #[test]
 fn test_indexer_score_tc75_parity_and_speed() {
-    let g = Gpu::new(0).unwrap();
+    let (_one_at_a_time, g) = gpu0();
     if g.arch != 75 {
         println!("skipping indexer_score_tc75 on sm_{}", g.arch);
         return;
@@ -229,7 +237,7 @@ fn test_indexer_score_tc75_parity_and_speed() {
 
 #[test]
 fn test_sparse_attn_tile75_parity_and_speed() {
-    let g = Gpu::new(0).unwrap();
+    let (_one_at_a_time, g) = gpu0();
     let k_ref = g.kernel("sparse_attn_tile").unwrap();
     let k_75 = g.kernel("sparse_attn_tile75").unwrap();
     let k_merge = g.kernel("sparse_attn_merge").unwrap();
@@ -338,7 +346,7 @@ fn test_sparse_attn_tile75_parity_and_speed() {
 
 #[test]
 fn test_gemv_q8_imma75_parity_and_speed() {
-    let g = Gpu::new(0).unwrap();
+    let (_one_at_a_time, g) = gpu0();
     if g.arch != 75 {
         println!("skipping gemv_q8_imma75 on sm_{}", g.arch);
         return;
@@ -426,7 +434,7 @@ fn test_gemv_q8_imma75_parity_and_speed() {
 
 #[test]
 fn test_verify_route_mask_exact_parity() {
-    let g = Gpu::new(0).unwrap();
+    let (_one_at_a_time, g) = gpu0();
     let k_mask = g.kernel("verify_route_mask").unwrap();
 
     // 4 verify rows, k=6 experts/row, E=384, route_scale=2.5.
@@ -542,7 +550,7 @@ fn same_bits(a: &[f32], b: &[f32]) -> bool {
 
 #[test]
 fn test_q8_gemv_family_exactness_and_speed() {
-    let g = Gpu::new(0).unwrap();
+    let (_one_at_a_time, g) = gpu0();
     let kern = |n: &str| g.kernel(n).unwrap();
     let (q8r, q8r1, col, post, rope) = (kern("gemv_q8r"), kern("gemv_q8r1"), kern("gemv_q8r1_col"), kern("gemv_q8r1_post"), kern("gemv_q8r1_rope"));
     let (gu, q8g, q8g_bf, sk, sk1, swiglu) = (kern("gemv_q8r_gu"), kern("gemv_q8g"), kern("gemv_q8g_bf"), kern("gemv_q8r_sk"), kern("gemv_q8r_sk1"), kern("swiglu_s"));
@@ -837,7 +845,7 @@ fn test_iq1s_gemm_hmma75_accuracy_edges_and_speed() {
 }
 
 fn hmma_accuracy_edges_and_speed(f: &HmmaFmt) {
-    let g = Gpu::new(0).unwrap();
+    let (_one_at_a_time, g) = gpu0();
     if g.arch != 75 {
         println!("skipping {} on sm_{}", f.name, g.arch);
         return;
@@ -1241,7 +1249,7 @@ const Q6_SHAPES: [Q6Shape; 8] = [
 
 #[test]
 fn test_q6k_gemm_hmma75_accuracy_and_edges() {
-    let g = Gpu::new(0).unwrap();
+    let (_one_at_a_time, g) = gpu0();
     if g.arch != 75 {
         println!("skipping q6k_gemm_hmma75 on sm_{}", g.arch);
         return;
@@ -1307,7 +1315,7 @@ fn test_q6k_gemm_hmma75_accuracy_and_edges() {
 /// same bits whatever the number of streams (from 2: the kernel itself has no minimum; the host's minimum is 4)
 #[test]
 fn test_q6k_gemm_hmma75_identical_tokens_identical_bits() {
-    let g = Gpu::new(0).unwrap();
+    let (_one_at_a_time, g) = gpu0();
     if g.arch != 75 {
         println!("skipping q6k_gemm_hmma75 same-token check on sm_{}", g.arch);
         return;
@@ -1345,7 +1353,7 @@ fn test_q6k_gemm_hmma75_identical_tokens_identical_bits() {
 /// up on every matrix of 8 MB or more and on the per-step totals; B = 4 is only printed.
 #[test]
 fn test_q6k_gemm_hmma75_speed_vs_gemv_tiles() {
-    let g = Gpu::new(0).unwrap();
+    let (_one_at_a_time, g) = gpu0();
     if g.arch != 75 {
         println!("skipping q6k_gemm_hmma75 speed on sm_{}", g.arch);
         return;
@@ -1419,7 +1427,7 @@ fn q6_bytes(rows: usize, k: usize) -> f64 {
 /// Run on the RTX 2080 Ti: CUDA_VISIBLE_DEVICES=1 cargo test --release -p dsx --features cuda --test gpu_turing_custom test_q6k_b8_suite -- --nocapture
 #[test]
 fn test_q6k_b8_suite_speed_and_parity() {
-    let g = Gpu::new(0).unwrap();
+    let (_one_at_a_time, g) = gpu0();
     if g.arch != 75 {
         println!("skipping q6k_gemm_hmma75 m8 suite on sm_{}", g.arch);
         return;
@@ -1712,12 +1720,12 @@ fn q6_copies(bytes: f64) -> usize {
 ///    m8_r16 launches and `swiglu` (clamps 10, 0.7 and none, saturated and unsaturated gate / up, odd rows too): within one bf16 step (the host emulation is exact; the printed count says how many of the h differ at all);
 ///  - speed, B = 1, 4, 8, weights cycled out of the L2: q_a + kv (activation conversion + two GEMMs against conversion + pair), sh_gate + sh_up + swiglu as the host runs them today (two conversions,
 ///    two GEMMs, swiglu) against the pair + swiglu and the fused kernel, the head's m8_r32 against both k512 kernels (and the k512 kernels on o_a, o_b, sh_gate), us per call and GB/s of weights, and the
-///    per-step ms saved (43 layers of each pair; the head once). Asserts that the default configuration (pair for q_a + kv, fused gate + up + SwiGLU) is at most 2% slower than the separate launches at B = 4
-///    and 8; the k512 head is printed, not asserted (DSX_Q6K_HEAD_OPT is off by default until this table says otherwise).
+///    per-step ms saved (43 layers of each pair; the head once). Asserts that the default configuration (the pair for q_a + kv and for gate + up, then `swiglu`) is at most 2% slower than the separate launches at B = 4
+///    and 8; the k512 head is printed, not asserted. The table decided the defaults: the pair for q_a + kv stays on, the fused gate + up + SwiGLU is slower than the pair plus swiglu (DSX_Q6K_SWIGLU is opt-in), the k512 head is faster (DSX_Q6K_HEAD_OPT defaults to 1).
 /// Run on the RTX 2080 Ti: CUDA_VISIBLE_DEVICES=1 cargo test --release -p dsx --features cuda --test gpu_turing_custom test_q6k_b8_suite_pair_swiglu_head -- --nocapture
 #[test]
 fn test_q6k_b8_suite_pair_swiglu_head() {
-    let g = Gpu::new(0).unwrap();
+    let (_one_at_a_time, g) = gpu0();
     if g.arch != 75 {
         println!("skipping q6k_gemm_hmma75 pair / swiglu / k512 suite on sm_{}", g.arch);
         return;
@@ -1943,9 +1951,9 @@ fn test_q6k_b8_suite_pair_swiglu_head() {
         let (qk, g3, h3) = (qa_kv[bi], gu[bi], head[bi]);
         let layers = 43.0;
         let default_old = layers * (qk[0] + g3[0]);
-        let default_new = layers * (qk[1] + g3[2]);
+        let default_new = layers * (qk[1] + g3[1]);
         println!(
-            "per decode step at B = {b}: q_a + kv {:5.2} -> {:5.2} ms (saves {:5.2}); sh_gate + sh_up + swiglu {:5.2} -> pair {:5.2} / fused {:5.2} ms (saves {:5.2} / {:5.2}); head {:5.2} -> k512 r32 {:5.2} / r16 {:5.2} ms (saves {:5.2} / {:5.2});\n  default (pair + fused) saves {:5.2} ms of {:5.2} ms ({:.1}%), and with the better k512 head {:5.2} ms",
+            "per decode step at B = {b}: q_a + kv {:5.2} -> {:5.2} ms (saves {:5.2}); sh_gate + sh_up + swiglu {:5.2} -> pair {:5.2} / fused {:5.2} ms (saves {:5.2} / {:5.2}); head {:5.2} -> k512 r32 {:5.2} / r16 {:5.2} ms (saves {:5.2} / {:5.2});\n  default (pair + swiglu) saves {:5.2} ms of {:5.2} ms ({:.1}%), and with the better k512 head {:5.2} ms",
             layers * qk[0],
             layers * qk[1],
             layers * (qk[0] - qk[1]),
@@ -1965,7 +1973,7 @@ fn test_q6k_b8_suite_pair_swiglu_head() {
             default_old - default_new + (h3[0] - h3[1].min(h3[2]).min(h3[0]))
         );
         if *b >= 4 {
-            assert!(default_new <= default_old * 1.02, "at B = {b} the pair + fused gate / up launches ({default_new:.2} ms) are slower than the separate ones ({default_old:.2} ms)");
+            assert!(default_new <= default_old * 1.02, "at B = {b} the default pair launches ({default_new:.2} ms) are slower than the separate ones ({default_old:.2} ms)");
         }
     }
 }
@@ -1978,7 +1986,7 @@ fn test_q6k_b8_suite_pair_swiglu_head() {
 /// three widths (grid.x = 4 / 5 / 7 blocks per row), and both roundings (attention / FFN pre-norm round, the head's out_norm does not).
 #[test]
 fn test_hc_pre_norm_rows_bit_identical_to_hc_pre_then_rmsnorm() {
-    let g = Gpu::new(0).unwrap();
+    let (_one_at_a_time, g) = gpu0();
     let (k_pre, k_rms, k_fused) = (g.kernel("hc_pre").unwrap(), g.kernel("rmsnorm").unwrap(), g.kernel("hc_pre_norm_rows").unwrap());
     g.bind();
     let mut rng = Rng(0x07B0_C0DE_5EED_0001);
@@ -2037,7 +2045,7 @@ struct BatchAttn {
 /// finds it, next to the 8 single-stream launches it replaces. The timing is printed, not asserted: run this test on two builds to A/B a kernel edit.
 #[test]
 fn test_sparse_attn_tile75_batch_bits_and_speed() {
-    let g = Gpu::new(0).unwrap();
+    let (_one_at_a_time, g) = gpu0();
     let (k_one, k_bat) = (g.kernel("sparse_attn_tile75").unwrap(), g.kernel("sparse_attn_tile75_batch").unwrap());
     g.bind();
     let _ = g.set_smem_carveout(k_one, 100);
