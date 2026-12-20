@@ -333,6 +333,115 @@ After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with
   The bench prints stream 0 only and no logit dump was compared on the rig; the bit comparison is the host emulator's.
 - Status, on 2x RTX 2080 Ti: `cargo test -p dsx --lib` 185 of 185, `dsx-core` 95 of 95, `gpu_turing_custom` 13 of 13, `gpu_expert_fast` 7 of 7, `gpu_pcie_offload` 6 of 6.
 
+### Wave 9 (9A + 9B): the device picks the tokens and a `--parallel` burst prefills in one pass on Maya-XS (`--parallel 8`)
+
+- Wave 9A takes two host costs off the end of a B >= 2 decode step.
+  The host used to download B x 129,280 f32 logits (4.1 MB at B = 8), clone them per row and scan them.
+  `sample_f32_batch` (`kernels/sample.cuh`, one 1024-thread block a stream) now reduces each stream's row on GPU0, and the host reads 8 bytes a stream.
+  Greedy is the CPU argmax bit for bit (lowest id among equal logits, NaN never wins).
+  A temperature stream with `top_p >= 1` is one categorical draw at the host's uniform from the sampler's distribution: the same distribution, not the same bits.
+  A stream with a hesitation penalty, a stream with `top_p < 1` and a lone stream keep the host path.
+  `DSX_GPU_SAMPLE=0` restores the old readback, and `DSX_GPU_SAMPLE=greedy` keeps the argmax only.
+  `adapt_step` keeps the hottest candidates and the coldest residents as they stream by (`keep_best`) in place of two full sorts; `DSX_ADAPT_SELECT=0` restores the sorts, and the two pick the same sets up to ties in the scores.
+- Isolated on an RTX 2080 Ti (`sm_75`, `nvcc 13.5`), `readback_latency`, per step:
+
+| B | host: full logits, clone and scan | device: `sample_f32_batch` and the picks |
+|---|---|---|
+| 1 | 333 us (505 KB) | 34 us (8 B) |
+| 4 | 1,249 us (2,020 KB) | 35 us (32 B) |
+| 8 | 2,398 us (4,040 KB) | 40 us (64 B) |
+
+  The host `after_pass` of a B = 8 step fell from 1.40 to 0.55 ms with `DSX_ADAPT_SELECT` (1.41 to 0.61 ms at B = 4).
+  With static placement (`DSX_ADAPT=0`) the tokens of stream 0 are identical to the Milestone 8 binary's at B = 1, 4 and 8 (32 tokens each), with both knobs on and with both off.
+  With live adaptation they differ between runs and between variants, as they did before.
+- Wave 9B packs the prefill of a burst.
+  Before it the batch engine prefilled one request per pass, so every pass streamed again the experts no GPU holds, and 8 short prompts cost about 8 times one prompt's streaming.
+  `GpuModel::prefill_packed` runs one chunk of each of N >= 2 waiting sequences, each in its own KV slot, as one pass.
+  Everything that does not depend on the sequence (embeddings, hyper-connection mixes, norms, router, shared and routed experts, Engram GEMM and gate, residuals) runs once over the flat rows.
+  The attention half runs once per sequence on its own rows with its slot swapped in, so one sequence's window ring, compressed and indexer caches, positions and Engram history never meet another's.
+  Sequences that end their prompt go last, so the decoder half works on one contiguous suffix, and the head runs on the last row of each finishing sequence only.
+  A pass packs when 2 or more sequences sit in distinct slots, the rows total at most `min(chunk, decoder cone)`, the chunks that end a prompt have at most `DSX_PACKED_PREFILL_FIN_MAX` rows (default `window`, 128), and there is no verify, loop adapter, DSpark capture or image.
+  Anything else prefills one chunk at a time as before, and `DSX_PACKED_PREFILL=0` keeps one sequence per pass.
+  Every first token, packed or not, and every full-row stream of a decode step is sampled through one helper (`RealBatch::sample_row`).
+- Parity.
+  Packed prefill is not token-identical to serial prefill: its rounding differs with the shape of the pass, and a different chunk split of serial prefill does the same.
+  `gpu_packed_prefill` first measures a floor in the same run: the same prompt prefilled serially in two chunk splits, no packing at all.
+  That floor is a logits nrms of 0.29 to 0.47 and a KV nrms of 0.44 to 0.60, and its top-1 token differs on 2 of 4 prompts.
+  The encoder layers see every position in both splits and the decoder half only the last chunk, and the rounding probably grows through the hard top-k routing of a 1.5-bit model (the mechanism was not isolated): the floor's window-ring nrms grows from exactly 0 at layer 0 through 7e-3 to 1e-2 at layer 1 and 2e-2 to 3e-2 at layer 2 to 0.34 to 0.49 at layer 39.
+  Packed against serial is the same size as that floor and has no jump: averaged over the 40 layers the window ring's nrms is 0.19 packed (24 sequence comparisons a layer) against 0.25 for the floor (4 prompts a layer), and the packed mean is at or below the floor's at 39 of the 40 layers (all but layer 21).
+  The single worst packed sequence does exceed the floor's worst, which comes from only 4 prompts, at 24 of the 39 layers from 1 on, by up to 1.7 times (layer 9), so beyond the first layers the test asks only for a bound of 0.8.
+  At layers 0, 1 and 2 the worst packed ring is 0, 1.1e-2 and 2.9e-2 against a floor of 0, 1.05e-2 and 3.2e-2.
+  These per-layer figures are from a third run with `DSX_TEST_LAYERS=1`, which prints every layer, under the same default environment.
+  Results on 2x RTX 2080 Ti, Maya-XS, two runs with identical nrms; the wall times are the second run's, and the first, with a cold page cache, was up to 1.8 times slower on 8 sequences:
+
+| scenario | logits nrms | KV nrms | top-1 agrees | packed / serial |
+|---|---|---|---|---|
+| serial re-chunking floor, 4 prompts | 0.29 to 0.47 | 0.44 to 0.60 | 2 of 4 | |
+| 2 sequences | 0.385 | 0.387 | 0 of 2 | 1.16 s / 1.43 s |
+| 4 sequences | 0.364 | 0.391 | 3 of 4 | 1.64 s / 2.44 s |
+| 8 sequences | 0.512 | 0.477 | 5 of 8 | 2.98 s / 5.98 s |
+| 5 chunked prompts at non-zero positions, 2 passes | 0.184 | 0.267 | 3 of 5 | 3.16 s / 5.50 s |
+| 5 mixed finishing and continuing, 2 passes | 0.369 | 0.402 | 4 of 5 | 2.53 s / 3.69 s |
+| one prompt packed with 1 and with 3 neighbours | 0.169 | | | |
+
+  Positions, Engram history and the compressed and indexer row counts are equal exactly.
+  Where the floor of a cache is under 0.05 (in this run the window rings of layers 0 to 2 and the compressor carry of layer 2) the test holds packing to 3 times the floor plus 1e-3: layer 0, whose floor is exactly 0, agrees to 0.0, and the ring of the one prompt packed with different neighbours is 0, 5.1e-3 and 1.9e-2 at layers 0, 1 and 2.
+  Every other comparison must stay under 0.8, since a cache that was never written scores exactly 1.0.
+  The first version of the test used a fixed 0.08 and a top-1 check; the floor shows neither can hold on a model like this one.
+- Counterbalanced on Maya-XS (`IQ1_S`, 8 KV slots, `DSX_IQ1S_REPACK=auto`, `DSX_PCIE_OFFLOAD=0`, the warmed tier restored before and after every leg, a 36-thread DRAM read of 55 GB/s before every leg, 90 s cool-downs, order A B B A, one binary):
+  `dsx-server --parallel 8`, 1 cold and 1 warm sequential request, then 8 concurrent Rust requests, `max_tokens` 128, temperature 0, `DSX_PACKED_PREFILL=0` (A, the Wave 9A behaviour) against `=1` (B).
+
+| | A: `DSX_PACKED_PREFILL=0` (2 legs) | B: `DSX_PACKED_PREFILL=1` (2 legs) | change |
+|---|---|---|---|
+| burst aggregate tok/s with prefill and tail | 69.3 / 70.6 (69.9) | 78.5 / 75.0 (76.7) | +9.7% |
+| median time to first token | 2.43 / 2.46 s | 2.13 / 2.14 s | -13% |
+| maximum time to first token (the last request served) | 4.58 / 4.59 s | 2.14 / 2.14 s | -53% |
+| median per-stream decode tok/s | 14.9 / 15.2 | 17.9 / 18.1 | +20% |
+| decode steps at B = 8 in the burst | 16 / 28 | 45 / 37 | |
+| median decode step at B = 8 | 54.9 / 57.1 ms | 56.0 / 55.2 ms | equal |
+| HTTP 200, answer is a Rust `fn` | 8 of 8, 8 of 8 | 8 of 8, 8 of 8 | |
+
+  In an A leg the 8 prompts prefill one after another, so the last one served has its first token at 4.6 s.
+  In a B leg the first request served prefills alone (0.33 s), and the other 7 share one pass of 1.8 s, so every one of them has its first token at 2.1 s.
+  All 8 streams then decode together: 37 to 45 steps at a true B = 8 against 16 to 28, while the step itself costs the same.
+  The higher per-stream rate is probably fewer streams waiting behind a later prefill; it was not isolated.
+  The aim of 95 to 115 tok/s and 1 to 2 s was not met.
+  The 1.8 s pass was not profiled, so what bounds it is not known.
+  Two further B legs half an hour later gave 76.1 and 77.9 tok/s (76.9 on the four legs of B), and `DSX_PREFILL_CPU=0` on top of B, counterbalanced B C C B, gave 75.3 and 77.6 (76.4) with a median first token of 2.2 s: no gain, so the default stays.
+- No regression outside the server.
+  `bench-batch` never calls the packed path or the server's sampling helper, and its decode code in the merged tree is the Wave 9A binary's except for the visibility of one function (`pin_issue_thread`).
+  One-binary comparison of the Wave 9A binary (V) against the merged one with `DSX_PACKED_PREFILL=1` (B), aggregate tok/s, legs in run order:
+
+| | V: Wave 9A | B: Wave 9A + 9B |
+|---|---|---|
+| B = 1, `-n 64` | 33.6 / 33.6 | 33.6 / 33.5 / 33.5 |
+| B = 8 one prompt on every stream (`DSX_BENCH_SAME=1`), `-n 32`, order V B B V | 178.8 / 177.0 | 181.1 / 179.9 |
+| B = 4 divergent, `-n 64`, all legs in run order | 84.5 / 82.1 / 80.1 / 73.3 (80.0) | 72.6 / 73.1 / 77.8 / 79.0 / 79.5 (76.4) |
+| B = 8 divergent, `-n 64`, all legs in run order | 109.4 / 109.8 / 108.5 / 110.9 (109.7) | 107.8 / 105.5 / 118.0 / 96.4 / 100.4 (105.6) |
+| B = 4 static placement (`DSX_ADAPT=0`), order V B B V | 62.2 / 61.4 (61.8), 26.8% CPU picks | 61.7 / 62.8 (62.2), 26.8% CPU picks |
+| B = 8 static placement (`DSX_ADAPT=0`), order V B B V | 77.1 / 75.7 (76.4), 25.6% CPU picks | 76.1 / 77.1 (76.6), 25.6% CPU picks |
+
+  The divergent legs cannot tell the two binaries apart: inside one binary they spread from 73 to 85 tok/s at B = 4 and from 96 to 118 at B = 8, because the tier keeps adapting, and the sign of the difference changed between sessions.
+  With static placement the two agree to within 0.7% (B = 4 61.8 against 62.2, B = 8 76.4 against 76.6), the CPU picks are the same share, and stream 0's tokens are identical on all 4 legs at B = 4 and at B = 8.
+  B = 1 and the same-routing B = 8, the clean reads, are at parity.
+- Where the B = 8 step goes after Wave 9A (`nsys`, `--streams 8 -n 48`): a divergent step is 75.4 ms, of which GPU0 is idle 28.7 ms (17.8 ms waiting for the deferred CPU experts, 2.0 ms on combine flags, 1.4 ms at the step start, 3.6 ms in gaps between 2,209 launches), and the CPU is busy 86% of it.
+  A same-routing step is 45.5 ms and GPU0-bound (82.8% busy).
+  Step time at B = 8 divergent follows the CPU's share of the picks, 25.5 ms + 3.37 ms per percent (r^2 0.88), so one leg is good for about 6%, and only the same-routing numbers are a clean read.
+- Milestone 9, from Milestone 8 `1478395`.
+  Wave 9A against it is A B B A in one binary on the day of Wave 9A, mean of 2 legs per cell; Wave 9B against Wave 9A is the table above, a later day, so the last column is arithmetic over two sessions:
+
+| | M8 `1478395` | Wave 9A | Wave 9A + 9B | 9A + 9B against M8 |
+|---|---|---|---|---|
+| B = 1 | 32.5 | 33.7 | 33.6 | +3.2% |
+| B = 4 divergent | 77.2 | 77.9 | 76.4 (Wave 9A binary, same day: 80.0) | not resolved, leg spread 73 to 85 |
+| B = 8 divergent | 105.6 | 108.3 | 105.6 (Wave 9A binary, same day: 109.7) | not resolved, leg spread 96 to 118 |
+| B = 8 one prompt on every stream | 164.8 | 176.8 | 180.5 | +9.5% |
+| `dsx-server --parallel 8` burst aggregate | 67.1 | 66.8 (69.9 on the day of Wave 9B, `DSX_PACKED_PREFILL=0`) | 76.7 | +14.3% |
+| the same burst, maximum time to first token | not recorded | 4.6 s (day of Wave 9B, `DSX_PACKED_PREFILL=0`) | 2.1 s | |
+
+- Status, on 2x RTX 2080 Ti: `cargo test -p dsx --lib --features cuda` 193 of 193 (186, plus 7 for the packed pass's tables and the burst plan), `dsx-core` 95 of 95, `gpu_batch_sample` 2 of 2 (the `readback_latency` probe is `#[ignore]`), `gpu_turing_custom` 13 of 13, `gpu_expert_fast` 7 of 7, `gpu_pcie_offload` 6 of 6, `gpu_packed_prefill` 1 of 1 (6 scenarios).
+  Plain `cargo test -p dsx --lib` without `--features cuda` runs 141 and skips `keep_best_tests`.
+
 ### Zero-VRAM suffix speculation (`DSX_SERVER_SUFFIX_SPEC=1`)
 
 `core/src/suffix/` holds an online suffix automaton, tool-result "shadow" views and a drafter with a source ladder.
