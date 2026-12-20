@@ -661,7 +661,17 @@ fn main() -> Result<()> {
                 eprintln!("bench-batch: {max_b} KV slots took {on_device:.1} MB on GPU0 ({estimated:.1} MB estimated, {:+.1}%){}", gap * 100.0, if gap.abs() > dsx::gpumodel::KV_GAP_WARN { " WARNING: the estimate is off by more than 2% (KvSlot::estimate_bytes out of step with KvSlot::new)" } else { "" });
             }
             report_free_vram(&gm, &format!("after experts, {max_b} KV slots and scratch"));
-            let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+            // the lowest id among equal logits, a NaN never wins: the server sampler's argmax and the device's (`sample_f32_batch`), so the
+            // host and device reads of a stream pick the same token
+            let argmax = |v: &[f32]| {
+                let mut best = (0usize, f32::NEG_INFINITY);
+                for (i, &x) in v.iter().enumerate() {
+                    if x > best.1 {
+                        best = (i, x);
+                    }
+                }
+                best.0 as u32
+            };
             let tf: Option<Vec<u32>> = match std::env::var("DSX_BENCH_TF") {
                 Ok(f) => Some(std::fs::read_to_string(f)?.split_whitespace().map(|x| x.parse()).collect::<std::result::Result<_, _>>()?),
                 Err(_) => None,
@@ -698,18 +708,26 @@ fn main() -> Result<()> {
                     Some(p) => (0..b).map(|s| std::fs::File::create(format!("{p}.B{b}.s{s}.logits"))).collect::<std::io::Result<_>>()?,
                     None => vec![],
                 };
+                // greedy: the device picks each stream's argmax and 8 bytes a stream come back (DSX_GPU_SAMPLE=0: the whole logits, as before);
+                // DSX_BENCH_OUT writes the logits, so every row downloads
+                let reads = vec![if out_prefix.is_some() { dsx::gpumodel::RowRead::Full } else { dsx::gpumodel::RowRead::Greedy }; b];
                 for step in 0..n {
                     if let Some(tf) = &tf {
                         cur_toks[0] = tf[step];
                     }
                     fed.push(cur_toks[0]);
-                    let logits = gm.decode_batch_step(&scratch, &mut slots, &active, &cur_toks)?;
-                    for (f, lv) in lfs.iter_mut().zip(&logits) {
+                    let rows = gm.decode_batch_step_read(&scratch, &mut slots, &active, &cur_toks, &reads)?;
+                    for (f, row) in lfs.iter_mut().zip(&rows) {
                         use std::io::Write;
-                        f.write_all(&lv.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+                        if let dsx::gpumodel::RowOut::Logits(lv) = row {
+                            f.write_all(&lv.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+                        }
                     }
-                    for (bi, lv) in logits.iter().enumerate() {
-                        let tok = argmax(lv);
+                    for (bi, row) in rows.iter().enumerate() {
+                        let tok = match row {
+                            dsx::gpumodel::RowOut::Token(t) => *t,
+                            dsx::gpumodel::RowOut::Logits(lv) => argmax(lv),
+                        };
                         out_toks[bi].push(tok);
                         cur_toks[bi] = tok;
                     }

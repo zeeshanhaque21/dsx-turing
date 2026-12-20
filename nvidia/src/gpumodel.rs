@@ -17,7 +17,7 @@ mod prefill;
 mod tp2;
 mod vision;
 mod vram;
-pub use batch::{BatchScratch, KvSlot};
+pub use batch::{device_sampling, BatchScratch, KvSlot, RowOut, RowRead};
 pub use dspark::DsparkGpu;
 pub use vision::{VisionWeights, encode_image};
 pub use vram::{HEADROOM_ENV, KV_GAP_WARN, LOW_FREE_MIB, batch_headroom, free_line};
@@ -502,6 +502,7 @@ pub const KERNELS: &[&str] = &[
     "q6k_act_f16_75", "q6k_gemm_hmma75_m16_r64", "q6k_gemm_hmma75_m16_r32", "q6k_gemm_hmma75_m16_r16", "q6k_gemm_hmma75_m32_r64", "q6k_gemm_hmma75_m32_r32", "q6k_gemm_hmma75_m32_r16",
     "q6k_gemm_hmma75_m8_r32", "q6k_gemm_hmma75_m8_r16",
     "kv_norm_rope_store_batch", "sparse_attn_tile75_batch", "sparse_attn_merge_rf_batch", "hc_pre_norm_rows",
+    "sample_f32_batch",
 ];
 
 /// The rows the fused Q6 GEMM's f16 copy in `actq` was made from: (x pointer, row stride in floats, row count). `gemv_t_b_act` threads it from one
@@ -1847,21 +1848,71 @@ impl<'m> GpuModel<'m> {
             return Ok(());
         }
         let sc = |l: usize, e: usize| f32::from_bits(w.score[l * ne + e].load(std::sync::atomic::Ordering::Relaxed));
-        let mut cand: Vec<(f32, usize, usize)> = (0..w.score.len())
-            .filter_map(|i| {
+        // only the `room * 4` hottest candidates and, per store and quant type, the `room` coldest residents are ever looked at (the loop below starts
+        // at most `room` replacements): DSX_ADAPT_SELECT keeps just those as the experts stream by, in place of sorting every eligible candidate and
+        // every resident each token (measured on the rig with DSX_BATCH_PROF=1: the `after_pass` of a B = 8 step falls from 1.40 to 0.55 ms, 1.41 to 0.61 ms at
+        // B = 4). Same sets, except that equal scores break by first seen where the unstable sort left them in no defined order.
+        let select = adapt_select();
+        let mut cand: Vec<(f32, usize, usize)> = Vec::new();
+        if select {
+            let k = room * 4;
+            for i in 0..w.score.len() {
                 let (l, e) = (i / ne, i % ne);
                 let v = sc(l, e);
-                (v >= 1.0 && w.on_cpu[i].load(std::sync::atomic::Ordering::Relaxed) && !pending.contains(&(l, e)) && arena.get(l, e).is_some()).then_some((v, l, e))
-            })
-            .collect();
-        cand.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        cand.truncate(room * 4);
+                // the cheap tests first; a score no hotter than the coldest kept cannot enter
+                if !(v >= 1.0) || !w.on_cpu[i].load(std::sync::atomic::Ordering::Relaxed) || (cand.len() == k && v.total_cmp(&cand[k - 1].0) != std::cmp::Ordering::Greater) {
+                    continue;
+                }
+                if !pending.contains(&(l, e)) && arena.get(l, e).is_some() {
+                    keep_best(&mut cand, k, (v, l, e), |a, b| b.0.total_cmp(&a.0));
+                }
+            }
+        } else {
+            cand = (0..w.score.len())
+                .filter_map(|i| {
+                    let (l, e) = (i / ne, i % ne);
+                    let v = sc(l, e);
+                    (v >= 1.0 && w.on_cpu[i].load(std::sync::atomic::Ordering::Relaxed) && !pending.contains(&(l, e)) && arena.get(l, e).is_some()).then_some((v, l, e))
+                })
+                .collect();
+            cand.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            cand.truncate(room * 4);
+        }
         // per store: residents by quant types, coldest last (popped first)
         type Victims = std::collections::HashMap<(crate::gguf::GType, crate::gguf::GType), Vec<(f32, usize, usize)>>;
         let mut victims: Vec<Victims> = stores
             .iter()
             .map(|(_, s)| {
                 let mut v: Victims = Default::default();
+                if select {
+                    // a handful of quant types: a linear scan of their lists is cheaper than hashing the pair of every resident
+                    let mut lists: Vec<((crate::gguf::GType, crate::gguf::GType), Vec<(f32, usize, usize)>)> = Vec::new();
+                    for ((vl, ve), key) in s.residents_typed() {
+                        let score = sc(vl, ve);
+                        let at = match lists.iter().position(|(k, _)| *k == key) {
+                            Some(at) => at,
+                            None => {
+                                lists.push((key, Vec::new()));
+                                lists.len() - 1
+                            }
+                        };
+                        let list = &mut lists[at].1;
+                        // the list is coldest first: a resident not colder than its hottest (once `room` are kept) cannot enter
+                        if list.len() == room && score.total_cmp(&list[room - 1].0) != std::cmp::Ordering::Less {
+                            continue;
+                        }
+                        // an expert tiering exchanged in to take work off a late GPU stays while it rests
+                        if tier.is_some_and(|t| t.rests(vl, ve)) {
+                            continue;
+                        }
+                        keep_best(list, room, (score, vl, ve), |a, b| a.0.total_cmp(&b.0));
+                    }
+                    for (key, mut list) in lists {
+                        list.reverse(); // coldest last
+                        v.insert(key, list);
+                    }
+                    return v;
+                }
                 for (vl, ve) in s.residents() {
                     // an expert tiering exchanged in to take work off a late GPU stays while it rests
                     if tier.is_some_and(|t| t.rests(vl, ve)) {
@@ -3637,6 +3688,58 @@ impl<'m> GpuModel<'m> {
 
 fn adapt_early() -> bool {
     std::env::var("DSX_ADAPT_EARLY").is_ok_and(|v| v == "1")
+}
+
+/// DSX_ADAPT_SELECT=0 (read once): `adapt_step` sorts every eligible candidate and every resident by score, as it did before it kept only the few
+/// it can use (the A/B baseline). Default: `keep_best`.
+fn adapt_select() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DSX_ADAPT_SELECT").map_or(true, |v| v != "0"))
+}
+
+/// The `k` best of a stream, kept in `v` best first (`by`: `Less` = ranks before): `x` goes after every kept element that ranks before it or ties
+/// with it, then the worst past `k` drops. O(1) for an element that does not make it, O(k) for one that does; `v` ends as the first `k` of a
+/// stable sort of the stream.
+fn keep_best<T>(v: &mut Vec<T>, k: usize, x: T, by: impl Fn(&T, &T) -> std::cmp::Ordering) {
+    if k == 0 || (v.len() == k && by(&x, &v[k - 1]) != std::cmp::Ordering::Less) {
+        return;
+    }
+    let at = v.partition_point(|y| by(y, &x) != std::cmp::Ordering::Greater);
+    v.insert(at, x);
+    v.truncate(k);
+}
+
+#[cfg(test)]
+mod keep_best_tests {
+    use super::keep_best;
+
+    #[test]
+    fn keeps_the_first_k_of_a_stable_sort() {
+        let mut s = 7u64;
+        for k in [1usize, 3, 8, 32] {
+            for n in [0usize, 1, 5, 40, 500] {
+                let xs: Vec<(u32, usize)> = (0..n)
+                    .map(|i| {
+                        s ^= s << 13;
+                        s ^= s >> 7;
+                        s ^= s << 17;
+                        ((s % 9) as u32, i)
+                    })
+                    .collect();
+                let mut got = vec![];
+                for &x in &xs {
+                    keep_best(&mut got, k, x, |a, b| b.0.cmp(&a.0));
+                }
+                let mut want = xs.clone();
+                want.sort_by(|a, b| b.0.cmp(&a.0));
+                want.truncate(k);
+                assert_eq!(got, want, "k {k} n {n}");
+            }
+        }
+        let mut none: Vec<i32> = vec![];
+        keep_best(&mut none, 0, 1, |a, b| a.cmp(b));
+        assert!(none.is_empty());
+    }
 }
 
 /// What a batched decode step (batch.rs) hands `moe_fast_rows` so DSX_DEFER can add each row's deferred CPU experts to

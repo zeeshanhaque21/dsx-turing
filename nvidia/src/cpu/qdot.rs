@@ -120,6 +120,17 @@ const _: () = assert!(std::mem::size_of::<Iq1Blk>() == 128);
 ///   10..74  qs, two halves of 32 bytes: byte m of half h holds in bits 2k..2k+1 (k = 0..3) the code of weight
 ///           128 h + 32 k + m, that is of sub-block 4 h + k: 0, 1, 2 for g = -1, 0, 1 (3 is never written)
 /// The activations stay in natural order: sub-block ib = 4 h + k is bit-plane k of half h, `(qs >> 2k) & 3` in one ymm.
+///
+/// Byte budget of the 74 (audited for Wave 9A; the kernel streams it at ~48 of 55 GB/s of DDR4 and reads a row once per up to `MAX_T` = 8 tokens
+/// (`dot_rows_impl` runs `rows_iq1_s_r2::<T>` on each chunk of the tokens that picked the expert), so the weight bytes are the cost, not the token count):
+///   d 2 B (needed) + meta 8 B (4 bits of information each, 32 bits in all: 4 B are the zero low nibbles) + qs 64 B (2 bits a weight for 3 codes: 1.585
+///   bits of information, the 4th code and 13 B of the 64 carry nothing). The most a lossless repack can drop without a codebook is the 4 B of meta
+///   (nibble-packed pairs): 70 B, -5.4 percent of the DRAM bytes, i.e. at most ~0.5 ms of the ~9 ms CPU wait of a divergent B = 8 step (1 percent of the
+///   52.6 ms step). Not done: each plane's `lut[k & 1].add(meta)` offset is a loaded byte today (movzx, 1 uop); from nibbles it is a shift + and + shift
+///   (3 uops x 8 planes, ~24 more of ~90 uops a block at T = 1: an estimate from the instruction count, not a measurement), which would cut a
+///   core's streaming rate by about a quarter and so lose the byte win wherever too few worker cores stream to saturate DRAM. Measure the per-core GB/s
+///   of `rows_iq1_s_r2::<1>` against the thread count in `cpubench` before any format change. 68 B would need `d` or a scale to shrink (not lossless); the
+///   codebook-free minimum is ~57 B (1.585 bits a weight) with a decode no `vpshufb` does.
 pub const IQ1S_R2_BLOCK: usize = 74;
 
 /// Bytes of one row of `cols` weights in the R2 format.

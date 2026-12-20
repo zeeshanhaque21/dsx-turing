@@ -1698,6 +1698,8 @@ extern "C" __global__ void swiglu_s(const float *g, const float *u, float *h, in
 #include "turing_custom.cuh"
 // batched B <= 32 decode kernels (gpumodel/batch.rs): per-stream attention launches in one, the MoE experts in one pass
 #include "batch32_kernels.cuh"
+// the batched step's next token on the device: argmax or one categorical draw a stream (gpumodel/batch.rs)
+#include "sample.cuh"
 
 // ---------------------------------------------------------------- cross-device expert handoff (mapped host memory)
 // xch layout (bytes): route_flag @0, cpu_flag @64, gpu1_flag @128, ntok @192, sel[32][8] i32 @1024, wts[32][8] f32 @2048,
