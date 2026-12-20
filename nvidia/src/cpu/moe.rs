@@ -22,6 +22,32 @@ const RU: usize = 64; // gate/up rows per work unit (4 units per 256-block of h)
 // were 80 units, which 18 workers share in 5 rounds, the last with 8 of them busy (an 11% tail); 160 units are 9 rounds,
 // the last 16 of 18 busy (1.2%). Smaller units cost only a `dot_rows_sel` call and one atomic each.
 const RD: usize = 32;
+/// the smallest units the default (`DSX_CPU_W10=0` turns it off) cuts to (gate/up rows, down rows); both keep the kernels' 2-row blocks whole
+const RU_MIN: usize = 16;
+const RD_MIN: usize = 8;
+/// units per worker a phase is cut to by default (`DSX_CPU_UNIT_ROUNDS` overrides, `DSX_CPU_W10=0` keeps the fixed units)
+const UNIT_ROUNDS: usize = 8;
+
+/// Gate/up rows and down rows per work unit for a call of `ne` experts on `threads` workers (default on, `DSX_CPU_W10=0` keeps `RU` / `RD`).
+///
+/// Workers take units from a shared counter, so a phase lasts `ceil(units / threads)` unit-times and the workers idle for
+/// the rounding: with `RD` = 32 and dim 5120 the down phase is 160 units, 4.44 rounds on 36 workers (5 unit-times, 11% of
+/// the phase idle; the comment on `RD` works out the same 11% for 80 units on 18). Each phase's units are halved (down to
+/// `RU_MIN` / `RD_MIN`) until it has `rounds` units per worker, which leaves at most `1 / (rounds + 1)` of it idle. Where
+/// `RU` / `RD` already do (18 workers, dim 5120, 6 experts) the sizes are unchanged. A row's dot does not depend on which
+/// unit holds it, and the down phase adds the experts to `out` in the same order, so every size gives the same bits.
+fn unit_rows(ne: usize, inter: usize, dim: usize, threads: usize, rounds: usize) -> (usize, usize) {
+    let want = rounds.saturating_mul(threads);
+    let mut ru = RU;
+    while ru > RU_MIN && ne * (inter / ru) < want {
+        ru /= 2;
+    }
+    let mut rd = RD;
+    while rd > RD_MIN && dim / rd < want {
+        rd /= 2;
+    }
+    (ru, rd)
+}
 
 /// One expert's weights: gate/up [inter][dim] in `gu`, down [dim][inter] in `dn`, rows contiguous.
 #[derive(Clone, Copy)]
@@ -86,6 +112,8 @@ pub struct CpuMoe {
     /// per expert of the current call: the 2-bit shadows of its gate, up and down matrices (`iq1s_shadow`), None where the
     /// matrix has none and `dot_rows_sel` reads the weights as given
     sh: Vec<[Option<&'static [u8]>; 3]>,
+    /// units per worker each phase of `forward` is cut to (`unit_rows`; default on, `DSX_CPU_W10=0` sets 0); 0 keeps the fixed `RU` / `RD`
+    pub w10_rounds: usize,
 }
 
 /// forward_t16's work schedule (bit-exact outputs whichever it is): each expert's last gate / up columns as a guided
@@ -182,6 +210,9 @@ struct Job<'a> {
     out: *mut f32,
     rot: bool,
     sh: &'a [[Option<&'static [u8]>; 3]],
+    /// gate/up rows and down rows per work unit (`unit_rows`)
+    ru: usize,
+    rd: usize,
 }
 unsafe impl Sync for Job<'_> {}
 
@@ -200,6 +231,15 @@ fn dot_rows_or_r2(ty: GType, raw: &[u8], r2: Option<&[u8]>, r0: usize, nr: usize
 
 impl CpuMoe {
     pub fn new(pool: Pool) -> CpuMoe {
+        let w10_rounds = if std::env::var("DSX_CPU_W10").map_or(true, |v| v != "0") {
+            std::env::var("DSX_CPU_UNIT_ROUNDS").ok().and_then(|v| v.trim().parse().ok()).filter(|&r| r > 0).unwrap_or(UNIT_ROUNDS)
+        } else {
+            0
+        };
+        if w10_rounds > 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("cpu moe: DSX_CPU_W10 (default on; =0 keeps the fixed units), each phase cut to {w10_rounds} work units per worker (or the smallest unit)"));
+        }
         CpuMoe {
             pool,
             xa: QAct::default(),
@@ -212,6 +252,7 @@ impl CpuMoe {
             t16: T16Scratch::default(),
             t16_sched: T16Sched::from_env(),
             sh: vec![],
+            w10_rounds,
         }
     }
 
@@ -256,6 +297,7 @@ impl CpuMoe {
         for n in &self.next {
             n.0.store(0, Relaxed);
         }
+        let (ru, rd) = if self.w10_rounds > 0 { unit_rows(ne, inter, dim, self.pool.threads(), self.w10_rounds) } else { (RU, RD) };
         let job = Job {
             ex,
             dim,
@@ -274,6 +316,8 @@ impl CpuMoe {
             out: out.as_mut_ptr(),
             rot: self.rot,
             sh: &self.sh,
+            ru,
+            rd,
         };
         self.pool.run(&|c: &Ctx| job.work(c));
     }
@@ -470,8 +514,8 @@ impl CpuMoe {
 
 impl Job<'_> {
     fn work(&self, c: &Ctx) {
-        let (dim, inter) = (self.dim, self.inter);
-        let upe = inter / RU; // units per expert
+        let (dim, inter, ru, rd) = (self.dim, self.inter, self.ru, self.rd);
+        let upe = inter / ru; // units per expert
         let ne = self.ex.len();
         let mut g = [0f32; MAX_TOKENS * RU];
         let mut u = [0f32; MAX_TOKENS * RU];
@@ -496,25 +540,25 @@ impl Job<'_> {
             if i >= ne * upe {
                 break;
             }
-            let (e, r0) = (i / upe, i % upe * RU);
+            let (e, r0) = (i / upe, i % upe * ru);
             let (ex, tk) = (&self.ex[e], &self.toks[e]);
             if tk.is_empty() {
                 continue;
             }
             let rb = ex.gu.row_bytes(dim);
-            let rows = r0 * rb..(r0 + RU) * rb;
+            let rows = r0 * rb..(r0 + ru) * rb;
             let sh = &self.sh[e];
-            dot_rows_or_r2(ex.gu, &ex.gate[rows.clone()], sh[0], r0, RU, dim, xa, tk, &mut g, RU);
-            dot_rows_or_r2(ex.gu, &ex.up[rows], sh[1], r0, RU, dim, xa, tk, &mut u, RU);
+            dot_rows_or_r2(ex.gu, &ex.gate[rows.clone()], sh[0], r0, ru, dim, xa, tk, &mut g, ru);
+            dot_rows_or_r2(ex.gu, &ex.up[rows], sh[1], r0, ru, dim, xa, tk, &mut u, ru);
             let h = self.h[e];
             for (j, &tok) in tk.iter().enumerate() {
                 let wt = self.w[e * self.t + tok];
-                for k in 0..RU {
-                    unsafe { *h.add(j * inter + r0 + k) = swiglu(g[j * RU + k], u[j * RU + k], wt) };
+                for k in 0..ru {
+                    unsafe { *h.add(j * inter + r0 + k) = swiglu(g[j * ru + k], u[j * ru + k], wt) };
                 }
             }
             let b = r0 / QK;
-            if self.cnt[e * (inter / QK) + b].fetch_add(1, AcqRel) as usize == QK / RU - 1 {
+            if self.cnt[e * (inter / QK) + b].fetch_add(1, AcqRel) as usize == QK / ru - 1 {
                 for j in 0..tk.len() {
                     unsafe {
                         let hb = std::slice::from_raw_parts_mut(h.add(j * inter + b * QK), QK);
@@ -531,10 +575,10 @@ impl Job<'_> {
         let y = &mut g;
         loop {
             let i = self.next[1].0.fetch_add(1, Relaxed);
-            if i >= dim / RD {
+            if i >= dim / rd {
                 break;
             }
-            let r0 = i * RD;
+            let r0 = i * rd;
             for (e, ex) in self.ex.iter().enumerate() {
                 let tk = &self.toks[e];
                 if tk.is_empty() {
@@ -542,10 +586,10 @@ impl Job<'_> {
                 }
                 let rb = ex.dn.row_bytes(inter);
                 let all: [usize; MAX_TOKENS] = std::array::from_fn(|j| j);
-                dot_rows_or_r2(ex.dn, &ex.down[r0 * rb..(r0 + RD) * rb], self.sh[e][2], r0, RD, inter, &ha[e], &all[..tk.len()], y, RD);
+                dot_rows_or_r2(ex.dn, &ex.down[r0 * rb..(r0 + rd) * rb], self.sh[e][2], r0, rd, inter, &ha[e], &all[..tk.len()], y, rd);
                 for (j, &tok) in tk.iter().enumerate() {
-                    for k in 0..RD {
-                        unsafe { *self.out.add(tok * dim + r0 + k) += y[j * RD + k] };
+                    for k in 0..rd {
+                        unsafe { *self.out.add(tok * dim + r0 + k) += y[j * rd + k] };
                     }
                 }
             }
@@ -835,6 +879,49 @@ mod tests {
         }
     }
 
+    /// `unit_rows`: the fixed `RU` / `RD` where a phase already has `rounds` units per worker (18 workers, 6 experts, dim 5120:
+    /// what runs today), halved on 36 workers, never below the floors, and always a size the call's shapes divide into.
+    #[test]
+    fn unit_rows_cuts_each_phase_to_the_rounds_asked() {
+        assert_eq!(unit_rows(6, 2304, 5120, 18, 8), (RU, RD));
+        assert_eq!(unit_rows(6, 2304, 5120, 36, 8), (32, 16));
+        assert_eq!(unit_rows(1, 2304, 5120, 36, 8), (RU_MIN, 16));
+        assert_eq!(unit_rows(1, 2304, 5120, 6, 8), (32, RD));
+        assert_eq!(unit_rows(12, 768, 5120, 1, 8), (RU, RD));
+        assert_eq!(unit_rows(1, 256, 256, 64, 64), (RU_MIN, RD_MIN));
+        for (ne, inter, dim, th, rounds) in [(1, 768, 5120, 6, 32), (12, 768, 5120, 6, 64), (6, 2304, 5120, 40, 8), (3, 1024, 2048, 17, 5)] {
+            let (ru, rd) = unit_rows(ne, inter, dim, th, rounds);
+            assert!(ru % 2 == 0 && QK % ru == 0 && inter % ru == 0 && (RU_MIN..=RU).contains(&ru), "{ru} gate/up rows for inter {inter}");
+            assert!(rd % 2 == 0 && dim % rd == 0 && (RD_MIN..=RD).contains(&rd), "{rd} down rows for dim {dim}");
+        }
+    }
+
+    /// `DSX_CPU_W10`'s finer work units change no bit: one call with the fixed units against the same call with each phase cut to
+    /// 32 and to 64 units per worker (32 / 16 and 16 / 8 rows on 6 workers), over every expert type, sparse routing and
+    /// token counts either side of the tile of 8.
+    #[test]
+    fn w10_units_are_bit_identical_to_the_fixed_ones() {
+        let mut rng = Rng(0x10b);
+        let exs = experts(&mut rng);
+        let ew: Vec<ExpertW> = exs.iter().map(|e| e.w()).collect();
+        let mut moe = CpuMoe::new(Pool::new(&[0, 1, 2, 3, 4, 5], Duration::from_millis(1)));
+        for t in [1usize, 3, 9, MAX_TOKENS] {
+            let x: Vec<f32> = (0..t * DIM).map(|_| rng.normal()).collect();
+            let w: Vec<f32> = (0..ew.len() * t).map(|i| if i % 3 == 1 { 0.0 } else { 0.1 + rng.f32() }).collect();
+            let mut run = |rounds: usize| {
+                moe.w10_rounds = rounds;
+                let mut out = vec![0.5f32; t * DIM];
+                moe.forward(&ew, DIM, &x, t, &w, &mut out);
+                out
+            };
+            let want = run(0);
+            for rounds in [32usize, 64] {
+                let got = run(rounds);
+                assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "t {t}, {rounds} units per worker: output differs from the fixed units");
+            }
+        }
+    }
+
     /// The 2-bit shadow of IQ1_S matrices (`iq1s_shadow`) changes no bit: experts the shadow was built from against copies of
     /// the same bytes it does not know, through the pool, for token counts 1..32 (tiles beyond 8), sparse routing, and a call
     /// that mixes experts with gate+up shadowed, only down shadowed, all three, one IQ1_S expert left out of the shadow, and
@@ -867,6 +954,14 @@ mod tests {
             moe.forward(&shadowed, DIM, &x, t, &w, &mut b);
             for i in 0..a.len() {
                 assert_eq!(a[i].to_bits(), b[i].to_bits(), "t {t} i {i}: {} vs {}", a[i], b[i]);
+            }
+            // DSX_CPU_W10's finer units on the shadowed experts (the r2 kernel's slices): the same bits again
+            moe.w10_rounds = 64;
+            let mut c = vec![0f32; t * DIM];
+            moe.forward(&shadowed, DIM, &x, t, &w, &mut c);
+            moe.w10_rounds = 0;
+            for i in 0..a.len() {
+                assert_eq!(a[i].to_bits(), c[i].to_bits(), "t {t} i {i}, W10 units: {} vs {}", a[i], c[i]);
             }
         }
     }
