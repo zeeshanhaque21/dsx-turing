@@ -501,6 +501,7 @@ pub const KERNELS: &[&str] = &[
     "hc_add_post_rows", "argmax_f32",
     "q6k_act_f16_75", "q6k_gemm_hmma75_m16_r64", "q6k_gemm_hmma75_m16_r32", "q6k_gemm_hmma75_m16_r16", "q6k_gemm_hmma75_m32_r64", "q6k_gemm_hmma75_m32_r32", "q6k_gemm_hmma75_m32_r16",
     "q6k_gemm_hmma75_m8_r32", "q6k_gemm_hmma75_m8_r16",
+    "q6k_gemm_hmma75_m8_r16_pair", "q6k_gemm_hmma75_m8_r16_swiglu", "q6k_gemm_hmma75_m8_r32_k512", "q6k_gemm_hmma75_m8_r16_k512",
     "kv_norm_rope_store_batch", "sparse_attn_tile75_batch", "sparse_attn_merge_rf_batch", "hc_pre_norm_rows",
     "sample_f32_batch",
     "hc_part_fin", "hc_pre_norm_act_rows", "rms_act_f16", "round_act_f16", "swiglu_act_f16", "combine_post_rows",
@@ -548,6 +549,44 @@ pub fn q6k_auto_bn(rows: usize, t: usize) -> usize {
 pub fn q6k_b8_opt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !matches!(std::env::var("DSX_Q6K_B8_OPT").as_deref(), Ok("0" | "off" | "false")))
+}
+
+/// DSX_Q6K_PAIR: on unless "0" / "off" / "false". Two fused Q6 GEMMs over one x of a batched step (q_a + kv, the shared expert's gate + up) run as ONE launch of
+/// `q6k_gemm_hmma75_m8_r16_pair` (every row has the bits of the two separate launches) over one f16 copy of x: kv's 32 blocks no longer leave 36 of 68 SMs idle, and a
+/// launch, a conversion and a tail go. 0 is the A/B baseline.
+fn q6k_pair() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("DSX_Q6K_PAIR").as_deref(), Ok("0" | "off" | "false")))
+}
+
+/// DSX_Q6K_SWIGLU: on unless "0" / "off" / "false", and only with DSX_Q6K_PAIR on. The shared expert's gate + up + SwiGLU run as ONE launch (`q6k_gemm_hmma75_m8_r16_swiglu`: both rows
+/// tiles against one x tile, h written from the accumulators) instead of the pair kernel and the `swiglu` launch; the h rows are the same bits either way. 0 is the A/B baseline of the fusion.
+fn q6k_swiglu() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("DSX_Q6K_SWIGLU").as_deref(), Ok("0" | "off" | "false")))
+}
+
+/// DSX_Q6K_HEAD_OPT: 0 (unset) = off, 1 = the head (`Q6K_HEAD_ROWS` rows or more) runs `q6k_gemm_hmma75_m8_r32_k512`, 2 = `q6k_gemm_hmma75_m8_r16_k512`: two 256-weight chunks per pass
+/// (twice the contiguous bytes per row and pass, half the barriers). 1 gives every row the bits of the default m8_r32; 2 the bits of m8_r16 (4 K-split partials instead of 2, so
+/// the logits move by ~1e-7 relative). Off until the hardware A/B of test_q6k_b8_suite_pair_swiglu_head shows it ahead.
+fn q6k_head_opt() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DSX_Q6K_HEAD_OPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// rows from which DSX_Q6K_HEAD_OPT applies: the LM head (129280 rows in Maya); no other dense Q6 matrix has more than 32768
+pub const Q6K_HEAD_ROWS: usize = 65536;
+
+/// the k512 kernel and its rows per block that DSX_Q6K_HEAD_OPT (`head_opt`) puts in place of the m8 kernel `kn` for a matrix of `rows` rows and `k` columns; None keeps `kn`
+pub fn q6k_head_kernel(kn: &str, rows: usize, k: usize, head_opt: u8) -> Option<(&'static str, usize)> {
+    if rows < Q6K_HEAD_ROWS || k % 512 != 0 || !kn.starts_with("q6k_gemm_hmma75_m8_") {
+        return None;
+    }
+    match head_opt {
+        1 => Some(("q6k_gemm_hmma75_m8_r32_k512", 32)),
+        2 => Some(("q6k_gemm_hmma75_m8_r16_k512", 16)),
+        _ => None,
+    }
 }
 
 /// The fused Q6 GEMM kernel for `t` rows of x and `bn` rows per block (16 / 32 / 64). `b8_opt`: `q6k_b8_opt()`; the m8 kernels exist for r32 and r16 only, so a forced r64 keeps m16.
@@ -642,7 +681,8 @@ impl<'m> GpuModel<'m> {
             g.bind();
             let _ = g.set_smem_carveout(k["sparse_attn_tile75"], 100);
             // 3 blocks of up to 19.5 KB static smem per SM need the 64 KB carve-out (ptxas: 0 spills at 72..140 registers)
-            for n in ["q6k_gemm_hmma75_m16_r64", "q6k_gemm_hmma75_m16_r32", "q6k_gemm_hmma75_m16_r16", "q6k_gemm_hmma75_m32_r64", "q6k_gemm_hmma75_m32_r32", "q6k_gemm_hmma75_m32_r16", "q6k_gemm_hmma75_m8_r32", "q6k_gemm_hmma75_m8_r16"] {
+            for n in ["q6k_gemm_hmma75_m16_r64", "q6k_gemm_hmma75_m16_r32", "q6k_gemm_hmma75_m16_r16", "q6k_gemm_hmma75_m32_r64", "q6k_gemm_hmma75_m32_r32", "q6k_gemm_hmma75_m32_r16", "q6k_gemm_hmma75_m8_r32", "q6k_gemm_hmma75_m8_r16",
+                "q6k_gemm_hmma75_m8_r16_pair", "q6k_gemm_hmma75_m8_r16_swiglu", "q6k_gemm_hmma75_m8_r32_k512", "q6k_gemm_hmma75_m8_r16_k512"] {
                 let _ = g.set_smem_carveout(k[n], 100);
             }
             let _ = g.set_smem_carveout(k["sparse_attn_tile75_batch"], 100);
@@ -1708,23 +1748,29 @@ impl<'m> GpuModel<'m> {
                 // a batched step with DSX_WAVE10_FUSE: gate and up read one x, so its f16 copy is made once (the ffn pre-norm launch made it: `x_act`, unless the
                 // router's GEMV may have used `actq` since), and swiglu's output feeds the down GEMM's own f16 copy in the same launch (`swiglu_act_f16`)
                 let fused10 = fuse_rows && lora.is_none();
-                if fused10 {
-                    let x_act = rows.and_then(|r| r.x_act).filter(|_| !self.gemv_uses_actq(&l.gate_w));
-                    let g_act = self.gemv_t_b_act(&l.sh_gate, x, g_ptr, t, x_act)?;
-                    self.gemv_t_b_act(&l.sh_up, x, u_ptr, t, g_act)?;
+                let x_act = rows.and_then(|r| r.x_act).filter(|_| fused10 && !self.gemv_uses_actq(&l.gate_w));
+                // DSX_Q6K_PAIR / DSX_Q6K_SWIGLU: gate and up as one launch (and swiglu in it), taking `x_act`'s f16 copy when there is one
+                let paired = if lora.is_some() { None } else { self.gemv_q6k_gate_up(&l.sh_gate, &l.sh_up, &l.sh_down, x, [g_ptr, u_ptr, hm], t, rows.is_some(), c.swiglu_limit, x_act, fused10)? };
+                if let Some(act) = paired {
+                    hm_act = act;
                 } else {
-                    self.gemv_t_step(&l.sh_gate, x, g_ptr, t, rows.is_some())?;
-                    self.gemv_t_step(&l.sh_up, x, u_ptr, t, rows.is_some())?;
-                    if let Some(lo) = &lora {
-                        self.lora_add(&lo.w1, x, d, false, g_ptr, inter, t, looped::Z_W1, lo.scale)?;
-                        self.lora_add(&lo.w3, x, d, false, u_ptr, inter, t, looped::Z_W3, lo.scale)?;
+                    if fused10 {
+                        let g_act = self.gemv_t_b_act(&l.sh_gate, x, g_ptr, t, x_act)?;
+                        self.gemv_t_b_act(&l.sh_up, x, u_ptr, t, g_act)?;
+                    } else {
+                        self.gemv_t_step(&l.sh_gate, x, g_ptr, t, rows.is_some())?;
+                        self.gemv_t_step(&l.sh_up, x, u_ptr, t, rows.is_some())?;
+                        if let Some(lo) = &lora {
+                            self.lora_add(&lo.w1, x, d, false, g_ptr, inter, t, looped::Z_W1, lo.scale)?;
+                            self.lora_add(&lo.w3, x, d, false, u_ptr, inter, t, looped::Z_W3, lo.scale)?;
+                        }
                     }
-                }
-                if fused10 && self.q6k_fusable(&l.sh_down, t) && l.sh_down.cols == inter && inter % 8 == 0 {
-                    self.g.launch(self.k["swiglu_act_f16"], (t as u32, 1, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(hm), Arg::P(self.actq.ptr), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
-                    hm_act = Some((hm, inter, t));
-                } else {
-                    self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
+                    if fused10 && self.q6k_fusable(&l.sh_down, t) && l.sh_down.cols == inter && inter % 8 == 0 {
+                        self.g.launch(self.k["swiglu_act_f16"], (t as u32, 1, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(hm), Arg::P(self.actq.ptr), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
+                        hm_act = Some((hm, inter, t));
+                    } else {
+                        self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
+                    }
                 }
             }
             if hm_act.is_some() {
@@ -2456,7 +2502,10 @@ impl<'m> GpuModel<'m> {
         // rows per block: one x slice per block (rpg % bn == 0, or a single group), and enough blocks to fill the SMs
         let auto = q6k_auto_bn(rows, t);
         let bn = [self.q6k_bn.unwrap_or(auto), 32, 16].into_iter().find(|&b| rpg >= rows || rpg % b == 0)?;
-        Some((bn, q6k_kernel_name(t, bn, q6k_b8_opt())))
+        // DSX_Q6K_HEAD_OPT: the LM head (65536 rows or more) may run its k512 kernel, with its own rows per block
+        let kn = q6k_kernel_name(t, bn, q6k_b8_opt());
+        let (kn, bn) = q6k_head_kernel(kn, rows, k, q6k_head_opt()).unwrap_or((kn, bn));
+        Some((bn, kn))
     }
 
     /// Whether `gemv_t_b_act(w, x, .., t, _)` runs the fused Q6 GEMM, so that `actq` holding x's f16 rows (made by another kernel, `ActRows`) is used and not redone.
@@ -2489,6 +2538,95 @@ impl<'m> GpuModel<'m> {
             ],
         )?;
         Ok(true)
+    }
+
+    /// what the pair kernels need of two matrices `w0`, `w1` read over one x of `t` rows: both fused-Q6 Q6 planes of one width, `q6k_auto_bn` 16 (the rows of the pair kernel are those
+    /// of `q6k_gemm_hmma75_m8_r16`, so a forced DSX_Q6K_HMMA_BN or the m16 kernels keep the two launches), up to 8 rows of x, and the f16 copy of x fits `actq`
+    fn q6k_pair_ok(&self, w0: &DMat, w1: &DMat, t: usize) -> bool {
+        let k = w0.cols;
+        q6k_pair()
+            && q6k_b8_opt()
+            && self.q6k_bn.is_none()
+            && t > 0
+            && (self.q6k_min_m..=8).contains(&t)
+            && k % 256 == 0
+            && t * (2 * k + 4) <= self.actq.bytes
+            && [w0, w1].iter().all(|w| w.q6.is_some() && w.ty != GType::Q5K && w.cols == k && w.rows > 0 && q6k_auto_bn(w.rows, t) == 16)
+    }
+
+    /// y0 = w0 x and y1 = w1 x for the `t` rows of a batched decode step (rows [t][w0.cols] f32 at `x`), the two fused Q6 GEMMs of `gemv_q6k_hmma` as ONE launch of
+    /// `q6k_gemm_hmma75_m8_r16_pair` over one f16 copy of x (q_a + kv). Every row has the bits the two separate launches write. Returns false, having launched nothing, when
+    /// it does not apply (`q6k_pair_ok`): the caller runs the two GEMMs. `act`: x's f16 rows when `actq` already holds them (`ActRows`): the conversion is not launched again.
+    fn gemv_q6k_pair(&self, w0: &DMat, w1: &DMat, x: u64, y0: u64, y1: u64, t: usize, act: ActRows) -> Result<bool> {
+        if !self.q6k_pair_ok(w0, w1, t) {
+            return Ok(false);
+        }
+        let k = w0.cols;
+        let x16 = self.actq.ptr; // [t][k] f16 rows, then the t f32 inverse scales
+        if act != Some((x, k, t)) {
+            self.g.launch(self.k["q6k_act_f16_75"], (t as u32, 1, 1), 256, 0, &[Arg::P(x), Arg::P(x16), Arg::I(k as i32)])?;
+        }
+        let ([lo0, hi0, sc0, d0], [lo1, hi1, sc1, d1]) = (w0.planes(0).0, w1.planes(0).0);
+        self.g.launch(
+            self.k["q6k_gemm_hmma75_m8_r16_pair"],
+            ((w0.rows.div_ceil(16) + w1.rows.div_ceil(16)) as u32, 1, 1),
+            128,
+            0,
+            &[
+                Arg::P(lo0), Arg::P(hi0), Arg::P(sc0), Arg::P(d0), Arg::P(y0), Arg::I(w0.rows as i32),
+                Arg::P(lo1), Arg::P(hi1), Arg::P(sc1), Arg::P(d1), Arg::P(y1), Arg::I(w1.rows as i32),
+                Arg::P(x16), Arg::P(x16 + (t * k * 2) as u64), Arg::I(k as i32), Arg::I(t as i32), Arg::I(k as i32),
+            ],
+        )?;
+        if self.verify_t > 0 {
+            VERIFY_Q6K[0].fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(true)
+    }
+
+    /// the shared expert's gate and up (`gate`, `up`: one shape) of the `t` rows of x in a batched decode step or a verify pass that runs the fused Q6 GEMM: h[t][inter] =
+    /// swiglu(gate x, up x) (weight 1, clamp `lim`), as `gemv_q6k_pair` into `g` / `u` and then `swiglu_act_f16` (`fused10`, with `down`'s own f16 copy of h made in the same
+    /// launch) or `swiglu`, or (DSX_Q6K_SWIGLU) as the one launch `q6k_gemm_hmma75_m8_r16_swiglu`, which writes h from the accumulators and leaves `g` / `u` alone
+    /// (`down` then converts h itself). `act`: x's f16 rows when `actq` already holds them (the ffn pre-norm launch of DSX_WAVE10_FUSE made them). The gate / up values are those
+    /// of the separate GEMMs bit for bit and h is the arithmetic of `swiglu` (bit for bit in the host emulation; the GPU test allows one bf16 step and prints how many h differ).
+    /// `gu` = [g, u, h]. Returns None, having launched nothing, when it does not apply: the caller runs them. Some(rows) when it did: the rows of h whose f16 copy `actq` holds.
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_q6k_gate_up(&self, gate: &DMat, up: &DMat, down: &DMat, x: u64, gu: [u64; 3], t: usize, batched: bool, lim: f32, act: ActRows, fused10: bool) -> Result<Option<ActRows>> {
+        let [g, u, h] = gu;
+        if !(batched || self.verify_hmma()) || gate.rows != up.rows || !self.q6k_pair_ok(gate, up, t) {
+            return Ok(None);
+        }
+        let (k, inter) = (gate.cols, gate.rows);
+        if !q6k_swiglu() {
+            if !self.gemv_q6k_pair(gate, up, x, g, u, t, act)? {
+                return Ok(None);
+            }
+            if fused10 && self.q6k_fusable(down, t) && down.cols == inter && inter % 8 == 0 {
+                self.g.launch(self.k["swiglu_act_f16"], (t as u32, 1, 1), 256, 0, &[Arg::P(g), Arg::P(u), Arg::I(inter as i32), Arg::P(h), Arg::P(self.actq.ptr), Arg::I(inter as i32), Arg::F(lim)])?;
+                return Ok(Some(Some((h, inter, t))));
+            }
+            self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g), Arg::P(u), Arg::I(inter as i32), Arg::P(0), Arg::P(h), Arg::I(inter as i32), Arg::F(lim)])?;
+            return Ok(Some(None));
+        }
+        let x16 = self.actq.ptr;
+        if act != Some((x, k, t)) {
+            self.g.launch(self.k["q6k_act_f16_75"], (t as u32, 1, 1), 256, 0, &[Arg::P(x), Arg::P(x16), Arg::I(k as i32)])?;
+        }
+        let ([lo0, hi0, sc0, d0], [lo1, hi1, sc1, d1]) = (gate.planes(0).0, up.planes(0).0);
+        self.g.launch(
+            self.k["q6k_gemm_hmma75_m8_r16_swiglu"],
+            (inter.div_ceil(16) as u32, 1, 1),
+            128,
+            0,
+            &[
+                Arg::P(lo0), Arg::P(hi0), Arg::P(sc0), Arg::P(d0), Arg::P(lo1), Arg::P(hi1), Arg::P(sc1), Arg::P(d1),
+                Arg::P(x16), Arg::P(x16 + (t * k * 2) as u64), Arg::P(h), Arg::I(inter as i32), Arg::I(k as i32), Arg::I(t as i32), Arg::I(k as i32), Arg::F(lim),
+            ],
+        )?;
+        if self.verify_t > 0 {
+            VERIFY_Q6K[0].fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(Some(None))
     }
 
     /// seconds the CPU expert worker has spent computing (0 without a worker)
@@ -4550,6 +4688,17 @@ mod verify_q6k_tests {
                 assert_eq!(q6k_auto_bn(rows, t), bn, "{rows} rows, {t} rows of x");
             }
         }
+    }
+
+    /// DSX_Q6K_HEAD_OPT replaces only the m8 kernel of a head-sized matrix (65536 rows or more) whose k is a multiple of 512, by the k512 kernel and rows per block the option names
+    #[test]
+    fn q6k_head_kernel_picks() {
+        assert_eq!(q6k_head_kernel("q6k_gemm_hmma75_m8_r32", 129280, 5120, 1), Some(("q6k_gemm_hmma75_m8_r32_k512", 32)));
+        assert_eq!(q6k_head_kernel("q6k_gemm_hmma75_m8_r32", 129280, 5120, 2), Some(("q6k_gemm_hmma75_m8_r16_k512", 16)));
+        assert_eq!(q6k_head_kernel("q6k_gemm_hmma75_m8_r32", 129280, 5120, 0), None, "off");
+        assert_eq!(q6k_head_kernel("q6k_gemm_hmma75_m8_r32", 32768, 5120, 1), None, "q_b is not the head");
+        assert_eq!(q6k_head_kernel("q6k_gemm_hmma75_m8_r32", 129280, 2304, 1), None, "k % 512 != 0");
+        assert_eq!(q6k_head_kernel("q6k_gemm_hmma75_m16_r64", 129280, 5120, 1), None, "more than 8 rows of x keeps its kernel");
     }
 
     /// verify passes take the fused Q6 GEMM unless DSX_VERIFY_Q6K_HMMA says no; the scratch for MAXT rows of Maya's widest activation row fits `actq`

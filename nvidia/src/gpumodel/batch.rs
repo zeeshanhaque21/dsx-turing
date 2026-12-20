@@ -825,9 +825,12 @@ impl GpuModel<'_> {
             let mut qr_act: ActRows = None;
             {
                 let l = &self.layers[li];
-                let x_act = self.gemv_t_b_act(&l.q_a, scratch.x.ptr, scratch.qr.ptr, b, x_act0)?;
-                if fuse {
-                    self.gemv_t_b_act(&l.kv, scratch.x.ptr, scratch.kv.ptr, b, x_act)?;
+                // q_a and kv as one launch over one f16 copy of x (the pre-norm launch made it: `x_act0`; DSX_Q6K_PAIR=0, or a shape it does not take: the two GEMMs)
+                if !(fuse && self.gemv_q6k_pair(&l.q_a, &l.kv, scratch.x.ptr, scratch.qr.ptr, scratch.kv.ptr, b, x_act0)?) {
+                    let x_act = self.gemv_t_b_act(&l.q_a, scratch.x.ptr, scratch.qr.ptr, b, x_act0)?;
+                    if fuse {
+                        self.gemv_t_b_act(&l.kv, scratch.x.ptr, scratch.kv.ptr, b, x_act)?;
+                    }
                 }
                 // q_a_norm and the f16 copy of qr that q_b (and an indexer layer's idx_q_b) read: one launch when q_b is a fused Q6 GEMM (DSX_WAVE10_FUSE)
                 let qb_act = if fuse && wave10_fuse() && self.q6k_fusable(&l.q_b, b) && l.q_b.cols == c.q_lora && c.q_lora % 8 == 0 {
