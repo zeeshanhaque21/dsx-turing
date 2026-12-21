@@ -1002,6 +1002,205 @@ extern "C" __global__ void __launch_bounds__(32 * KS) moe_down_fast(const ExpSlo
 }
 #endif
 
+// ---------------------------------------------------------------- IQ1_S only: moe_gu_fast_iq1s / moe_down_fast_iq1s
+// iq1s2:begin
+// DSX_IQ1S_TILE_V2 (experts.rs picks these for a layer whose gate / up / down are all IQ1_S; the merged kernels above stay as they are).
+// The same tile (tile_iq1s, fill = false), so every output bit is the merged kernels'; what changes is the block. Registers and spills are ptxas
+// (nvcc 12.6, sm_75); the warps per SM are register / shared memory arithmetic (64K registers, 64 KB shared memory, 32 warps an SM), not profiler
+// output, and no speed is measured here:
+//   merged (2 warps, 16 rows):  moe_gu_fast 128 regs + 8 B spill, moe_down_fast 127 regs: the 8 KB table + 0.6..1 KB static shared memory of a block
+//                               cap an SM at 7 blocks = 14 warps, and a table fill is 8 KB of loads for 7.2 KB (down) of weights.
+//   these (RT x 2 warps):       moe_down_fast_iq1s 80 regs, moe_gu_fast_iq1s 96 regs, no spill; RT = 2: 6 blocks x 4 warps = 24 warps (down),
+//                               5 x 4 = 20 (gate / up), and one table fill for two tiles.
+// - IQ1_S only: the merged kernel's register file is the largest of the tiles of every format in it; the IQ1_S tile alone needs 80 for one
+//   matrix. Gate / up run as two passes over the x-blocks (gate, then up) instead of both at once (an earlier fused build of this kernel: 128 regs,
+//   and 96 regs with 84 B of spill when capped): the x-block loop is 506 + 512 SASS instructions against 982 (+3.7%), the x loads are issued twice
+//   (L1), the sums are the same sums in the same order.
+// - RT = blockDim.x / (32 KS) row tiles per block (experts.rs launches RT = 2, DSX_IQ1S_RT=1 for one), each tile its own KS warps; the tiles of a
+//   block share ONE fill of the 8 KB table and the block needs no shared memory but the table (+ 80 B in moe_down_fast_iq1s).
+// - The KS warps' partial sums go through the table's own bytes (dead once every warp left its x-block loop) behind a barrier. Sum order
+//   (warp 0 + warp 1 + ...) is ks_sum's, so the bits are too.
+// A warp of a tile past the last row tile still takes part in every barrier and does no work. Bounds: RT <= 2 (launch bounds 32 KS 2 threads),
+// and the partials of a block, RT (KS - 1) NM 128 words, fit the table's 2048 words for KS <= 5 (experts.rs runs these kernels only then).
+__device__ __forceinline__ void iq1s_fill_v2() {
+  constexpr int B = 16;  // loads in flight per thread: 2048 words in one round at 128 threads
+  const int nt = blockDim.x;
+  for (int i0 = 0; i0 < 2048; i0 += B * nt) {
+    unsigned v[B];
+#pragma unroll
+    for (int u = 0; u < B; u++) {
+      const int i = i0 + (int)threadIdx.x + u * nt;
+      v[u] = i < 2048 ? __ldg(iq1s_grid4 + i) : 0u;
+    }
+#pragma unroll
+    for (int u = 0; u < B; u++) {
+      const int i = i0 + (int)threadIdx.x + u * nt;
+      if (i < 2048) iq_tab[i] = v[u];
+    }
+  }
+}
+
+// ks_sum for RT tiles of KS warps (all threads call): sum of each tile's KS warps in warp 0 of the tile; returns true there.
+// The partials of the tile's warps 1.. sit in the (dead) table: [tile][KS - 1][NM * 4][32] floats, RT (KS - 1) NM * 512 B of its 8 KB (KS <= 5).
+template <int NM>
+__device__ __forceinline__ bool ks_sum_v2(float (&acc)[NM][4]) {
+  float *sh = (float *)iq_tab;
+  const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, tw = w / KS, kw = w % KS;
+  __syncthreads();  // every warp is out of its x-block loop: the table is dead
+  if (kw)
+#pragma unroll
+    for (int j = 0; j < NM * 4; j++) sh[((tw * (KS - 1) + kw - 1) * NM * 4 + j) * 32 + lane] = acc[j >> 2][j & 3];
+  __syncthreads();
+  if (kw) return false;
+#pragma unroll
+  for (int v = 0; v < KS - 1; v++)
+#pragma unroll
+    for (int j = 0; j < NM * 4; j++) acc[j >> 2][j & 3] += sh[((tw * (KS - 1) + v) * NM * 4 + j) * 32 + lane];
+  return true;
+}
+
+// moe_gu_fast_k for IQ1_S over RT tiles at once: grid (ceil(inter / (16 RT)), T * K), block 32 KS RT (RT <= 2). Epilogue as moe_gu_fast_k's.
+template <bool DP>
+__device__ __forceinline__ void moe_gu_fast_iq1s_k(const ExpSlot *tab, int layer, int E, const int *plan, const float *wts, int K,
+                                                   const uint8_t *store, const int8_t *xq, const float *xd, const short *xs,
+                                                   float *h, int inter, int dim, float lim) {
+  if ((int)blockIdx.y >= plan[0]) return;
+  const int *ent = plan + 1 + blockIdx.y * PLAN_W;
+  const int lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3, w = (int)threadIdx.x >> 5;
+  const int r0 = ((int)blockIdx.x * ((int)blockDim.x / (32 * KS)) + w / KS) * 16;
+  iq1s_fill_v2();
+  __syncthreads();
+  float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+  // gate, then up, each its own pass over the x-blocks (a smaller register file than both at once, the same sums); the slot and the
+  // token columns are read again after each pass (the barrier keeps the loads where they are) instead of living through it
+#pragma unroll
+  for (int j = 0; j < 2; j++) {
+    asm volatile("" ::: "memory");
+    if (r0 < inter) {
+      const ExpSlot s = tab[layer * E + ent[0]];
+      const uint8_t *mj[1] = {store + (j ? s.up : s.gate)};
+      const int j0 = ent[2 + 2 * q], j1 = ent[3 + 2 * q];
+      const Lane L{q, ent[2 + g] >= 0 ? g : -1, j0 >= 0 ? 2 * q : -1, j1 >= 0 ? 2 * q + 1 : -1, w % KS};
+      float a[1][4] = {{0.f, 0.f, 0.f, 0.f}};
+      tile_iq1s<1, DP>(mj, inter, dim, min(r0 + g, inter - 1), min(r0 + g + 8, inter - 1), XQ{xq, xd, xs}, L, a, false);
+#pragma unroll
+      for (int i = 0; i < 4; i++) acc[j][i] = a[0][i];
+    }
+  }
+  asm volatile("" ::: "memory");
+  if (ks_sum_v2<2>(acc)) {
+    const int j0 = ent[2 + 2 * q], j1 = ent[3 + 2 * q];
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      int r = r0 + g + (i >> 1) * 8, t = 2 * q + (i & 1), jt = (i & 1) ? j1 : j0;
+      if (jt >= 0 && r < inter) {
+        float gv = fminf(acc[0][i], lim), uv = fminf(fmaxf(acc[1][i], -lim), lim);
+        h[((size_t)t * K + jt) * inter + r] = bf16r(gv / (1.f + expf(-gv)) * uv * wts[t * K + jt]);
+      }
+    }
+  }
+}
+
+// moe_down_fast_k for IQ1_S over RT tiles at once: grid (ceil(dim / (16 RT)), T * K), block 32 KS RT (RT <= 2). Every tile writes its
+// partials, then thread t of the block takes the arrival count of tile t; the block that arrives last at a tile adds its partials in
+// each token's pick order (moe_down_fast_k's own reduction, tile after tile).
+template <bool DP>
+__device__ __forceinline__ void moe_down_fast_iq1s_k(const ExpSlot *tab, int layer, int E, const int *plan, int K, const uint8_t *store,
+                                                     const int8_t *hq, const float *hd, const short *hs, float *out, int inter, int dim,
+                                                     int T, float *part, int *cnt) {
+  __shared__ int last[2];  // per tile of the block
+  __shared__ signed char ord[8 * 8];
+  const int nt = (int)blockDim.x, rtn = nt / (32 * KS);
+  int n = plan[0], u = blockIdx.y;
+  int lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3;
+  if (n > 0 && u >= n) return;
+  if (n == 0) {  // nothing resident: zeros
+    if (u == 0)
+      for (int t = 0; t < rtn; t++) {
+        const int rt = ((int)blockIdx.x * rtn + t) * 16;
+        for (int i = threadIdx.x; i < 16 * T; i += nt)
+          if (rt + (i & 15) < dim) out[(size_t)(i >> 4) * dim + rt + (i & 15)] = 0.f;
+      }
+    return;
+  }
+  const int w = (int)threadIdx.x >> 5, ti = (int)blockIdx.x * rtn + w / KS, rt = ti * 16;
+  const int *ent = plan + 1 + u * PLAN_W;
+  int j0 = ent[2 + 2 * q], j1 = ent[3 + 2 * q], jg = ent[2 + g];
+  Lane L{q, jg >= 0 ? g * K + jg : -1, j0 >= 0 ? 2 * q * K + j0 : -1, j1 >= 0 ? (2 * q + 1) * K + j1 : -1, w % KS};
+  ExpSlot s = tab[layer * E + ent[0]];
+  const uint8_t *m[1] = {store + s.down};
+  iq1s_fill_v2();
+  __syncthreads();
+  float acc[1][4] = {{0.f, 0.f, 0.f, 0.f}};
+  if (rt < dim) tile_iq1s<1, DP>(m, dim, inter, min(rt + g, dim - 1), min(rt + g + 8, dim - 1), XQ{hq, hd, hs}, L, acc, false);
+  if (ks_sum_v2<1>(acc))
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      int r = rt + g + (i >> 1) * 8, t = 2 * q + (i & 1);
+      if (r < dim) part[((size_t)u * 8 + t) * dim + r] = acc[0][i];  // inactive tokens: 0
+    }
+  __threadfence();
+  __syncthreads();
+  if ((int)threadIdx.x < rtn) {
+    const int tj = (int)blockIdx.x * rtn + (int)threadIdx.x;
+    last[threadIdx.x] = tj * 16 < dim && atomicAdd(cnt + tj, 1) == n - 1;
+  }
+  __syncthreads();
+  for (int tt = 0; tt < rtn; tt++) {
+    if (!last[tt]) continue;  // uniform: every thread reads the same flag
+    const int tj = (int)blockIdx.x * rtn + tt, rr = tj * 16;
+    __threadfence();
+    // the token's partials in its own pick order, as moe_down_fast_k: a row of a batch is bit-identical to the same token alone
+    for (int i = threadIdx.x; i < 8 * 8; i += nt) ord[i] = -1;
+    __syncthreads();
+    for (int i = threadIdx.x; i < n * T; i += nt) {
+      int e = i / T, t = i % T, j = plan[1 + e * PLAN_W + 2 + t];
+      if (j >= 0) ord[t * 8 + j] = (signed char)e;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < 16 * T; i += nt) {
+      int r = rr + (i & 15), t = i >> 4;
+      if (r >= dim) continue;
+      float v = 0.f;
+      for (int j = 0; j < K; j++) {
+        int e = ord[t * 8 + j];
+        if (e >= 0) v += __ldcg(part + ((size_t)e * 8 + t) * dim + r);
+      }
+      out[(size_t)t * dim + r] = v;
+    }
+    if (threadIdx.x == 0) cnt[tj] = 0;
+    __syncthreads();  // `ord` is rewritten by the next tile
+  }
+}
+// iq1s2:end
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+extern "C" __global__ void __launch_bounds__(32 * KS * 2, 10 / KS) moe_gu_fast_iq1s(const ExpSlot *tab, int layer, int E, const int *plan,
+                                                                        const float *wts, int K, const uint8_t *store,
+                                                                        const int8_t *xq, const float *xd, const short *xs, float *h,
+                                                                        int inter, int dim, float lim) {
+  moe_gu_fast_iq1s_k<false>(tab, layer, E, plan, wts, K, store, xq, xd, xs, h, inter, dim, lim);
+}
+extern "C" __global__ void __launch_bounds__(32 * KS * 2) moe_down_fast_iq1s(const ExpSlot *tab, int layer, int E, const int *plan,
+                                                                          int K, const uint8_t *store, const int8_t *hq,
+                                                                          const float *hd, const short *hs, float *out, int inter,
+                                                                          int dim, int T, float *part, int *cnt) {
+  moe_down_fast_iq1s_k<false>(tab, layer, E, plan, K, store, hq, hd, hs, out, inter, dim, T, part, cnt);
+}
+#else
+extern "C" __global__ void __launch_bounds__(32 * KS * 2, 10 / KS) moe_gu_fast_iq1s(const ExpSlot *tab, int layer, int E, const int *plan,
+                                                                        const float *wts, int K, const uint8_t *store,
+                                                                        const int8_t *xq, const float *xd, const short *xs, float *h,
+                                                                        int inter, int dim, float lim) {
+  moe_gu_fast_iq1s_k<true>(tab, layer, E, plan, wts, K, store, xq, xd, xs, h, inter, dim, lim);  // SM70, SM75: dp4a / m8n8k16
+}
+extern "C" __global__ void __launch_bounds__(32 * KS * 2) moe_down_fast_iq1s(const ExpSlot *tab, int layer, int E, const int *plan,
+                                                                          int K, const uint8_t *store, const int8_t *hq,
+                                                                          const float *hd, const short *hs, float *out, int inter,
+                                                                          int dim, int T, float *part, int *cnt) {
+  moe_down_fast_iq1s_k<true>(tab, layer, E, plan, K, store, hq, hd, hs, out, inter, dim, T, part, cnt);  // SM70, SM75: dp4a / m8n8k16
+}
+#endif
+
 // ---------------------------------------------------------------- upload-time repacking
 __device__ __forceinline__ int q3_code(const uint8_t *b, int e) {  // signed value of weight e of a GGUF Q3_K block
   int h = e >> 7, j = (e >> 5) & 3, l = e & 31;
