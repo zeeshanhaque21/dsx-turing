@@ -974,17 +974,37 @@ impl GpuExperts {
     /// process): `one_pass` runs more than `MAXT` tokens through the 32-token kernels when this store can, else in tiles.
     #[allow(clippy::too_many_arguments)]
     pub fn run_device_fast_mode(&self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64, one_pass: bool) -> Result<()> {
+        self.run_device_fast_opts(g, l, sel, wts, k, t, x, out, one_pass, false)
+    }
+
+    /// `run_device_fast` for a store the caller hands mapped host memory (`x`, `out`, `sel`, `wts` may be device-mapped host addresses,
+    /// Wave 15A aux exchange): the down kernel fences its host stores (`sys = 1`) before the stream writes the aux flag, and the
+    /// one-pass path above `MAXT` tokens is not taken (the caller keeps copies there). Same kernels and bits as `run_device_fast`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_device_fast_host(&self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64) -> Result<()> {
+        anyhow::ensure!(t <= MAXT, "run_device_fast_host: T = {t} (max {MAXT})");
+        self.run_device_fast_opts(g, l, sel, wts, k, t, x, out, false, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_device_fast_opts(&self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64, one_pass: bool, host_out: bool) -> Result<()> {
         if t == 0 || t > MAX_BATCH || k == 0 || k > MAXK {
             bail!("run_device_fast: T = {t}, K = {k} (max {MAX_BATCH}, {MAXK})");
         }
         if one_pass && self.one_pass_ready(l, t) {
+            debug_assert!(!host_out, "run_device_fast_host is for at most MAXT tokens");
             return self.run_device_fast32(g, l, sel, wts, k, t, x, out);
         }
         for (t0, n) in crate::handoff::token_tiles(t) {
             let (pk, row) = ((t0 * k * 4) as u64, (t0 * self.dim * 4) as u64);
-            self.run_device_fast_tile(g, l, sel + pk, wts + pk, k, n, x + row, out + row)?;
+            self.run_device_fast_tile(g, l, sel + pk, wts + pk, k, n, x + row, out + row, host_out)?;
         }
         Ok(())
+    }
+
+    /// whether this store is repacked for the fast kernels (`fast.is_some()`)
+    pub fn fast_store(&self) -> bool {
+        self.fast.is_some()
     }
 
     /// Grow the per-call staging (`sel`, `wts`, `x`, `out`) from the `MAXT` rows `new` allocates to `rows <= MAX_BATCH`, the
@@ -1084,9 +1104,10 @@ impl GpuExperts {
 
     /// One tile of `run_device_fast`: 1..=MAXT tokens.
     #[allow(clippy::too_many_arguments)]
-    fn run_device_fast_tile(&self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64) -> Result<()> {
+    fn run_device_fast_tile(&self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64, host_out: bool) -> Result<()> {
         let Some(f) = self.fast.as_ref() else { bail!("expert store is not repacked (DSX_OLD_MOE)") };
         debug_assert!((1..=MAXT).contains(&t));
+        debug_assert!(!(host_out && self.t16[l].is_some()), "run_device_fast_host is not for T16 layers");
         if let Some((kg, kd)) = self.t16[l] {
             return self.run_t16(g, l, sel, wts, k, t, x, out, kg, kd);
         }
@@ -1120,7 +1141,7 @@ impl GpuExperts {
             ((dim as u32).div_ceil(16 * dn_div), (t * k) as u32, 1),
             32 * KS * dn_thr,
             self.smem,
-            &[tab, Arg::I(l as i32), e, Arg::P(f.plan.ptr), Arg::I(k as i32), Arg::P(self.buf.ptr), Arg::P(f.hq.ptr), Arg::P(f.hd.ptr), Arg::P(f.hs.ptr), Arg::P(out), Arg::I(inter as i32), Arg::I(dim as i32), Arg::I(t as i32), Arg::P(f.part.ptr), Arg::P(f.cnt.ptr)],
+            &[tab, Arg::I(l as i32), e, Arg::P(f.plan.ptr), Arg::I(k as i32), Arg::P(self.buf.ptr), Arg::P(f.hq.ptr), Arg::P(f.hd.ptr), Arg::P(f.hs.ptr), Arg::P(out), Arg::I(inter as i32), Arg::I(dim as i32), Arg::I(t as i32), Arg::P(f.part.ptr), Arg::P(f.cnt.ptr), Arg::I(host_out as i32)],
         )
     }
 }

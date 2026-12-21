@@ -741,6 +741,12 @@ impl Gpu {
         unsafe { check(cu::cuStreamWriteValue32_v2(self.stream, addr, value, 0), "cuStreamWriteValue32") }
     }
 
+    /// `write_value` on the par stream (Wave 15A: the layer's `x` copy raises `XREADY` there).
+    pub fn write_value_par(&self, addr: u64, value: u32) -> Result<()> {
+        self.bind();
+        unsafe { check(cu::cuStreamWriteValue32_v2(self.par, addr, value, 0), "cuStreamWriteValue32") }
+    }
+
     pub fn launch(&self, k: Kernel, grid: (u32, u32, u32), block: u32, smem: u32, args: &[Arg]) -> Result<()> {
         self.launch_on(self.stream, k, grid, block, smem, args)
     }
@@ -762,6 +768,12 @@ impl Gpu {
     pub fn record_par(&self, e: Event) -> Result<()> {
         self.bind();
         unsafe { check(cu::cuEventRecord(e.0, self.par), "cuEventRecord") }
+    }
+
+    /// async device->host copy of raw bytes on the par stream (Wave 15A: the batched layer's `x` to the exchange)
+    pub fn dtoh_par_ptr(&self, dst: *mut u8, src: u64, bytes: usize) -> Result<()> {
+        self.bind();
+        unsafe { check(cu::cuMemcpyDtoHAsync_v2(dst as *mut c_void, src, bytes, self.par), "cuMemcpyDtoHAsync") }
     }
 
     /// async device->host copy on the par stream (the prefill x download: par is idle during prefill)

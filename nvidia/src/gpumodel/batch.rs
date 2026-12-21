@@ -848,7 +848,7 @@ impl GpuModel<'_> {
         if self.aux_enq.is_some() {
             self.aux_start_t(b)?;
         } else {
-            self.enqueue_aux(b)?;
+            self.enqueue_aux_batch(b)?;
         }
         self.g.bind();
         let t_aux = t_step.elapsed();

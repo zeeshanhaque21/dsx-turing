@@ -1721,12 +1721,14 @@ static_assert(XCH_MAX_BATCH >= MAXT, "xch: a verify pass (MAXT tokens) must fit 
 #define XCH_Y_AUX(j, dim) (XCH_X + (2 + (size_t)(j)) * XCH_SLOT(dim))
 
 // copy this layer's picks and expert inputs (T tokens, k picks each) to mapped host memory, then route_flag = seq.
+// copy_x = 0: the input x was already copied to the exchange on the par stream (Wave 15A), the main stream waited for it.
 // grid 1, block 1024
 extern "C" __global__ void publish_route(const int *sel, const float *wts, int k, const float *x, int dim, uint8_t *xch,
-                                         uint32_t seq, int T) {
+                                         uint32_t seq, int T, int copy_x) {
   int *hs = (int *)(xch + XCH_SEL);
   float *hw = (float *)(xch + XCH_WTS), *hx = (float *)(xch + XCH_X);
-  for (int i = threadIdx.x; i < T * dim; i += blockDim.x) hx[i] = x[i];
+  if (copy_x)
+    for (int i = threadIdx.x; i < T * dim; i += blockDim.x) hx[i] = x[i];
   if (threadIdx.x < T * k) {
     hs[threadIdx.x] = sel[threadIdx.x];
     hw[threadIdx.x] = wts[threadIdx.x];

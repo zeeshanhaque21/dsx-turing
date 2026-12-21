@@ -2027,6 +2027,7 @@ fn q6k_short(name: &str) -> &str {
 ///  - parity, bit for bit: for every real shape (kv, q_a, q_b, idx_q_b, o_a with its 8 groups, o_b, sh_gate / sh_up, sh_down and the head at the real row counts), token counts 1 .. 8 and four activation modes, the kernel the host
 ///    would pick at DSX_Q6K_K512 = 1 and = 2 against the m8 kernel of the same rows per block, nothing written past the last token; the dispatch itself is asserted (k % 512 == 0 -> `k512`, k % 512 == 256 -> m8 at 1 and
 ///    `k512t` at 2, the head its own); `q6k_gemm_hmma75_m8_r16_pair_k512` against two m8_r16 launches (q_a + kv, a 1536 + 576 pair, sh_gate + sh_up, odd rows 1000 + 37), nothing written past either output;
+///  - o_b (5120 rows x k 8192, r16) keeps its m8_r16 kernel in every mode (Wave 15A in-situ revert: 75.4 us against 76.9 us a call for k512);
 ///  - speed, B = 1, 4, 8, weights cycled out of the L2 (about 64 MB between two reads of one copy): per call the Milestone 11 kernel against the DSX_Q6K_K512 = 1 and = 2 picks and, on every shape the picks change, the
 ///    other rows per block (to check the r16 / r32 rule), us and GB/s of weights; the pair against `pair_k512`; then the modeled ms per step (43 layers of q_a + kv, q_b, o_a, o_b, gate + up and sh_down, 8 indexer layers of idx_q_b, the
 ///    head once) at DSX_Q6K_K512 = 0, 1 and 2. Asserts that the DSX_Q6K_K512 = 1 step is at most 2% slower than the baseline at B = 4 and 8 (B = 1 is printed only: the host runs the old GEMVs below 4 rows of x).
@@ -2112,9 +2113,11 @@ fn test_q6k_k512_all_shapes() {
                     let (name, bn) = q6k_plan(rows, rpg, k, m, kmode);
                     assert_eq!(bn, host_bn, "{}: DSX_Q6K_K512 keeps the rows per block", sh.name);
                     let is_head = rows >= dsx::gpumodel::Q6K_HEAD_ROWS;
-                    let expect_k512 = is_head || k % 512 == 0 || kmode == 2;
+                    // o_b (5120 rows x k 8192, r16): m8_r16 measured faster than k512 in situ (Wave 12B, Wave 15A), so no mode swaps it
+                    let keeps_m8 = !is_head && bn == 16 && k >= 8192;
+                    let expect_k512 = !keeps_m8 && (is_head || k % 512 == 0 || kmode == 2);
                     assert_eq!(name.contains("k512"), expect_k512, "{} mode {kmode}: {name}", sh.name);
-                    assert_eq!(name.ends_with("k512t"), !is_head && k % 512 != 0 && kmode == 2, "{} mode {kmode}: {name}", sh.name);
+                    assert_eq!(name.ends_with("k512t"), !keeps_m8 && !is_head && k % 512 != 0 && kmode == 2, "{} mode {kmode}: {name}", sh.name);
                     let yb = g.alloc((m * rows + 1024) * 4).unwrap();
                     g.htod(yb.ptr, &vec![sentinel; m * rows + 1024]).unwrap();
                     w.dense(&g, name, &copies[0], x16s.ptr, yb.ptr, rows, k, m, ldx, rpg, xgs, bn).unwrap();

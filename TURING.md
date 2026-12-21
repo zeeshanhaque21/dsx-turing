@@ -906,6 +906,75 @@ Default B (R2 150) diverges from the first token because the 153-token bench pro
 
 Full tables (screening, live server, profiler, rig state) are in `logs/wave14p-hw/RESULTS.md`.
 
+### Wave 15A: the aux expert exchange without copies and the router-overlapped `x` publish
+
+Baseline profile (303e45a, B = 8 same-routing static, nsys): GPU0 does 1626 launches a step and only 7 memcpys
+(0.096 ms/step: step-start `h` 655 KB, `tokp`, `pos`, `mix_f(1)`, two Engram row uploads of 196 KB and the 64 B picks
+D2H; Wave 12C already removed every per-layer GPU0 HtoD). The remaining copy cost is on GPU1: 160 memcpys/step,
+1.189 ms/step, four per layer (`sel`, `wts` and `x` host -> device, `y_aux` device -> host) in `run_aux_plan`,
+each with a copy-engine/compute handoff. GPU1's layer runs ~259 us from `publish_route` end to its last copy out
+while GPU0 reaches the combine wait ~101 us after publish, so the per-layer GPU0 idle (`sh_down -> combine_post_rows`
+6.46 ms/step) is GPU1's tail.
+
+`DSX_WAVE15A` (default `1` = `pub` + `y`; `0` is the A/B baseline; words `x`, `y`, `pub` select individually):
+
+- `pub`: the batched step's `x` [B][5120] f32 copy to the exchange leaves `publish_route` (new `copy_x` argument in
+  `dsx.cu`) and runs on GPU0's `par` stream, forked at `moe_fast_rows` entry beside the router `gate_w` GEMV and
+  `topk` (hidden under those ~26 us), then raises a new exchange flag `XREADY` (`handoff.rs`, word `NTOK + 12`) on
+  the par stream; the main stream waits its event just before `publish_route`, and the aux GPU waits `XREADY` and
+  starts its `x` copy there. Under `DSX_DEFER` the copy still waits for the CPU's `XACK` of the previous layer's `x`.
+  Batched decode rows 2..=32; longer batches keep the in-kernel copy.
+- `y`: `moe_down_fast` and `moe_down_fast_iq1s` (`expert_fast.cuh`) take a new `sys` argument; with `sys = 1`
+  (`GpuExperts::run_device_fast_host`, `experts.rs`) they write `out` straight into the exchange's aux slot behind one
+  `__threadfence_system()` after a block barrier (the `publish_route` pattern), and the `y_aux` DtoH is skipped.
+  Same kernels and bits for a fast (repacked) store, non-T16 layer and at most `MAXT` rows; Dense-TP2 is unchanged.
+- `x` (opt-in, off by default): `quant_act` reads `x` straight from the exchange. Wins ~0.3 ms/step alone
+  (`scr-x`) but loses once `pub` hides the copy (wait median 104.9 against 96.9 us), so it is not shipped in the
+  default. A direct mapped-host `sel`/`wts` read was measured and rejected (GPU1 `moe_gu_fast_iq1s` +23 us/layer
+  reading `wts` over PCIe).
+- `o_b` (5120 x 8192, r16) returns to `q6k_gemm_hmma75_m8_r16` (`q6k_dense_k512_kernel` keeps m8_r16 for
+  `bn == 16 && k >= 8192`): in situ nsys, 40 calls/step over 8 steps, 3.014 ms/step (75.35 us/call) against
+  3.078 ms/step (76.95 us/call) for `m8_r16_k512`, strictly faster by 0.064 ms/step.
+- CUDA graphs were assessed and not added: of the 8.88 ms/step GPU0 idle, 6.46 ms is stream flag waits, 0.77 ms is
+  the host's Engram `RowGather::wait()`, 0.53 ms is inter-step host turnaround and only 1.02 ms/step is the 1585
+  launch gaps (~0.64 us each). A full-step graph is blocked by per-step dynamic arguments (40 x 1280 B by-value
+  attention descriptors, growing attention split and indexer/top-k grids, `publish_route` `seq`, stream wait/write
+  values, par/aux cross-stream events); updating >= 200 nodes per step via `cuGraphExecKernelNodeSetParams` costs
+  more than the ~0.64 us gap saved, and pointer-stable sub-graphs cover at most ~0.2 ms/step of gaps.
+
+Counterbalanced A-B-B-A on one binary (`DSX_WAVE15A=0` against default), 90 s cool-downs, tier restored before and
+after every leg, DRAM gate 55.1-55.2 GB/s:
+
+| case | A (tok/s) | B (tok/s) | change | notes |
+|---|---:|---:|---:|---|
+| B = 8 static same-routing, `-n 32` | 198.65 / 197.70 (198.18) | 201.93 / 204.35 (203.14) | +2.5 % | identical s0 `e899cb5a55c0`, CPU picks 7.8 % all legs; 40.40 -> 39.35 ms/step |
+| B = 8 same-routing adaptive, `-n 32` | 187.88 / 192.57 (190.22) | 195.52 / 193.55 (194.54) | +2.3 % | identical s0 `611c6c4073d5`; CPU picks 9.9 / 9.9 against 9.9 / 10.1 |
+| B = 1 static, `-n 64` | 36.34 / 36.35 | 36.71 / 36.73 | +1.0 % | 27.5 -> 27.2 ms/step, identical s0 `bddc2673fd21` |
+| B = 4 divergent adaptive, `-n 64` | 73.08 / 72.97 | 71.11 / 69.90 | confounded | adaptive CPU pick share A 21.7 / 21.6 against B 22.4 / 23.1 % |
+| B = 8 divergent adaptive, `-n 64` | 102.11 / 97.24 | 101.14 / 102.04 | confounded | CPU picks A 17.0 / 18.5 against B 17.6 / 16.9 %, same s0 `006e8908c5ad` |
+| `dsx-server --parallel 8`, packed | 87.45 / 94.35 (90.9) | 92.82 / 91.76 (92.3) | +1.5 % | 8/8 HTTP 200 coherent Rust `fn` all legs; TTFT 1.40 against 1.44 s; prefill median 988 against 957 ms |
+
+The Wave 14P `b3f163cced3f` token stream (R2 250 / cap 1024, 10.1 % CPU picks, static same-routing, `-n 32`, same
+binary toggle): A 196.52 / 196.78 against B 201.52 / 195.90 tok/s (40.7 against 39.7 / 40.8 ms/step). All four legs
+decode the identical stream; B reached 201.52 tok/s in the leg with matched CPU worker time (CPU busy 17.72 against
+17.74 / 17.63 ms on the A legs) while the 195.90 leg's CPU worker ran 16 % slower (20.48 ms busy, no CPU code
+changed), costing ~1.6 ms/step; with CPU busy matched B is +2.5 %, ABBA mean +1.0 %.
+
+Final nsys A-B-B-A (B = 8 static same-routing, 48 steps, last 16 steady, identical 48-token s0 `101338d3bc91`):
+A 42.91 against B 41.10 ms/step window (A 42.51 / 43.31, B 41.56 / 40.64), matched-CPU A1/A4 against B2 42.91
+against 41.56 (-3.1 %). GPU0 launches unchanged at 1626/step; GPU0 busy 31.97 against 31.49 ms/step (-0.48:
+`publish_route` 14.9 us -> 2.5 us); GPU0 memcpy 7 / 0.096 against 47 / 0.623 ms/step (the 40 par-stream `x` DtoH
+copies overlap the router on the copy engine); GPU1 memcpy 160 / 1.195 against 120 / 0.669 ms/step; GPU1 kernels
+6.82-6.94 against 6.92-7.02 ms/step; GPU0 wait `sh_down -> combine_post_rows` median 141.2 / 142.1 against
+115.5 / 119.5 us (-24 us/layer). Peak VRAM 21342-21488 MiB on every run.
+
+Tests on the final tree: `dsx --lib --features cuda` 210, `dsx-core` 79 + 1 + 14 + 1, `gpu_wave15a` 2 (new:
+mapped-host MoE exchange bit-identical to device staging at T = 2 and 8; `publish_route` `copy_x = 0` leaves `XCH_X`
+and still publishes), `gpu_turing_custom` 15, `gpu_wave14a` 3 + 2 ignored, `gpu_wave10a_fusion` 2 + 2 ignored,
+`gpu_wave12c_merge` 2 + 2 ignored, `gpu_batch_sample` 2 + 1 ignored, `gpu_expert_fast` 7, `gpu_pcie_offload` 6,
+`gpu_packed_prefill` 1 + 1 ignored; all passed. Full tables and the baseline profile are in
+`logs/wave15a-hw/RESULTS.md` and `logs/wave15a-hw/PROFILE.md`.
+
 ### Zero-VRAM suffix speculation (`DSX_SERVER_SUFFIX_SPEC=1`)
 
 `core/src/suffix/` holds an online suffix automaton, tool-result "shadow" views and a drafter with a source ladder.
