@@ -149,7 +149,7 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
         (_, n) => n,
     };
     let need_gb = dspark_need.map_or(0.0, |b| b as f64 / 1e9);
-    let pl = Placement { gpu0_gb: args.gpu0_gb, aux_gb: args.gpu1_gb, arena_gb: args.arena_gb, prefill_chunk: args.chunk, rank: args.rank.clone() };
+    let pl = Placement { gpu0_gb: args.gpu0_gb, aux_gb: args.gpu1_gb, arena_gb: args.arena_gb, prefill_chunk: args.chunk, rank: args.rank.clone(), batch_decode: false };
     let vision = args.vision.as_deref().map(VisionWeights::load).transpose()?;
     let mut gm = GpuModel::with_placement_draft(m, -1, args.ctx, pl, dspark_need.unwrap_or(0))?;
     let spec = match (dspark_need, dspark_dir) {
@@ -1377,6 +1377,7 @@ pub fn real_batch_engine(args: &RealEngineArgs) -> Result<Box<dyn BatchEngine>> 
         arena_gb: args.arena_gb,
         prefill_chunk: args.chunk,
         rank: args.rank.clone(),
+        batch_decode: max_slots > 1,
     };
     let mut gm = GpuModel::with_placement_draft(m, -1, args.ctx, pl, 0)?;
     let scratch = crate::gpumodel::BatchScratch::new(&mut gm, max_slots)?;

@@ -111,7 +111,7 @@ fn make_rig(m: &Model) -> anyhow::Result<Rig<'_>> {
     let extra_gb = ((2 * SEQS * slot_bytes + dsx::gpumodel::BatchScratch::reserve_bytes(m, 2 * SEQS)) as f64) / 1e9;
     let (gpu0_gb, aux_gb) = dsx::gpumodel::batch_headroom(-0.85, -0.45)?;
     let gpu0_gb = if gpu0_gb < 0.0 { gpu0_gb - extra_gb } else { (gpu0_gb - extra_gb).max(0.0) };
-    let pl = Placement { gpu0_gb, aux_gb, arena_gb: 0.0, prefill_chunk: CHUNK, rank: None };
+    let pl = Placement { gpu0_gb, aux_gb, arena_gb: 0.0, prefill_chunk: CHUNK, rank: None, batch_decode: true };
     let gm = GpuModel::with_placement(m, -1, CTX, pl)?;
     let slots = (0..2 * SEQS).map(|_| KvSlot::new(&gm, CTX)).collect::<anyhow::Result<Vec<_>>>()?;
     let tol = std::env::var("DSX_TEST_TOL").ok().and_then(|v| v.parse().ok());
