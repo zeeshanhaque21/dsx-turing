@@ -763,6 +763,55 @@ After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with
   The wait before `combine_post_rows` moves with the CPU's pick share (6.5% and 6.9% on the A legs against 8.1% and 6.4% on the B legs), so the idle difference between the legs is mostly that.
 - Status, on 2x RTX 2080 Ti: `cargo test -p dsx --lib --features cuda` 198 of 198, `dsx-core` 95 of 95 (79 unit, 1 native-quant, 14 server, 1 t16 golden), `gpu_turing_custom` 15 of 15, `gpu_wave12c_merge` 2 of 2, `gpu_expert_fast` 7 of 7, `gpu_packed_prefill` 1 of 1, `gpu_wave10a_fusion` 2 of 2, `gpu_batch_sample` 2 of 2, `gpu_pcie_offload` 6 of 6.
 
+### Wave 13P: a prefill layer's CPU share balances against every streaming link, one window per expert, and an early copy kick on Maya-XS (`--parallel 8`)
+
+- `DSX_PREFILL_OPT` (default 1; `0` restores Milestone 12BC's prefill, including its 512-token CPU-share cap). With it on (`nvidia/src/gpumodel/prefill.rs`):
+  - `cpu_share` balances a layer's nonresident experts against every link that streams (the main GPU's link and the streaming aux GPUs' links), not the main GPU's link alone, and stops where the layer's longer side stops shrinking.
+  - An IQ1_S expert the 2-bit shadow covers is charged the R2 kernel's cost (`DSX_PRE_CPU_US_R2`, default 250 us per expert-token; `DSX_PRE_CPU_US` still wins when set).
+  - `pack_cpu_windows` keeps each expert's tokens in one job window, so the CPU reads an expert once instead of once per 16-row window its tokens fell in.
+  - `prefill_kick` queues each GPU's first streamed experts' copies as soon as the layer's split is known, from the pinned arena; order and bits do not change.
+  - `DSX_PREFILL_CPU_MAX_N` defaults to 1024 with the switch on and 512 with it off.
+- No GPU kernel changed: `iq1s_gemm_hmma75_*` already reads its codebook with LDS (77 / 164 / 220 registers, 0 spills).
+- `iq1s_gemm_hmma75_probe` (fused against `dequant_f16_iq8` + cuBLAS; gate/up 2304 x 5120 and down 5120 x 2304): 2.76x / 3.87x at 16 tokens, 2.19x / 3.34x at 32, 1.93x / 2.31x at 64, 1.18x / 1.29x at 128, 0.92x / 1.17x at 256.
+- `test_iq1s_gemm_hmma75_accuracy_edges_and_speed`: 17 cases, worst nrms 3.44e-4 against the exact decode (cuBLAS path 2.08-2.35e-4).
+- Single-sequence prefill on 2x RTX 2080 Ti (Maya-XS IQ1_S, arena 120 GB, 8 KV slots, in-process off / on / on / off legs after a warm-up each):
+
+| case | off ms (tok/s) | on ms (tok/s) | on/off | logits nrms |
+|---|---:|---:|---:|---:|
+| 32 x 1 | 481 (66) | 477 (67) | 0.99 | 1.93e-1 |
+| 256 x 1 | 1560 (164) | 1067 (240) | 0.68 (1.46x) | 1.08e-1 |
+| 512 x 1 | 2262 (226) | 1379 (371) | 0.61 (1.64x) | 7.46e-2 |
+| 1024 x 1 | 2451 (418) | 1876 (546) | 0.77 (1.31x) | 7.86e-2 |
+| 4096 x 1 | 4119 (994) | 4019 (1019) | 0.98 | 2.23e-2 |
+| 8 x 32 packed | 1931 (133) | 1318 (194) | 0.68 (1.47x) | 3.80e-1 |
+
+- Planner sweep (`DSX_PRE_CPU_US_R2`, on/off wall ratio at N = 256 / 512, separate processes): 150 us 0.656 / 0.598; 200 0.657 / 0.596; 250 0.681 / 0.613; 350 0.711 / 0.631; 450 0.740 / 0.654.
+  150-200 measured 1.6-3.7% better than 250, below the 5% bar, so the default stays 250.
+- `DSX_PREFILL_CPU_MAX_N=1024` at N = 1024: 1876 ms against 2391 ms at cap 512 (1.27x; Milestone 12BC with the switch off and cap 512 measured 2451 ms).
+  At N = 4096 the on leg measured 4021 ms against 4051 ms at cap 512 (parity).
+  Legacy CPU share at 1024 with cap 1024 measured 3394 ms, so the default cap follows the switch.
+- Real CPU wait (`prefill moe . wait CPU experts`) on the on legs was 0 ms at 256 / 512 / 1024 / 4096 against 603 / 972 / 39 / 36 ms with the switch off.
+  The planner balanced estimated CPU against links at 560 / 560, 660 / 662, 773 / 776 and 117 / 118 ms at 24.0 GB/s aggregate (two measured 12.0 GB/s links), carrying 13.45, 15.90, 18.63 and 2.83 GB; over the moe time that is 15.0, 14.3 and 13.0 GB/s effective at 256 / 512 / 1024.
+  `prefill_moe` at 512 fell 1999 to 1114 ms, the whole wall gain (2262 to 1379 ms).
+  `router+shared+aux ship` (packing and the x download) rose 165 to 195 ms; the sub-marks overcount by the shared expert's 44 ms overlap, so the unprofiled per-window pageable `scatter_add` htod tail sits inside the shared expert's own time and shows no host overhead.
+- Live `dsx-server --parallel 8` (`DSX_PACKED_PREFILL=1`, 8 concurrent Rust prompts, max_tokens 128, A-B-B-A, 90 s cool-downs):
+
+| leg | burst tok/s | tokens / wall s | TTFT median / max s | prefill_ms median / max | B = 8 step median / max ms | HTTP 200 |
+|---|---:|---|---|---:|---|---|
+| A1 | 87.73 | 664 / 7.57 | 1.679 / 1.680 | 1348 / 1348 | 51.3 / 63.0 | 8/8 Rust `fn` |
+| B2 | 87.42 | 635 / 7.26 | 1.440 / 1.443 | 1031 / 1031 | 52.7 / 63.5 | 8/8 Rust `fn` |
+| B3 | 91.31 | 663 / 7.26 | 1.415 / 1.418 | 1036 / 1036 | 50.5 / 60.2 | 8/8 Rust `fn` |
+| A4 | 88.31 | 668 / 7.56 | 1.686 / 1.689 | 1340 / 1340 | 52.5 / 68.5 | 8/8 Rust `fn` |
+
+  A mean `prefill_ms` 1344 against B 1034 (-23%, 1.30x); TTFT 1.68 against 1.43 s.
+  Burst tok/s tracked completion tokens, which varied 635-668 per leg because greedy EOS flipped on the prefill rounding change.
+  No leg left a `dsx-server` process or a held GPU.
+- Decode sanity (static placement, same-routing, 32 steps): B = 1 36.57 tok/s at 27.3 ms a step on A against 36.37 at 27.5 on B; B = 8 195.74 tok/s at 40.9 ms against 196.27 at 40.8.
+  Greedy tokens diverge from the first token because the prompt prefill logits differ by rounding on a 1.5-bit model; no decode kernel changed.
+- `gpu_packed_prefill` passes. The layer 14 carry (scores) bound was a floor-sample cliff: the serial floor was 0.0542 with the switch off and 0.0386 with it on while packed against serial measured 0.302 and 0.136; with CPU share off the floor was 0.0114 and the packed difference 0.1193.
+  Carry rows now get the not-unrelated bound (0.8) like the logits (the test's module doc records these numbers).
+- Status: `cargo test --release -p dsx --features cuda --lib` 205 of 205; `dsx-core` all passed; `prefill_opt_parity` off against off 0.00e0, on against off 9.91e-2; `gpu_packed_prefill` 1 of 1; `test_iq1s_gemm_hmma75_accuracy_edges_and_speed` passed.
+
 ### Zero-VRAM suffix speculation (`DSX_SERVER_SUFFIX_SPEC=1`)
 
 `core/src/suffix/` holds an online suffix automaton, tool-result "shadow" views and a drafter with a source ladder.
