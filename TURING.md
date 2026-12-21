@@ -857,6 +857,55 @@ After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with
 - Status: `cargo test --release -p dsx --features cuda --lib` 209 of 209; `dsx-core` 79 unit + 1 native_quant + 14 server + 1 t16 golden; `gpu_wave14a` 3 parity passed + 2 ignored timing passed; `gpu_turing_custom` 15; `gpu_wave10a_fusion` 2; `gpu_wave12c_merge` 2; `gpu_batch_sample` 2; `gpu_expert_fast` 7; `gpu_pcie_offload` 6; `gpu_packed_prefill` 1; all passed.
   Gate check on the rebuilt binary: B = 4 launches `hc_part_fin14a` (1280 calls in 16 steps), B = 1 takes the single-token path (`hc_part` + `hc_reduce_finish`, no `hc_part_fin14a`).
 
+### Wave 14P: prefill_moe ev_dl_done wait, conservative aux shipping, opt2 gating, tuned R2/cap defaults
+
+- `ev_dl_done` race in `prefill_moe` (`nvidia/src/gpumodel/prefill.rs`): `dl_started` records whether the par-stream copy
+  was queued; `cpu_job` waits on `ev_dl_done` before reading `x32_host`, and if no CPU job took the copy the layer syncs
+  `ev_dl_done` before returning. A later layer no longer overwrites x while the copy is still in flight.
+- `aux_maybe` is now conservative: x is shipped when an aux GPU holds any of the layer's experts (even with an empty
+  streaming ring) or a streaming aux ring exists and some expert is no GPU's resident one.
+- Opt gating: `PrefillBufs::o2()` and `prefill_opt2() && PrefillBufs::opt()` gate allocation and every overlap path on
+  `DSX_PREFILL_OPT`, so `DSX_PREFILL_OPT=0` restores the Wave 12BC config (cap 512, legacy planner) and
+  `DSX_PREFILL_OPT2=0` restores the Wave 13P/14A defaults (cap 1024, R2 250, no overlap) in-process and by env.
+  `nvidia/tools/prefill_opt_host.sh` still compiles (`prefill_opt2()` moved inside the host-planner extraction region);
+  7 of 7 planner tests pass.
+- `attn.rs` is back to the `9c4f895` state: `DSX_ATTN_FAST` is rejected (1-2% faster in the probe for a 7-10% logits nrms change;
+  top-1 identical on every measured shape).
+
+Tuned defaults (Maya-XS, opt2 on, `DSX_PROBE_NS` 256/512/1024/4096, `prefill_opt_probe` on-legs):
+- `DSX_PRE_CPU_US_R2=150` (default 250): wins at 256 (1000 vs 1063 ms), 512 (1296 vs 1398), 1024 (1740 vs 1912) and
+  packed (1245 vs 1325). R2 125 wins 256/512/packed only; at 4096 R2 200 is 1.2% ahead only (3410 vs 3369 ms).
+- `DSX_PREFILL_CPU_MAX_N=4096` (default 1024): at 4096, cap 4096 gives 3410 ms (1201 tok/s) vs 3704 ms (1106 tok/s)
+  for cap 2048 (1.086x). Cap 2048 loses at every other size.
+- IQ1_S gate/up fused-HMMA dispatch cap at 128 tokens was tested and rejected: 4096 on 3392 ms (vs 3410 baseline) is -0.5%
+  inside the spread, the cap changes the GEMM path and is shape-specific; Wave 13P probe interpolates fused ahead up to
+  about 216 tokens.
+
+Counterbalanced A-B-B-A (A = `9c4f895`, B = Wave 14P default), on-leg means of the two legs each; each leg's own
+on/off ratio in parentheses:
+
+| case | A on ms (tok/s) | B on ms (tok/s) | B vs A | A on/off | B on/off | logits nrms A / B |
+|---|---:|---:|---:|---:|---:|---:|
+| 32 x 1 | 475.5 (67.3) | 444.0 (72.1) | -6.6% | 0.98 | 0.92 | 1.93e-1 / 1.91e-1 |
+| 256 x 1 | 1055.5 (242.5) | 1001.0 (255.7) | -5.2% | 0.67 | 0.64 | 1.08e-1 / 1.10e-1 |
+| 512 x 1 | 1347.5 (380.0) | 1296.0 (395.1) | -3.8% | 0.59 | 0.57 | 7.46e-2 / 7.85e-2 |
+| 1024 x 1 | 1827.5 (560.3) | 1739.0 (588.8) | -4.8% | 0.76 | 0.72 | 7.86e-2 / 7.71e-2 |
+| 4096 x 1 | 3950.0 (1037.0) | 3397.5 (1205.6) | -14.0% | 0.98 | 0.84 | 2.23e-2 / 6.54e-2 |
+| 8 x 32 packed | 1298.5 (197.2) | 1240.5 (206.4) | -4.5% | 0.67 | 0.64 | 3.80e-1 / 2.43e-1 |
+
+Notes: B is faster at every size; the gap is largest at 4096 (B uses all 40 visits, 53.8% CPU share, est CPU
+848.9 ms vs links 857.3 ms) and smallest at 32. The on/off logits nrms is unchanged (1.93e-1, 1.08e-1, 7.46e-2,
+7.86e-2, 2.23e-2, 3.80e-1), so opt2 changes no bit; `prefill_opt_parity` with `DSX_PREFILL_CPU=0` is bit-exact
+(off/off 0.00e0, on/off 0.00e0).
+
+Decode sanity (`DSX_ADAPT=0 DSX_BENCH_SAME=1`, 32 steps, static placement): with the planner neutralized
+(B binary + `DSX_PRE_CPU_US_R2=250 DSX_PREFILL_CPU_MAX_N=1024`) the s0 tokens are identical to A at B = 1
+(sha 57036b801407) and B = 8 (sha b3f163cced3f) with the same speed, so the overlap path changes no bit.
+Default B (R2 150) diverges from the first token because the 153-token bench prompt's CPU share differs in the last bits
+(as in Wave 13P); decode step time is at parity or slightly faster (B=1 +0.3%, B=8 +2.9%).
+
+Full tables (screening, live server, profiler, rig state) are in `logs/wave14p-hw/RESULTS.md`.
+
 ### Zero-VRAM suffix speculation (`DSX_SERVER_SUFFIX_SPEC=1`)
 
 `core/src/suffix/` holds an online suffix automaton, tool-result "shadow" views and a drafter with a source ladder.

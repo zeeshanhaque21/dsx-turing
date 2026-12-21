@@ -764,6 +764,17 @@ impl Gpu {
         unsafe { check(cu::cuEventRecord(e.0, self.par), "cuEventRecord") }
     }
 
+    /// async device->host copy on the par stream (the prefill x download: par is idle during prefill)
+    pub fn dtoh_par<T: Copy>(&self, dst: &mut [T], src: u64) -> Result<()> {
+        self.bind();
+        unsafe {
+            check(
+                cu::cuMemcpyDtoHAsync_v2(dst.as_mut_ptr() as *mut c_void, src, std::mem::size_of_val(dst), self.par),
+                "cuMemcpyDtoHAsync",
+            )
+        }
+    }
+
     /// launch on the side stream (background work that must not wait behind the main stream)
     pub fn launch_side(&self, k: Kernel, grid: (u32, u32, u32), block: u32, smem: u32, args: &[Arg]) -> Result<()> {
         self.launch_on(self.side, k, grid, block, smem, args)
