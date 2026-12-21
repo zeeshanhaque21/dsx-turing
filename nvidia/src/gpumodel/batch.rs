@@ -207,7 +207,8 @@ fn batch_attn() -> bool {
     *ON.get_or_init(|| std::env::var("DSX_BATCH_ATTN").map_or(true, |v| v != "0"))
 }
 
-/// DSX_WAVE14A (read once; default `1`): the Wave 14A changes of the batched decode step, `0` is the Milestone 12BC baseline (the A/B switch):
+/// DSX_WAVE14A (read once; default `1`): the Wave 14A changes of the batched decode step, as (split, kernel): `1` both, `0` neither (the
+/// Milestone 12BC baseline, the A/B switch), `split` or `kernel` one of them, to tell their gains apart:
 /// * Attention splits: a chunk of streams that still gives the tile kernel at least two waves of its 3 blocks per SM runs 32-row splits
 ///   (`batch_attn_splits`: `ceil(rows / 32)` in place of `attn_splits`' `ceil(rows / 16)`). `sparse_attn_tile75_batch` already takes a split
 ///   count sized for 32-row tiles (two 16-row passes with the online-softmax rescale between them), so the split partials it writes and the
@@ -216,9 +217,19 @@ fn batch_attn() -> bool {
 ///   sums, not bit for bit (`tests/gpu_wave14a.rs`); with `DSX_ATTN_TILE16=0` both paths already use 32-row splits and nothing changes.
 /// * `hc_part_fin14a` for `hc_part_fin`: 8 dots per block (4 groups of 8 dots, the last the sum of squares) in place of 1: each block's h slice
 ///   is read once for its 8 dots (4 reads of h a row in place of 25), the same partials and the same bits.
-fn wave14a() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DSX_WAVE14A").map_or(true, |v| v != "0"))
+fn wave14a() -> (bool, bool) {
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| wave14a_parse(std::env::var("DSX_WAVE14A").ok().as_deref()))
+}
+
+/// `DSX_WAVE14A` word to (split, kernel): `0` neither, `split` splits only, `kernel` the kernel only, anything else (incl. unset and `1`) both.
+fn wave14a_parse(v: Option<&str>) -> (bool, bool) {
+    match v {
+        Some("0") => (false, false),
+        Some("split") => (true, false),
+        Some("kernel") => (false, true),
+        _ => (true, true),
+    }
 }
 
 /// Splits of a batched stream's `rows` attention rows: `s16` is the 16-row partition `attn_splits` gives. With Wave 14A on, the 32-row
@@ -997,7 +1008,7 @@ impl GpuModel<'_> {
                 let comp_ptr = if n_comp_rows > 0 { sl.layers[sl.comp_src].comp_cache.as_ref().unwrap().ptr } else { 0 };
                 let rows_attn = w + n_comp_rows;
                 let s16 = self.attn_splits(hd, rows_attn)?;
-                let s = if batched && wave14a() {
+                let s = if batched && wave14a().0 {
                     let chunk_start = bi / crate::handoff::MAXT * crate::handoff::MAXT;
                     let n_chunk = crate::handoff::MAXT.min(b - chunk_start);
                     batch_attn_splits(rows_attn, s16, n_chunk, nh / 16, self.g.sms)
@@ -1315,7 +1326,7 @@ impl GpuModel<'_> {
         let hcd = (c.hc * c.dim) as i32;
         if wave10_fuse() {
             // Wave 14A: 8 dots a block (`HCPF_GROUP` in wave10a_kernels.cuh), 4 groups of the 25 dots
-            let (kn, gx) = if wave14a() { ("hc_part_fin14a", 4u32) } else { ("hc_part_fin", 25u32) };
+            let (kn, gx) = if wave14a().1 { ("hc_part_fin14a", 4u32) } else { ("hc_part_fin", 25u32) };
             return self.g.launch(
                 self.k[kn],
                 (gx, b as u32, HC_SPLITS as u32),
@@ -1408,6 +1419,16 @@ mod tests {
         assert_eq!(batch_attn_splits(1, 1, 8, 4, sms), 1);
         assert_eq!(batch_attn_splits(33, 3, 8, 4, sms), 3); // blocks 8 x 4 x 2 = 64 < 408 -> stays 3
         assert_eq!(batch_attn_splits(33, 3, 32, 8, sms), 2); // 32 x 8 x 2 = 512 >= 408 -> 2
+    }
+
+    /// `DSX_WAVE14A` words: `0` neither, `split` / `kernel` one each, `1` and unset both.
+    #[test]
+    fn wave14a_parse_words() {
+        assert_eq!(wave14a_parse(None), (true, true));
+        assert_eq!(wave14a_parse(Some("1")), (true, true));
+        assert_eq!(wave14a_parse(Some("0")), (false, false));
+        assert_eq!(wave14a_parse(Some("split")), (true, false));
+        assert_eq!(wave14a_parse(Some("kernel")), (false, true));
     }
 
     /// The `hc_part_fin14a` launch covers the 25 dots of `hc_part_fin` in groups of 8: 4 groups (8, 8, 8, 1).
