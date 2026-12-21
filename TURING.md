@@ -616,6 +616,73 @@ After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with
   The test also changed on its first hardware run: the layer-0 slack went from 1e-3 to 5e-3 (one 5-token window measured 1.1e-3), and `gpu_turing_custom` takes one lock so that its 2% timing assert does not run beside the file's other 13 tests.
 - Status, on 2x RTX 2080 Ti: `cargo test -p dsx --lib --features cuda` 197 of 197, `dsx-core` 95 of 95 (79 unit, 1 native-quant, 14 server, 1 t16 golden), `gpu_turing_custom` 14 of 14, `gpu_packed_prefill` 1 of 1 and its ignored timing probe, `gpu_wave10a_fusion` 2 of 2, `gpu_batch_sample` 2 of 2, `gpu_expert_fast` 7 of 7, `gpu_pcie_offload` 6 of 6.
 
+### Wave 12A: IQ1_S-only MoE kernels with two row tiles per block on Maya-XS (`--parallel 8`)
+
+- `moe_gu_fast_iq1s` and `moe_down_fast_iq1s` (`nvidia/src/kernels/expert_fast.cuh`) run the unchanged `tile_iq1s` for a layer whose gate and up matrices (`moe_gu_fast_iq1s`) or whose down matrices (`moe_down_fast_iq1s`) are all IQ1_S, so every output bit is the merged kernels' and the VRAM is the same (0 B).
+  `experts.rs` picks them per layer and per matrix from two flags kept with the resident slots (cleared when a replacement of another type commits), and only up to `KS` = 5 warps per row (their partial sums must fit the 8 KB table); a matrix with another type keeps the merged `moe_gu_fast` or `moe_down_fast`.
+  On Maya-XS gate / up runs the IQ1_S-only kernel in all 40 layers and down in 28 of them (12 keep the merged down kernel; counts from the in-situ profile below).
+  `DSX_IQ1S_TILE_V2=0` launches the merged kernels exactly as before, `DSX_IQ1S_RT=2` (the default) puts two 16-row tiles of 2 warps in a block that share one fill of the 8 KB table, and `DSX_IQ1S_RT=1` runs one tile a block.
+  The partial sums of the warps go through the dead table behind a barrier, in `ks_sum`'s order.
+- Registers (`ptxas`, nvcc 13.5, sm_75, the compiler of every rig build): `moe_gu_fast_iq1s` 96 and `moe_down_fast_iq1s` 86, no spill; the merged `moe_gu_fast` 141 and `moe_down_fast` 96, no spill.
+  The commit message of Wave 12A quotes 80 and 96, and 127 and 128 with an 8 B spill, from the container's nvcc 12.6; this build does not reproduce them, so the gain below is measured, not derived from register counts.
+- Bit for bit: the host emulator runs both kernel sets as whole blocks (at commit time, not rerun on the rig: 3,086,328 values equal to the merged kernels, 0 failures, 25 injected bugs all fail), and on the GPU `test_iq1s_moe_fast_speed_and_parity` asserts the two sets' outputs equal at B = 1, 4 and 8 in every run (8 runs).
+- Isolated on an RTX 2080 Ti (`test_iq1s_moe_fast_speed_and_parity`, 6, 14 and 16 distinct experts of one layer, 8 runs, the two kernel sets alternating inside each run, whole call with its two `quant_act` launches, median, GB/s of expert weights):
+
+| B | merged (`DSX_IQ1S_TILE_V2=0`) | IQ1_S-only, RT = 2 | change | IQ1_S-only, RT = 1 | change |
+|---|---|---|---|---|---|
+| 1 | 209.8 us (197.7 GB/s) | 194.4 us (213.4 GB/s) | +7.9% | 202.0 us (205.3 GB/s) | +3.9% |
+| 4 | 367.0 us (263.6 GB/s) | 346.6 us (279.2 GB/s) | +5.9% | 365.9 us (264.5 GB/s) | +0.3% |
+| 8 | 491.9 us (224.9 GB/s) | 471.9 us (234.3 GB/s) | +4.2% | 459.7 us (240.8 GB/s) | +7.0% |
+
+  At B = 8 the legs fall on two speed levels (the merged leg lands at 492 us or between 427 and 471 us; the cause was not measured), so the paired legs inside a run are the read: RT = 2 was faster than the merged leg beside it in 8 of 8 pairs (+4.2% to +4.4% in 6, +9.9% and +15% in 2), RT = 1 in 3 of 8 (-2.2% to +10.8%).
+  Per kernel (`nsys`, median over every launch of two runs, GB/s of that kernel's weight bytes):
+
+| B | kernel | merged | RT = 2 | change | RT = 1 | change |
+|---|---|---|---|---|---|---|
+| 1 | gate / up | 126.2 us (219 GB/s) | 112.7 us (245 GB/s) | +12.0% | 114.4 us (242 GB/s) | +10.3% |
+| 1 | down | 73.9 us (187 GB/s) | 69.6 us (199 GB/s) | +6.2% | 78.6 us (176 GB/s) | -6.0% |
+| 4 | gate / up | 231.4 us (279 GB/s) | 209.4 us (308 GB/s) | +10.5% | 253.7 us (254 GB/s) | -8.8% |
+| 4 | down | 132.3 us (244 GB/s) | 128.4 us (251 GB/s) | +3.0% | 164.8 us (196 GB/s) | -19.8% |
+| 8 | gate / up | 296.0 us (249 GB/s) | 260.7 us (283 GB/s) | +13.5% | 299.5 us (246 GB/s) | -1.2% |
+| 8 | down | 180.4 us (204 GB/s) | 156.6 us (235 GB/s) | +15.2% | 192.8 us (191 GB/s) | -6.4% |
+
+  `DSX_IQ1S_RT=2` stays the default: RT = 1 is ahead only in the B = 8 whole-call median (+2.6% over RT = 2, under the 3% bar and inside the spread between the two levels), and behind at B = 1 down, at B = 4 and in the faster-level B = 8 legs.
+- Parity.
+  With static placement (`DSX_ADAPT=0`, 32 tokens) the tokens of stream 0 are identical at B = 1, 4 and 8 on all 5 legs: the Wave 11 binary with its defaults (Wave 11's `s2-par-B`), the Wave 12A binary with `DSX_IQ1S_TILE_V2=0` (twice), with `=1` and with `=1 DSX_IQ1S_RT=1` (sha12 `bcfb81ab0eed` at B = 1, `e9b64aad61a2` at B = 4 and 8).
+  In the `-n 64` static legs below they equal Wave 10's and 11's (sha12 `ffbfe293f500`).
+- Counterbalanced on Maya-XS (`IQ1_S`, 8 KV slots, `DSX_IQ1S_REPACK=auto`, `DSX_PCIE_OFFLOAD=0`, `DSX_POOL_SMT=1`, `DSX_BATCH_PROF=1`, the warmed tier restored before and after every leg, a 36-thread DRAM read of 55.2 GB/s (gate 50) before every leg; 55.1 to 55.3 before the parity and in-situ legs, 90 s cool-downs, order A B B A, one binary):
+  A is `DSX_IQ1S_TILE_V2=0` (the merged kernels, Milestone 11's behaviour), B is the shipped default.
+  `bench-batch` legs, aggregate tok/s in run order, mean of 2 legs per variant:
+
+| case | A | B | change |
+|---|---|---|---|
+| B = 1, `-n 64` | 34.17 / 34.20 (34.19) | 34.96 / 34.43 (34.70) | +1.5%, not resolved |
+| B = 4 divergent, `-n 64` | 82.53 / 81.25 (81.89) | 82.65 / 81.01 (81.83) | -0.1% |
+| B = 8 divergent, `-n 64` | 100.32 / 83.53 (91.92) | 90.89 / 89.41 (90.15) | -1.9%, not resolved |
+| B = 8 one prompt on every stream, `-n 32` | 187.16 / 181.72 (184.44) | 189.35 / 188.15 (188.75) | +2.3% |
+| B = 4 static placement, `-n 64` | 63.24 / 62.41 (62.83) | 63.96 / 63.02 (63.49) | +1.1% |
+| B = 8 static placement, `-n 64` | 79.04 / 77.93 (78.49) | 79.11 / 79.01 (79.06) | +0.7% |
+
+  The divergent legs follow the CPU's share of the picks and not the variant: at B = 8 the four legs are 100.3 tok/s at 17.1% CPU picks, 90.9 at 20.0%, 89.4 at 20.1% and 83.5 at 22.2%, and the B = 1 legs differ in their picks too (the tokens of stream 0 are not identical), so those three rows say little about the code.
+  The clean reads are the same-routing and static rows: +2.3%, +1.1% and +0.7%, in a spread of 3.0% between the two A same-routing legs and 0.6% between the two B legs, so the gain is small and only its direction is consistent.
+- `dsx-server --parallel 8` (`DSX_PACKED_PREFILL=1`, 1 cold and 1 warm sequential request, then 8 concurrent Rust requests, `max_tokens` 128, temperature 0), 2 legs per variant:
+
+| | A | B | change |
+|---|---|---|---|
+| burst aggregate tok/s with prefill and tail | 82.36 / 86.09 (84.2) | 86.97 / 86.91 (86.9) | +3.2%, inside A's 4.5% spread |
+| median / maximum time to first token | 1.656 / 1.658 s and 1.673 / 1.675 s | 1.652 / 1.655 s and 1.654 / 1.660 s | equal |
+| prefill per request | 1,313 and 1,323 ms | 1,325 and 1,313 ms | equal |
+| median decode step at B = 8 | 53.4 / 54.5 ms | 51.3 / 53.4 ms | -1.6 ms, inside the spread |
+| HTTP 200, answer is a Rust `fn` | 8 of 8, 8 of 8 | 8 of 8, 8 of 8 | |
+
+  The answers differ between legs of the same variant (adaptive placement and batch timing), so the first characters are not a parity check here.
+- In situ (`nsys`, B = 8, one prompt on every stream, the last 16 of 48 steps, order V2 0 1 1 0, nsys on): wall 44.66 and 44.49 ms a step against 43.44 and 43.57 (-2.4%), GPU0 kernel time 35.51 and 35.55 ms against 35.52 and 35.47, GPU0 idle 9.52 and 9.27 ms against 8.33 and 8.43, GPU0 launches 1,650 in both.
+  The MoE kernels themselves barely move in the step: on GPU0 `moe_gu_fast` 1.98 and 2.02 ms against `moe_gu_fast_iq1s` 2.01 and 2.02, and `moe_down_fast` 1.34 and 1.35 ms against 1.26 (28 layers on the IQ1_S-only kernel at 0.78 ms, 12 on the merged one at 0.48); on GPU1 gate / up 3.10 and 3.08 ms against 3.19 and 3.14, down 2.11 and 2.11 ms against 2.08 and 2.04.
+  A same-routing step touches 6 distinct experts per layer where the isolated test draws 16, and GPU0's merged `moe_gu_fast` call takes 50 us in the step against 296 us isolated at B = 8, so the isolated gain does not carry over to this shape.
+  The step's wall gain is GPU0 idle (-1.0 ms, of which the gaps of 0.2 ms and over are 6.35 and 6.03 ms against 4.99 and 5.10), and its cause was not isolated.
+- Not done: the divergent step in `nsys` and `ncu` on the two kernels (the isolated gain is measured, the in-situ gain is small, and why the in-situ MoE time does not move is not explained).
+- Status, on 2x RTX 2080 Ti: `cargo test -p dsx --lib --features cuda` 197 of 197, `dsx-core` 95 of 95 (79 unit, 1 native-quant, 14 server, 1 t16 golden), `gpu_expert_fast` 7 of 7, `gpu_turing_custom` 14 of 14, `gpu_packed_prefill` 1 of 1, `gpu_wave10a_fusion` 2 of 2, `gpu_batch_sample` 2 of 2, `gpu_pcie_offload` 6 of 6.
+
 ### Zero-VRAM suffix speculation (`DSX_SERVER_SUFFIX_SPEC=1`)
 
 `core/src/suffix/` holds an online suffix automaton, tool-result "shadow" views and a drafter with a source ladder.
