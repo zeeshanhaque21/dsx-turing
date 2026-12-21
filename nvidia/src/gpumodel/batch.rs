@@ -37,7 +37,7 @@ use anyhow::{Result, anyhow, ensure};
 
 use super::{ATTN_SPLITS_MAIN, ActRows, GpuModel, RowResidual, wave10_fuse};
 use crate::gguf::GType;
-use crate::gpu::{Arg, Buf, HostBuf};
+use crate::gpu::{Arg, Buf, HostBuf, Kernel};
 use crate::handoff::MAX_BATCH;
 use crate::model::Model;
 
@@ -161,13 +161,14 @@ pub struct BatchScratch {
     hc_part: Buf, // [rows][25][HC_SPLITS] f32: split partial dots of the hyper-connection mixes
     hc_cnt: Buf,  // [rows] u32: `hc_part_fin`'s arrival counters (zero between launches: the last block of a row puts its counter back)
     /// [n_layers][rows] [`AttnDesc`]: layer `li`'s per-stream attention descriptors (the batched attention kernels' view of
-    /// every stream's KV slot), uploaded from `attn_host` once per layer
+    /// every stream's KV slot), uploaded from `attn_host` once per layer (DSX_WAVE12C=0 or merge), or stored by the window-store launch from its argument (`wave12c`)
     attn: Buf,
     /// [rows] [`SampleDraw`], then [rows][2] u32 (token, non-finite flag): the device side of `sample_f32_batch` (draws up, picks back)
     samp: Buf,
     /// pinned: `samp`'s layout again, the draws the host writes and the picks it reads
     samp_host: HostBuf,
-    /// pinned: `attn`'s staging, one region per layer so the async uploads of a step never see a later layer's writes
+    /// pinned: `attn`'s staging, one region per layer so the async uploads of a step never see a later layer's writes (with the Wave 12C window store the
+    /// launch's argument is copied from it instead: nothing is uploaded)
     attn_host: HostBuf,
     /// pinned: the step's inputs, laid out as [`Stage`]
     stage: HostBuf,
@@ -177,6 +178,8 @@ pub struct BatchScratch {
     n_h: usize,
     /// pinned: every Engram layer's rows for the active streams, [engram layer][stream][(ngram - 1) * heads * edim] f32
     eng_host: HostBuf,
+    /// the Wave 12C kernels `DSX_WAVE12C` asks for: (`sparse_attn_merge_rf_batch12c`, `kv_norm_rope_store_batch12c`)
+    k12c: (Option<Kernel>, Option<Kernel>),
 }
 
 /// DSX_BATCH_PROF=1: one line per batched decode step (wall time, CPU worker busy / wait, picks, expert reads)
@@ -199,6 +202,28 @@ fn batch_attn() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DSX_BATCH_ATTN").map_or(true, |v| v != "0"))
 }
+
+/// DSX_WAVE12C (read once; default `1`) picks the Wave 12C kernels of the batched attention, as (merge, descriptors): `1` both, `0` neither (the A/B baseline: the
+/// kernels and the per-layer upload of Wave 11), `merge` or `desc` one of them, to tell their gains apart. Same bits by construction and in host emulation (`nvidia/tools/wave12c_host_emu.sh`);
+/// `tests/gpu_wave12c_merge.rs` is the check to run on a GPU.
+/// * merge: `sparse_attn_merge_rf_batch12c` for `sparse_attn_merge_rf_batch`: the split partials of a (stream, head) are loaded once and their weights computed once, not
+///   by each of the block's 256 threads in S / 4 rounds of dependent loads (1.92 ms a step at B = 8 on the rig).
+/// * desc: the attention descriptors of a layer go to the window-store launch as its argument (`kv_norm_rope_store_batch12c` stores them for the kernels after it)
+///   in place of a `cuMemcpyHtoDAsync` before it: 40 copy-engine round trips a step on the decode stream, each queued behind the swap stream's copies.
+fn wave12c() -> (bool, bool) {
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DSX_WAVE12C").as_deref() {
+        Ok("0") => (false, false),
+        Ok("merge") => (true, false),
+        Ok("desc") => (false, true),
+        _ => (true, true),
+    })
+}
+/// Streams whose descriptors one `kv_norm_rope_store_batch12c` launch takes (`BATCH_ATTN_PACK` in batch32_kernels.cuh): every stream a step can hold
+const PACK_ROWS: usize = MAX_BATCH;
+const _: () = assert!(PACK_ROWS == 32 && std::mem::size_of::<[AttnDesc; PACK_ROWS]>() == 1280);
+/// `MERGE12C_S` in batch32_kernels.cuh sizes the merge's shared arrays by the splits a stream can have: a larger `ATTN_SPLITS_MAIN` needs it raised
+const _: () = assert!(ATTN_SPLITS_MAIN == 64);
 
 /// DSX_BATCH_FUSE=0 (read once): the launches the step merged stay apart, as before: hc_pre and rmsnorm (`hc_pre_norm_rows`), and the f16
 /// conversion of an activation shared by two fused Q6 GEMMs (q_a / kv, q_b / idx_q_b). Same bits either way; the switch is the A/B baseline.
@@ -371,6 +396,10 @@ impl BatchScratch {
             rows,
             n_h: rows * c.hc * c.dim,
             eng_host: HostBuf::new(4 * rows * c.engram_layers.len() * eng_per.max(1))?,
+            k12c: {
+                let (merge, desc) = wave12c();
+                (if merge { Some(g.kernel("sparse_attn_merge_rf_batch12c")?) } else { None }, if desc { Some(g.kernel("kv_norm_rope_store_batch12c")?) } else { None })
+            },
         };
         let got: usize = [&s.h, &s.x, &s.a, &s.qr, &s.q, &s.kv, &s.o, &s.r, &s.iq, &s.mix_a, &s.mix_f, &s.pos, &s.tokp, &s.eng_in, &s.eng_kv, &s.logits, &s.hc_part, &s.hc_cnt, &s.attn, &s.samp].iter().map(|b| b.bytes).sum();
         ensure!(got == Self::estimate_bytes(gm.m, rows), "BatchScratch::estimate_bytes ({}) is out of step with what new allocated ({got})", Self::estimate_bytes(gm.m, rows));
@@ -955,15 +984,38 @@ impl GpuModel<'_> {
             }
             if batched {
                 let l = &self.layers[li];
-                self.g.htod(descs_dev, &descs[..b])?;
                 // every stream's window row in one launch
-                self.g.launch(
-                    self.k["kv_norm_rope_store_batch"],
-                    (b as u32, 1, 1),
-                    1024,
-                    0,
-                    &[Arg::P(scratch.kv.ptr), Arg::P(l.kv_norm.ptr), Arg::I(hd as i32), Arg::F(c.eps), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::P(descs_dev), Arg::I(w as i32)],
-                )?;
+                if let Some(k) = scratch.k12c.1.filter(|_| b <= PACK_ROWS) {
+                    // Wave 12C: the descriptors are the launch's argument, and the kernel stores them in `descs_dev` for the two kernels after it in the stream
+                    let mut pk = [AttnDesc::default(); PACK_ROWS];
+                    pk[..b].copy_from_slice(&descs[..b]);
+                    self.g.launch(
+                        k,
+                        (b as u32, 1, 1),
+                        1024,
+                        0,
+                        &[
+                            Arg::P(scratch.kv.ptr),
+                            Arg::P(l.kv_norm.ptr),
+                            Arg::I(hd as i32),
+                            Arg::F(c.eps),
+                            Arg::P(f.ptr),
+                            Arg::I(c.rope_dim as i32),
+                            Arg::Raw(pk.as_ptr() as usize),
+                            Arg::P(descs_dev),
+                            Arg::I(w as i32),
+                        ],
+                    )?;
+                } else {
+                    self.g.htod(descs_dev, &descs[..b])?;
+                    self.g.launch(
+                        self.k["kv_norm_rope_store_batch"],
+                        (b as u32, 1, 1),
+                        1024,
+                        0,
+                        &[Arg::P(scratch.kv.ptr), Arg::P(l.kv_norm.ptr), Arg::I(hd as i32), Arg::F(c.eps), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::P(descs_dev), Arg::I(w as i32)],
+                    )?;
+                }
                 // Attention and merge per chunk of MAXT streams: every stream of a chunk keeps its split partials in a slot of
                 // `attn_part` (the 8 `ATTN_SPLITS_MAIN`-split slots it has always had), so the buffer, and with it the
                 // experts' placement, is the same as without batching. Each stream runs its own split count (`attn_splits`),
@@ -980,7 +1032,7 @@ impl GpuModel<'_> {
                         &[Arg::P(scratch.q.ptr + (c0 * nh * hd * 4) as u64), Arg::P(scratch.tokp.ptr + (c0 * 256 * 4) as u64), Arg::I(256), Arg::I(w as i32), Arg::P(self.attn_part.ptr), Arg::I(part_ld as i32), Arg::P(dc), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale)],
                     )?;
                     self.g.launch(
-                        self.k["sparse_attn_merge_rf_batch"],
+                        scratch.k12c.0.unwrap_or(self.k["sparse_attn_merge_rf_batch"]),
                         (n as u32, nh as u32, 1),
                         (hd / 2) as u32,
                         0,
