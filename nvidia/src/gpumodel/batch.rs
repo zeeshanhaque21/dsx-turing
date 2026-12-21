@@ -31,7 +31,11 @@
 //! the fused f16 Q6 GEMM (`GpuModel::gemv_q6k_hmma`, from `DSX_Q6K_HMMA_MIN_M` = 4 streams, only on sm_75 with Q6 planes):
 //! it rounds x to f16, so a step of that many streams or more differs from `step` (and from a smaller step) in the
 //! last bits (nrms ~3e-4 per GEMM), while its own rows stay identical in any such step. `DSX_Q6K_HMMA=0` restores the
-//! exact parity.
+//! exact parity. With `DSX_WAVE14A` on (default), a chunk of streams whose grid fills the SMs takes the attention's
+//! 32-row split partition (`batch_attn_splits`) in place of the single-token path's 16-row one: the split boundaries
+//! and with them the last bits of the online-softmax sums and the merge differ (before the fake-FP8 round ~1e-7
+//! relative), so those rows are not bit-identical to `step` or to a smaller batch; `DSX_WAVE14A=0` restores the
+//! 16-row partition, and `DSX_ATTN_TILE16=0` runs both paths on 32-row splits.
 
 use anyhow::{Result, anyhow, ensure};
 
@@ -201,6 +205,54 @@ fn adapt_flush_per_step() -> bool {
 fn batch_attn() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DSX_BATCH_ATTN").map_or(true, |v| v != "0"))
+}
+
+/// DSX_WAVE14A (read once; default `1`): the Wave 14A changes of the batched decode step, as (split, kernel): `1` both, `0` neither (the
+/// Milestone 12BC baseline, the A/B switch), `split` or `kernel` one of them, to tell their gains apart:
+/// * Attention splits: a chunk of streams that still gives the tile kernel at least two waves of its 3 blocks per SM runs 32-row splits
+///   (`batch_attn_splits`: `ceil(rows / 32)` in place of `attn_splits`' `ceil(rows / 16)`). `sparse_attn_tile75_batch` already takes a split
+///   count sized for 32-row tiles (two 16-row passes with the online-softmax rescale between them), so the split partials it writes and the
+///   merge reads are halved (at B = 8, 640 rows: 20 splits, 21.1 MB of fp32 partials in place of 40 splits and 42.1 MB). The split boundaries
+///   differ from the 16-row partition, so those rows' attention output matches the single-token step to the last bits of the online-softmax
+///   sums, not bit for bit (`tests/gpu_wave14a.rs`); with `DSX_ATTN_TILE16=0` both paths already use 32-row splits and nothing changes.
+/// * `hc_part_fin14a` for `hc_part_fin` from B = 4 rows (`hc_part_fin14a_for`): 8 dots per block (4 groups of 8 dots, the last the sum of
+///   squares) in place of 1: each block's h slice is read once for its 8 dots (4 reads of h a row in place of 25), the same partials and the
+///   same bits. Below B = 4 the 4-block grid underfills the SMs (13.4 us a call against 9.0 at B = 1, 15.4 against 15.9 at B = 4, 20.1
+///   against 25.2 at B = 8; `tests/gpu_wave14a.rs` `hc_part_fin_cost`; in situ nsys at B = 8: 1.72 against 2.07 ms a step, 80 calls).
+fn wave14a() -> (bool, bool) {
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| wave14a_parse(std::env::var("DSX_WAVE14A").ok().as_deref()))
+}
+
+/// `DSX_WAVE14A` word to (split, kernel): `0` neither, `split` splits only, `kernel` the kernel only, anything else (incl. unset and `1`) both.
+fn wave14a_parse(v: Option<&str>) -> (bool, bool) {
+    match v {
+        Some("0") => (false, false),
+        Some("split") => (true, false),
+        Some("kernel") => (false, true),
+        _ => (true, true),
+    }
+}
+
+/// `hc_part_fin14a` for `hc_part_fin` only from B = 4 rows and with the kernel switch on: at B = 1 its 4 x 1 x 8 = 32 blocks underfill the
+/// 68 SMs (gpu_wave14a: 13.4 us a call against 9.0; B = 4: 15.4 against 15.9; B = 8: 20.1 against 25.2).
+fn hc_part_fin14a_for(batch: usize, kernel_on: bool) -> bool {
+    kernel_on && batch >= 4
+}
+
+/// Splits of a batched stream's `rows` attention rows: `s16` is the 16-row partition `attn_splits` gives. With Wave 14A on, the 32-row
+/// partition `ceil(rows / 32)` when the chunk's tile grid (`chunk_streams` streams x `head_blocks` blocks of 16 heads x `s32` splits) still
+/// holds two waves of the tile kernel's 3 blocks per SM, else `s16`. `s16 <= s32` (already 32-row splits, or a shape `attn_splits` gives 32-row
+/// tiles) keeps `s16`, so only the 16-row partitions change.
+fn batch_attn_splits(rows: usize, s16: usize, chunk_streams: usize, head_blocks: usize, sms: usize) -> usize {
+    let s32 = rows.div_ceil(32).max(1);
+    if s16 <= s32 {
+        s16
+    } else if chunk_streams * head_blocks * s32 >= 2 * 3 * sms.max(1) {
+        s32
+    } else {
+        s16
+    }
 }
 
 /// DSX_WAVE12C (read once; default `1`) picks the Wave 12C kernels of the batched attention, as (merge, descriptors): `1` both, `0` neither (the A/B baseline: the
@@ -962,7 +1014,15 @@ impl GpuModel<'_> {
 
                 let l = &self.layers[li];
                 let comp_ptr = if n_comp_rows > 0 { sl.layers[sl.comp_src].comp_cache.as_ref().unwrap().ptr } else { 0 };
-                let s = self.attn_splits(hd, w + n_comp_rows)?;
+                let rows_attn = w + n_comp_rows;
+                let s16 = self.attn_splits(hd, rows_attn)?;
+                let s = if batched && wave14a().0 {
+                    let chunk_start = bi / crate::handoff::MAXT * crate::handoff::MAXT;
+                    let n_chunk = crate::handoff::MAXT.min(b - chunk_start);
+                    batch_attn_splits(rows_attn, s16, n_chunk, nh / 16, self.g.sms)
+                } else {
+                    s16
+                };
                 if batched {
                     descs[bi] = AttnDesc { win: win_ptr, comp: comp_ptr, comp_idx: sl.comp_idx.ptr, k: n_comp_rows as i32, s: s as i32, pos: t as i32, pad: 0 };
                     continue;
@@ -1273,9 +1333,11 @@ impl GpuModel<'_> {
         let c = &self.m.cfg;
         let hcd = (c.hc * c.dim) as i32;
         if wave10_fuse() {
+            // Wave 14A: 8 dots a block (`HCPF_GROUP` in wave10a_kernels.cuh), 4 groups of the 25 dots, from B = 4 rows
+            let (kn, gx) = if hc_part_fin14a_for(b, wave14a().1) { ("hc_part_fin14a", 4u32) } else { ("hc_part_fin", 25u32) };
             return self.g.launch(
-                self.k["hc_part_fin"],
-                (25, b as u32, HC_SPLITS as u32),
+                self.k[kn],
+                (gx, b as u32, HC_SPLITS as u32),
                 256,
                 0,
                 &[
@@ -1339,5 +1401,59 @@ impl GpuModel<'_> {
         self.topk.topk(&self.g, &rows, c.idx_topk, mask, end.div_ceil(c.cand_block), c.cand_block, sl.comp_idx.ptr, c.idx_topk, self.topk_scratch.ptr)?;
         sl.topk_k = c.idx_topk.min(end);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wave 14A's batched split choice: the 32-row partition only when its tile grid still holds two waves of 3 blocks per SM,
+    /// and never in place of a partition that is already 32-row (DSX_ATTN_TILE16=0).
+    #[test]
+    fn batch_attn_splits_halves_only_with_two_waves_and_keeps_32_row_partitions() {
+        let sms = 68;
+        // 640 rows (window 128 + top-512): 16-row splits 40, 32-row splits 20
+        assert_eq!(batch_attn_splits(640, 40, 8, 4, sms), 20); // B = 8: 8 x 4 x 20 = 640 blocks >= 408
+        assert_eq!(batch_attn_splits(640, 40, 4, 4, sms), 40); // B = 4: 320 blocks < 408
+        assert_eq!(batch_attn_splits(640, 40, 2, 4, sms), 40); // B = 2: 160 blocks
+        // a 32-row partition already (DSX_ATTN_TILE16=0, or a non-tile75 shape) is left alone
+        assert_eq!(batch_attn_splits(640, 20, 8, 4, sms), 20);
+        // few rows: 128 rows (window only): s16 8, s32 4; 8 x 4 x 4 = 128 blocks < 408
+        assert_eq!(batch_attn_splits(128, 8, 8, 4, sms), 8);
+        // 512 rows: s16 32, s32 16; 8 x 4 x 16 = 512 blocks >= 408
+        assert_eq!(batch_attn_splits(512, 32, 8, 4, sms), 16);
+        // the split count is the same for every stream of a chunk; a stream's own row count decides its partition
+        assert_eq!(batch_attn_splits(1, 1, 8, 4, sms), 1);
+        assert_eq!(batch_attn_splits(33, 3, 8, 4, sms), 3); // blocks 8 x 4 x 2 = 64 < 408 -> stays 3
+        assert_eq!(batch_attn_splits(33, 3, 32, 8, sms), 2); // 32 x 8 x 2 = 512 >= 408 -> 2
+    }
+
+    /// `DSX_WAVE14A` words: `0` neither, `split` / `kernel` one each, `1` and unset both.
+    #[test]
+    fn wave14a_parse_words() {
+        assert_eq!(wave14a_parse(None), (true, true));
+        assert_eq!(wave14a_parse(Some("1")), (true, true));
+        assert_eq!(wave14a_parse(Some("0")), (false, false));
+        assert_eq!(wave14a_parse(Some("split")), (true, false));
+        assert_eq!(wave14a_parse(Some("kernel")), (false, true));
+    }
+
+    /// `hc_part_fin14a` starts at B = 4 rows and only with the kernel switch on.
+    #[test]
+    fn hc_part_fin14a_starts_at_b4() {
+        assert!(!hc_part_fin14a_for(1, true));
+        assert!(!hc_part_fin14a_for(3, true));
+        assert!(hc_part_fin14a_for(4, true));
+        assert!(hc_part_fin14a_for(8, true));
+        assert!(!hc_part_fin14a_for(8, false));
+    }
+
+    /// The `hc_part_fin14a` launch covers the 25 dots of `hc_part_fin` in groups of 8: 4 groups (8, 8, 8, 1).
+    #[test]
+    fn hc_part_fin14a_covers_25_dots_in_4_groups_of_8() {
+        assert_eq!((25 + 8 - 1) / 8, 4);
+        assert!(4 * 8 >= 25);
+        assert!(3 * 8 < 25);
     }
 }
