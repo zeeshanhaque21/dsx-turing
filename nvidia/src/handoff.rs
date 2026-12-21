@@ -108,6 +108,12 @@ pub const DEFER_ON: usize = NTOK + 4;
 /// the worker reads it only after the pass's route flag. Only batched steps stream experts through the GPUs.
 pub const BATCH_ON: usize = NTOK + 8;
 
+/// Wave 15A: the main GPU's par stream raises this per batched layer (sequence number) once its copy of the layer's expert
+/// input `x` (`XCH_X`) has landed in mapped host memory, before `route` is raised: the aux GPU waits on it and starts its
+/// own `x` copy (or quantize-from-exchange kernel) while the main GPU is still finishing the router and the rest of the
+/// publish. Writes only this word; shares the `ntok` line, on its own 4-byte word above `DEFER_ON` and `BATCH_ON`.
+pub const XREADY: usize = NTOK + 12;
+
 pub struct Xch {
     pub buf: HostBuf,
     pub dim: usize,
@@ -748,6 +754,8 @@ mod tests {
         assert!(DEFER_ON > NTOK && DEFER_ON + 4 <= NTOK + 64);
         // BATCH_ON shares NTOK's line with DEFER_ON, on a word of its own (the kernels write only the NTOK word)
         assert!(BATCH_ON > NTOK && BATCH_ON + 4 <= NTOK + 64 && BATCH_ON != DEFER_ON && (BATCH_ON as isize - DEFER_ON as isize).abs() >= 4 && BATCH_ON % 4 == 0);
+        // Wave 15A: XREADY is on the ntok line too, a word of its own above BATCH_ON
+        assert!(XREADY == NTOK + 12 && XREADY + 4 <= NTOK + 64 && (XREADY as isize - BATCH_ON as isize) >= 4 && XREADY % 4 == 0);
         assert!(MAXT <= MAX_BATCH);
     }
 

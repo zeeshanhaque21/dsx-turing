@@ -344,6 +344,8 @@ struct Aux {
 struct AuxPlan {
     t: usize,
     use_tp2: bool,
+    /// a batched decode step (`decode_batch_step`: GPU0 publishes each layer's x on its par stream, raising `XREADY`)
+    batch_decode: bool,
     pos: usize,
     seq_base: u32,
     /// `tp2.attn_seq` at the call
@@ -391,6 +393,11 @@ impl AuxJob {
 fn run_aux_plan(m: &Model, xch: &crate::handoff::Xch, aux: &[Aux], tp2: Option<&tp2::Tp2State>, hp: &[i32], plan: &AuxPlan) -> Result<()> {
     let c = &m.cfg;
     let t = plan.t;
+    let w15 = wave15a();
+    // Wave 15A (fast stores, up to MAXT tokens, no Dense-TP2): `y` writes the aux sum straight into the exchange; `pub` starts
+    // the aux GPU's x copy on XREADY (GPU0's par stream copied it before route) and `x` reads x straight from the exchange
+    let direct_base = !plan.use_tp2 && t <= crate::handoff::MAXT;
+    let pub_ok = w15.publish && plan.batch_decode && !plan.use_tp2 && t > 1 && t <= crate::handoff::MAXT;
     for (i, a) in aux.iter().enumerate() {
         let (g1, s1) = (&a.g, &a.exp);
         // this thread's current context: `wait_value` / `write_value` do not bind one themselves
@@ -399,6 +406,7 @@ fn run_aux_plan(m: &Model, xch: &crate::handoff::Xch, aux: &[Aux], tp2: Option<&
         if let Some(tp2) = tp2 {
             g1.htod(tp2.tokp.ptr, &hp[..c.window + 2])?;
         }
+        let fast = direct_base && s1.fast_store();
         for (vi, &(li, pass)) in plan.visits.iter().enumerate() {
             let seq = plan.seq_base + vi as u32 + 1;
             if let Some(tp2) = tp2 {
@@ -406,30 +414,49 @@ fn run_aux_plan(m: &Model, xch: &crate::handoff::Xch, aux: &[Aux], tp2: Option<&
                 let aseq = plan.attn_seq + li as u32 + 1;
                 tp2.enqueue_attn_gpu1(g1, m, li, plan.pos, csrc, ncr, hl, ncdst, is_idx, aseq)?;
             }
-            g1.wait_value(a.xdev + crate::handoff::ROUTE as u64, seq)?;
             let ev = |k: usize| if a.ev.is_empty() || pass > 0 { Ok(()) } else { g1.record(a.ev[li * 4 + k], false) };
+            let direct = fast && !s1.is_t16_layer(li);
+            // x read straight from the exchange where `pub` is not already hiding its copy (single-token steps, or DSX_WAVE15A=x)
+            let x_direct = direct && w15.x && !pub_ok;
+            let x_ptr = if x_direct { a.xdev + crate::handoff::X as u64 } else { s1.x.ptr };
+            let out_ptr = if direct && w15.y { a.xdev + crate::handoff::aux_y(i, c.dim) as u64 } else { s1.out.ptr };
+            if !pub_ok {
+                g1.wait_value(a.xdev + crate::handoff::ROUTE as u64, seq)?;
+            } else {
+                // pub: x lands before route, start its copy on the earlier flag
+                g1.wait_value(a.xdev + crate::handoff::XREADY as u64, seq)?;
+            }
             ev(0)?;
+            if !x_direct {
+                g1.htod(s1.x.ptr, xch.x(t))?;
+            }
+            if pub_ok {
+                g1.wait_value(a.xdev + crate::handoff::ROUTE as u64, seq)?;
+            }
             g1.htod(s1.sel.ptr, xch.sel(t * c.top_k))?;
             g1.htod(s1.wts.ptr, xch.wts(t * c.top_k))?;
-            g1.htod(s1.x.ptr, xch.x(t))?;
             ev(1)?;
             let timed = if t == 1 && pass == 0 && plan.tier_sample == Some(li) { a.tev } else { None };
             if let Some([e0, _]) = timed {
                 g1.record(e0, false)?;
             }
-            if t == 1 {
-                s1.run_device(g1, li, s1.sel.ptr, s1.wts.ptr, c.top_k, s1.x.ptr, s1.out.ptr)?;
+            if direct {
+                s1.run_device_fast_host(g1, li, s1.sel.ptr, s1.wts.ptr, c.top_k, t, x_ptr, out_ptr)?;
+            } else if t == 1 {
+                s1.run_device(g1, li, s1.sel.ptr, s1.wts.ptr, c.top_k, x_ptr, out_ptr)?;
                 if let Some(tp2) = tp2 {
                     tp2.enqueue_shared_gpu1(g1, m, li, s1.x.ptr, s1.out.ptr)?;
                 }
             } else {
-                s1.run_device_fast(g1, li, s1.sel.ptr, s1.wts.ptr, c.top_k, t, s1.x.ptr, s1.out.ptr)?;
+                s1.run_device_fast(g1, li, s1.sel.ptr, s1.wts.ptr, c.top_k, t, x_ptr, out_ptr)?;
             }
             if let Some([_, e1]) = timed {
                 g1.record(e1, false)?;
             }
             ev(2)?;
-            g1.dtoh(xch.y_aux(i, t), s1.out.ptr)?;
+            if !(direct && w15.y) {
+                g1.dtoh(xch.y_aux(i, t), s1.out.ptr)?;
+            }
             ev(3)?;
             g1.write_value(a.xdev + crate::handoff::aux_flag(i) as u64, seq)?;
         }
@@ -515,6 +542,56 @@ pub const KERNELS: &[&str] = &[
 pub(crate) fn wave10_fuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DSX_WAVE10_FUSE").map_or(true, |v| v != "0"))
+}
+
+/// DSX_WAVE15A (read once; default `1` = `pub` + `y`): the batched decode step's aux exchange and layer publish, in place of the
+/// copy-engine round trips a layer (`y` device -> host, and the main GPU's copy of `x` in `publish_route`; 160 copies and 1.19 ms
+/// of GPU1 memcpy a step at B = 8 on the RTX 2080 Ti rig). Same kernels, same bits. Words (comma separated): `0` none (the A/B
+/// baseline); `1`/`all` (unset) `pub` + `y`:
+/// * `pub` (default): the main GPU's `x` copy to the exchange runs on its par stream beside the router GEMV and topk, and raises
+///   `XREADY` before `route`; the aux GPU starts its `x` copy on `XREADY`, so the copy overlaps the rest of the router.
+///   `publish_route` then only publishes `sel`, `wts` and the flag (`copy_x = 0`). Batched decode steps of 2..=32 rows.
+/// * `y` (default): the aux Gpu's down kernel (`moe_down_fast`, `moe_down_fast_iq1s`) stores `out` straight into the exchange's
+///   aux slot with a system-scope fence before the stream raises its flag, and the `y` device -> host copy is not made.
+/// * `x` (opt-in, off by default): the aux GPU's `quant_act` reads `x` straight from the exchange (`xdev + XCH_X`) in place of
+///   its `x` copy, where `pub` is not already hiding that copy (single-token steps, or `DSX_WAVE15A=x`). With `pub` on, the
+///   early copy is hidden under the router and direct reads cost more (quant_act +13 us a call) than they save.
+/// Only for a fast (repacked) store, a non-T16 layer and at most `MAXT` tokens (longer batches and Dense-TP2 keep their copies).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Wave15a {
+    pub x: bool,
+    pub y: bool,
+    /// par-stream `x` publish overlapped with the router, and the aux GPU's early `x` copy on `XREADY`
+    pub publish: bool,
+}
+
+pub(crate) fn wave15a() -> Wave15a {
+    static ON: std::sync::OnceLock<Wave15a> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| wave15a_parse(std::env::var("DSX_WAVE15A").ok().as_deref()))
+}
+
+/// `DSX_WAVE15A` word to its switches: `0` none, unset or `1`/`all` = `pub` + `y` (the shipped defaults), else the listed words
+/// (`x`, `y`, `pub`).
+fn wave15a_parse(v: Option<&str>) -> Wave15a {
+    let default = Wave15a { x: false, y: true, publish: true };
+    match v {
+        None => default,
+        Some(w) if matches!(w.trim(), "0" | "off" | "false") => Wave15a::default(),
+        Some(w) if matches!(w.trim(), "1" | "all" | "on" | "true") => default,
+        Some(w) => {
+            let mut r = Wave15a::default();
+            for part in w.split(',') {
+                match part.trim() {
+                    "1" | "all" | "on" | "true" => return default,
+                    "x" => r.x = true,
+                    "y" => r.y = true,
+                    "pub" | "publish" => r.publish = true,
+                    _ => {}
+                }
+            }
+            r
+        }
+    }
 }
 
 /// The rows the fused Q6 GEMM's f16 copy in `actq` was made from: (x pointer, row stride in floats, row count). `gemv_t_b_act` threads it from one
@@ -612,9 +689,10 @@ fn q6k_k512() -> u8 {
 
 /// the k512 kernel that DSX_Q6K_K512 (`mode`) puts in place of the m8 kernel `kn` (`bn` rows per block) of a dense matrix of `rows` rows and `k` columns (`k % 256 == 0`); None keeps `kn`. The k512 kernel
 /// keeps the rows per block, so every row has the bits of the m8 kernel (Wave 11B's table: r16 wins on 2304 and 5120 rows, r32 on 8192 rows and up, the m8 rule's own split). The head (`Q6K_HEAD_ROWS` rows
-/// or more) is `q6k_head_kernel`'s; k % 512 == 256 takes the k512t kernel and only in mode 2.
+/// or more) is `q6k_head_kernel`'s; k % 512 == 256 takes the k512t kernel and only in mode 2. A k8192 r16 matrix (the o_b projection, 5120 rows) keeps its m8_r16 kernel: in situ timing
+/// on the RTX 2080 Ti rig put m8_r16 at 75.4 us a call against 76.9 us for k512 (Wave 12B, reconfirmed in Wave 15A: 3.014 ms against 3.077 ms a step, 40 calls).
 pub fn q6k_dense_k512_kernel(kn: &str, bn: usize, rows: usize, k: usize, mode: u8) -> Option<&'static str> {
-    if mode == 0 || rows >= Q6K_HEAD_ROWS || !kn.starts_with("q6k_gemm_hmma75_m8_") {
+    if mode == 0 || rows >= Q6K_HEAD_ROWS || !kn.starts_with("q6k_gemm_hmma75_m8_") || (bn == 16 && k >= 8192) {
         return None;
     }
     match (bn, k % 512 == 0, mode) {
@@ -1528,15 +1606,24 @@ impl<'m> GpuModel<'m> {
     /// runs the upper half of attention (q_b, sparse_attn, o_a, o_b) and the upper half of the shared expert.
     /// Inline on the calling thread; `step_inner` hands the same work to the aux-enqueue thread (`aux_start`).
     fn enqueue_aux(&self, t: usize) -> Result<()> {
+        self.enqueue_aux_plan(t, false)
+    }
+
+    /// `enqueue_aux` for a batched decode step (`decode_batch_step`, rows `t > 1`: the plan may wait on `XREADY`).
+    fn enqueue_aux_batch(&self, t: usize) -> Result<()> {
+        self.enqueue_aux_plan(t, true)
+    }
+
+    fn enqueue_aux_plan(&self, t: usize, batch_decode: bool) -> Result<()> {
         let Some(xch) = self.xch else { return Ok(()) };
-        let plan = self.aux_plan(t);
+        let plan = self.aux_plan_with(t, batch_decode);
         let hp: &[i32] = if plan.use_tp2 { &self.tokp_host.as_slice::<i32>()[..self.m.cfg.window + 2] } else { &[] };
         run_aux_plan(self.m, xch, &self.aux, self.tp2.as_ref(), hp, &plan)
     }
 
     /// What `run_aux_plan` needs from the model for a pass of `t` tokens, by value: every field the pass then changes
     /// (`pos`, `seq_base`, `tp2.attn_seq`, the layers' `n_comp`) is read here, before the walk moves it.
-    fn aux_plan(&self, t: usize) -> AuxPlan {
+    fn aux_plan_with(&self, t: usize, batch_decode: bool) -> AuxPlan {
         let c = &self.m.cfg;
         let use_tp2 = t == 1 && self.tp2_active();
         // Precompute per-layer KV/indexer schedule deterministically from self.pos for GPU1's TP2 attention.
@@ -1573,6 +1660,7 @@ impl<'m> GpuModel<'m> {
         AuxPlan {
             t,
             use_tp2,
+            batch_decode,
             pos: self.pos,
             seq_base: self.seq_base,
             attn_seq: self.tp2.as_ref().map_or(0, |s| s.attn_seq),
@@ -1592,7 +1680,8 @@ impl<'m> GpuModel<'m> {
     /// `aux_start` for a pass of `t` tokens (a batched decode step: `t` rows, no Dense-TP2, so no host rows for GPU1's DMA).
     fn aux_start_t(&mut self, t: usize) -> Result<()> {
         let xch = self.xch.context("aux enqueue needs the exchange")?;
-        let plan = self.aux_plan(t);
+        // t > 1 is the batched decode step (`aux_start_t(1)` is the single-token aux start)
+        let plan = self.aux_plan_with(t, t > 1);
         let hp = &self.tokp_host.as_slice::<i32>()[..self.m.cfg.window + 2];
         let job = AuxJob {
             m: self.m,
@@ -1679,6 +1768,22 @@ impl<'m> GpuModel<'m> {
         let lora = self.cur_lora;
         let sampled = self.cur_pass == 0 && self.tier_sample == Some(li);
         let l = &self.layers[li];
+        // Wave 15A: a batched step copies this layer's x to the exchange on the par stream, beside the router, and raises
+        // XREADY for the aux GPUs before route. The main stream only waits for it just before publish_route, by which time
+        // the router GEMV and topk have hidden the copy. Under DSX_DEFER the copy must also wait for the CPU's XACK of the
+        // previous layer's x (the exchange holds one x slot), as publish_route always did.
+        let x_pub = rows.is_some() && t > 1 && t <= crate::handoff::MAX_BATCH && !self.skip_experts && self.xch.is_some() && wave15a().publish;
+        if x_pub {
+            let xch = self.xch.unwrap();
+            if crate::handoff::defer().is_some() && self.verify_t == 0 && vi > 0 {
+                self.flag_wait(self.xch_dev + crate::handoff::XACK as u64, seq - 1)?;
+            }
+            self.g.par_after_main(self.hc_fork)?;
+            let dst = unsafe { (xch.buf.host_ptr() as *mut u8).add(crate::handoff::X) };
+            self.g.dtoh_par_ptr(dst, x, t * d * 4)?;
+            self.g.write_value_par(self.xch_dev + crate::handoff::XREADY as u64, seq)?;
+            self.g.record_par(self.hc_join)?;
+        }
         self.ev(li, 1)?;
         self.gemv_t(&l.gate_w, x, self.tmp.ptr, t)?;
         let idx_buf = self.tmp2.ptr; // [t][k] i32 then [t][k] f32 at +ROUTE_WTS_OFF
@@ -1747,13 +1852,17 @@ impl<'m> GpuModel<'m> {
             // a batched decode step (its rows are different streams) may stream CPU experts through the GPUs (`pcie_offload`)
             xc.set_batch(rows.is_some());
         }
-        if deferred && vi > 0 {
+        if deferred && vi > 0 && !x_pub {
             self.flag_wait(d0 + crate::handoff::XACK as u64, seq - 1)?;
         }
         if fused {
             self.g.launch(self.k["router_publish"], (1, 1, 1), 1024, 0, &[Arg::P(self.tmp.ptr), Arg::P(self.layers[li].gate_bias.ptr), Arg::P(idx_buf), Arg::P(idx_buf + ROUTE_WTS_OFF), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li)), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32)])?;
         } else {
-            self.g.launch(self.k["publish_route"], (1, 1, 1), 1024, 0, &[Arg::P(idx_buf), Arg::P(idx_buf + ROUTE_WTS_OFF), Arg::I(c.top_k as i32), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32), Arg::I(t as i32)])?;
+            if x_pub {
+                // wait for the par-stream x copy before raising route (the CPU and the aux GPUs read x after route)
+                self.g.wait(self.hc_join, false)?;
+            }
+            self.g.launch(self.k["publish_route"], (1, 1, 1), 1024, 0, &[Arg::P(idx_buf), Arg::P(idx_buf + ROUTE_WTS_OFF), Arg::I(c.top_k as i32), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32), Arg::I(t as i32), Arg::I((!x_pub) as i32)])?;
         }
         let timed = if t == 1 && sampled { self.tev0 } else { None };
         if let Some([a, _]) = timed {
@@ -4737,6 +4846,24 @@ mod verify_q6k_tests {
         }
     }
 
+    /// DSX_WAVE15A words: `0` none, unset / `1` / `all` the shipped `pub` + `y`, else the listed ones (`x`, `y`, `pub`).
+    #[test]
+    fn wave15a_parse_words() {
+        let default = Wave15a { x: false, y: true, publish: true };
+        let none = Wave15a::default();
+        assert_eq!(wave15a_parse(None), default);
+        assert_eq!(wave15a_parse(Some("1")), default);
+        assert_eq!(wave15a_parse(Some("all")), default);
+        assert_eq!(wave15a_parse(Some("0")), none);
+        assert_eq!(wave15a_parse(Some("off")), none);
+        assert_eq!(wave15a_parse(Some("x")), Wave15a { x: true, ..none });
+        assert_eq!(wave15a_parse(Some("y")), Wave15a { y: true, ..none });
+        assert_eq!(wave15a_parse(Some("pub")), Wave15a { publish: true, ..none });
+        assert_eq!(wave15a_parse(Some("pub,y")), default);
+        assert_eq!(wave15a_parse(Some("x,y,pub")), Wave15a { x: true, y: true, publish: true });
+        assert_eq!(wave15a_parse(Some("bogus")), none);
+    }
+
     /// DSX_Q6K_HEAD_OPT replaces only the m8 kernel of a head-sized matrix (65536 rows or more) whose k is a multiple of 512, by the k512 kernel and rows per block the option names
     #[test]
     fn q6k_head_kernel_picks() {
@@ -4761,13 +4888,16 @@ mod verify_q6k_tests {
                 ("kv", 512, 5120, "q6k_gemm_hmma75_m8_r16_k512"),
                 ("q_a", 1280, 5120, "q6k_gemm_hmma75_m8_r16_k512"),
                 ("sh_gate / sh_up", 2304, 5120, "q6k_gemm_hmma75_m8_r16_k512"),
-                ("o_b", 5120, 8192, "q6k_gemm_hmma75_m8_r16_k512"),
                 ("o_a", 8192, 4096, "q6k_gemm_hmma75_m8_r32_k512"),
             ] {
                 for mode in [1, 2] {
                     assert_eq!(pick(rows, k, t, mode), Some(want), "{name} at {t} rows of x, mode {mode}");
                 }
                 assert_eq!(pick(rows, k, t, 0), None, "{name}: DSX_Q6K_K512=0 keeps the m8 kernel");
+            }
+            // o_b (5120 x 8192): m8_r16 measured faster than k512 in situ (Wave 12B, Wave 15A), so no mode swaps it
+            for mode in [0, 1, 2] {
+                assert_eq!(pick(5120, 8192, t, mode), None, "o_b keeps its m8_r16 kernel (mode {mode}, {t} rows of x)");
             }
             for (name, rows, k, want) in [
                 ("q_b", 32768, 1280, "q6k_gemm_hmma75_m8_r32_k512t"),

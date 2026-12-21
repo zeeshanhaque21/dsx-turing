@@ -924,7 +924,7 @@ extern "C" __global__ void __launch_bounds__(32 * KS) moe_gu_fast(const ExpSlot 
 template <bool DP>
 __device__ __forceinline__ void moe_down_fast_k(const ExpSlot *tab, int layer, int E, const int *plan, int K,
                                                 const uint8_t *store, const int8_t *hq, const float *hd, const short *hs,
-                                                float *out, int inter, int dim, int T, float *part, int *cnt) {
+                                                float *out, int inter, int dim, int T, float *part, int *cnt, int sys) {
   __shared__ int last;
   int n = plan[0], u = blockIdx.y;
   int lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3;
@@ -933,9 +933,14 @@ __device__ __forceinline__ void moe_down_fast_k(const ExpSlot *tab, int layer, i
     int ti = blockIdx.x * ROWT + tt, rt = ti * 16;
     if (rt >= dim) break;
     if (n == 0) {  // nothing resident: zeros
-      if (u == 0)
+      if (u == 0) {
         for (int i = threadIdx.x; i < 16 * T; i += 32 * KS)
           if (rt + (i & 15) < dim) out[(size_t)(i >> 4) * dim + rt + (i & 15)] = 0.f;
+        if (sys) {  // out in mapped host memory (Wave 15A aux exchange): as publish_route, one system fence after a block barrier
+          __syncthreads();
+          if (threadIdx.x == 0) __threadfence_system();
+        }
+      }
       continue;
     }
     const int *ent = plan + 1 + u * PLAN_W;
@@ -981,6 +986,10 @@ __device__ __forceinline__ void moe_down_fast_k(const ExpSlot *tab, int layer, i
         }
         out[(size_t)t * dim + r] = v;
       }
+      if (sys) {  // out in mapped host memory (Wave 15A aux exchange)
+        __syncthreads();
+        if (threadIdx.x == 0) __threadfence_system();
+      }
       if (threadIdx.x == 0) cnt[ti] = 0;
     }
     if (ROWT > 1) __syncthreads();  // `last` and ks_sum's shared sums are rewritten by the next tile
@@ -990,15 +999,15 @@ __device__ __forceinline__ void moe_down_fast_k(const ExpSlot *tab, int layer, i
 extern "C" __global__ void __launch_bounds__(32 * KS) moe_down_fast(const ExpSlot *tab, int layer, int E, const int *plan,
                                                                int K, const uint8_t *store, const int8_t *hq,
                                                                const float *hd, const short *hs, float *out, int inter,
-                                                               int dim, int T, float *part, int *cnt) {
-  moe_down_fast_k<false>(tab, layer, E, plan, K, store, hq, hd, hs, out, inter, dim, T, part, cnt);
+                                                               int dim, int T, float *part, int *cnt, int sys) {
+  moe_down_fast_k<false>(tab, layer, E, plan, K, store, hq, hd, hs, out, inter, dim, T, part, cnt, sys);
 }
 #else
 extern "C" __global__ void __launch_bounds__(32 * KS) moe_down_fast(const ExpSlot *tab, int layer, int E, const int *plan,
                                                                int K, const uint8_t *store, const int8_t *hq,
                                                                const float *hd, const short *hs, float *out, int inter,
-                                                               int dim, int T, float *part, int *cnt) {
-  moe_down_fast_k<true>(tab, layer, E, plan, K, store, hq, hd, hs, out, inter, dim, T, part, cnt);  // SM70: dp4a
+                                                               int dim, int T, float *part, int *cnt, int sys) {
+  moe_down_fast_k<true>(tab, layer, E, plan, K, store, hq, hd, hs, out, inter, dim, T, part, cnt, sys);  // SM70: dp4a
 }
 #endif
 
@@ -1107,7 +1116,7 @@ __device__ __forceinline__ void moe_gu_fast_iq1s_k(const ExpSlot *tab, int layer
 template <bool DP>
 __device__ __forceinline__ void moe_down_fast_iq1s_k(const ExpSlot *tab, int layer, int E, const int *plan, int K, const uint8_t *store,
                                                      const int8_t *hq, const float *hd, const short *hs, float *out, int inter, int dim,
-                                                     int T, float *part, int *cnt) {
+                                                     int T, float *part, int *cnt, int sys) {
   __shared__ int last[2];  // per tile of the block
   __shared__ signed char ord[8 * 8];
   const int nt = (int)blockDim.x, rtn = nt / (32 * KS);
@@ -1115,12 +1124,17 @@ __device__ __forceinline__ void moe_down_fast_iq1s_k(const ExpSlot *tab, int lay
   int lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3;
   if (n > 0 && u >= n) return;
   if (n == 0) {  // nothing resident: zeros
-    if (u == 0)
+    if (u == 0) {
       for (int t = 0; t < rtn; t++) {
         const int rt = ((int)blockIdx.x * rtn + t) * 16;
         for (int i = threadIdx.x; i < 16 * T; i += nt)
           if (rt + (i & 15) < dim) out[(size_t)(i >> 4) * dim + rt + (i & 15)] = 0.f;
       }
+      if (sys) {  // out in mapped host memory (Wave 15A aux exchange): as publish_route, one system fence after a block barrier
+        __syncthreads();
+        if (threadIdx.x == 0) __threadfence_system();
+      }
+    }
     return;
   }
   const int w = (int)threadIdx.x >> 5, ti = (int)blockIdx.x * rtn + w / KS, rt = ti * 16;
@@ -1168,6 +1182,10 @@ __device__ __forceinline__ void moe_down_fast_iq1s_k(const ExpSlot *tab, int lay
       }
       out[(size_t)t * dim + r] = v;
     }
+    if (sys) {  // out in mapped host memory (Wave 15A aux exchange)
+      __syncthreads();
+      if (threadIdx.x == 0) __threadfence_system();
+    }
     if (threadIdx.x == 0) cnt[tj] = 0;
     __syncthreads();  // `ord` is rewritten by the next tile
   }
@@ -1183,8 +1201,8 @@ extern "C" __global__ void __launch_bounds__(32 * KS * 2, 10 / KS) moe_gu_fast_i
 extern "C" __global__ void __launch_bounds__(32 * KS * 2) moe_down_fast_iq1s(const ExpSlot *tab, int layer, int E, const int *plan,
                                                                           int K, const uint8_t *store, const int8_t *hq,
                                                                           const float *hd, const short *hs, float *out, int inter,
-                                                                          int dim, int T, float *part, int *cnt) {
-  moe_down_fast_iq1s_k<false>(tab, layer, E, plan, K, store, hq, hd, hs, out, inter, dim, T, part, cnt);
+                                                                          int dim, int T, float *part, int *cnt, int sys) {
+  moe_down_fast_iq1s_k<false>(tab, layer, E, plan, K, store, hq, hd, hs, out, inter, dim, T, part, cnt, sys);
 }
 #else
 extern "C" __global__ void __launch_bounds__(32 * KS * 2, 10 / KS) moe_gu_fast_iq1s(const ExpSlot *tab, int layer, int E, const int *plan,
@@ -1196,8 +1214,8 @@ extern "C" __global__ void __launch_bounds__(32 * KS * 2, 10 / KS) moe_gu_fast_i
 extern "C" __global__ void __launch_bounds__(32 * KS * 2) moe_down_fast_iq1s(const ExpSlot *tab, int layer, int E, const int *plan,
                                                                           int K, const uint8_t *store, const int8_t *hq,
                                                                           const float *hd, const short *hs, float *out, int inter,
-                                                                          int dim, int T, float *part, int *cnt) {
-  moe_down_fast_iq1s_k<true>(tab, layer, E, plan, K, store, hq, hd, hs, out, inter, dim, T, part, cnt);  // SM70, SM75: dp4a / m8n8k16
+                                                                          int dim, int T, float *part, int *cnt, int sys) {
+  moe_down_fast_iq1s_k<true>(tab, layer, E, plan, K, store, hq, hd, hs, out, inter, dim, T, part, cnt, sys);  // SM70, SM75: dp4a / m8n8k16
 }
 #endif
 
