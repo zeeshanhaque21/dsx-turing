@@ -45,8 +45,9 @@ Experts an adaptive GPU may evict keep a copy in the arena, so the arena is size
 
 ## Prefill
 
-For chunks of at most 512 tokens, the CPU can compute a cost-selected subset of nonresident experts in 16-row
-windows while the GPU streams the rest (`DSX_PREFILL_CPU=0` disables this; `DSX_PREFILL_CPU_MAX_N` sets the cap).
+For chunks of at most 1024 tokens with `DSX_PREFILL_OPT` on (512 with it off, HEAD's cap), the CPU can compute a
+cost-selected subset of nonresident experts in 16-row windows while the GPU streams the rest (`DSX_PREFILL_CPU=0`
+disables this; `DSX_PREFILL_CPU_MAX_N` sets the cap).
 Longer chunks stream all experts no GPU holds from the arena over PCIe while the previous expert computes; the other
 GPUs run their own experts on the chunk's activations in parallel. A fast-linked expert GPU also takes part of the
 stream into its own staging buffers, so both links carry the arena: each streamed expert goes to the GPU whose queued
@@ -69,7 +70,7 @@ with run-to-run noise in the startup measurement.
 | `DSX_AUX_STREAM=1` / `0` | force the other GPUs to take / not take a share of prefill's expert stream regardless of their link |
 | `DSX_STREAM_MAIN_W=x` | weight of the main GPU's link when the stream is split (default 2) |
 | `DSX_PREFILL_CPU=0` | disable CPU assistance for short prefill chunks (enabled by default) |
-| `DSX_PREFILL_CPU_MAX_N=N` | largest chunk eligible for CPU assistance (default 512) |
+| `DSX_PREFILL_CPU_MAX_N=N` | largest chunk eligible for CPU assistance (default 1024 with `DSX_PREFILL_OPT` on, 512 with it off) |
 
 `--gpu0-gb` and `--gpu1-gb` still work as aliases of `--main-gb` and `--aux-gb`.
 

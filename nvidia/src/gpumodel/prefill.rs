@@ -200,6 +200,8 @@ struct Ring {
     tag: std::cell::RefCell<Vec<Option<(usize, usize)>>>,
     /// DSX_PROF: copies queued ahead of the router, slots found already holding their expert, and copies queued late
     prefetched: std::cell::Cell<usize>,
+    /// DSX_PROF, DSX_PREFILL_OPT: copies queued once the layer's split was known (`prefill_kick`; found in place when wanted, so they count as hits too)
+    kicked: std::cell::Cell<usize>,
     hits: std::cell::Cell<usize>,
     misses: std::cell::Cell<usize>,
     /// DSX_PROF: this GPU's expert GEMMs by path: the fused HMMA kernel per tile (HMMA_TILES, HMMA_TILES_IQ1S), dequant + cuBLAS for an
@@ -217,6 +219,7 @@ impl Ring {
             ev_free: (0..slots).map(|_| g.event()).collect::<Result<_>>()?,
             tag: std::cell::RefCell::new(vec![None; slots]),
             prefetched: Default::default(),
+            kicked: Default::default(),
             hits: Default::default(),
             misses: Default::default(),
             gemm_hmma: Default::default(),
@@ -232,6 +235,7 @@ impl Ring {
             ev_free: vec![],
             tag: Default::default(),
             prefetched: Default::default(),
+            kicked: Default::default(),
             hits: Default::default(),
             misses: Default::default(),
             gemm_hmma: Default::default(),
@@ -460,12 +464,22 @@ fn noise_rel(li: usize) -> Option<f32> {
 /// and the streaming aux GPUs. Default 2: an aux GPU also computes its resident experts (twice the main GPU's on 2x
 /// RTX 3090), and on PCIe 3.0 x16 links an expert's compute costs about as much as its copy; best of 1-3 on an 8K
 /// prompt (warm prefill 15.6 s streaming on the main GPU alone, 14.4-15.4 s at 1, 12.9-13.3 s at 2, 13.5 s at 3)
-/// chunks longer than this (DSX_PREFILL_CPU_MAX_N, default 512) stream every expert: on .102 the CPU share helped at
-/// 60-300 tokens (server turns 1137 -> 738 ms, 2227 -> 1698 ms), was 2% slower at 1024 and 5-20% slower at 2048-3000
-/// (few experts have few tokens there, the x download stalls the stream, and the CPU competes for DRAM with the link)
+/// DSX_PREFILL_CPU_MAX_N: chunks longer than this stream every expert. Default 1024 with `DSX_PREFILL_OPT` on, 512
+/// with it off (HEAD's cap, so the kill switch also restores HEAD at 1024). On .102 the CPU share helped at 60-300
+/// tokens (server turns 1137 -> 738 ms, 2227 -> 1698 ms), was 2% slower at 1024 and 5-20% slower at 2048-3000 (few
+/// experts have few tokens there, the x download stalls the stream, and the CPU competes for DRAM with the link); on
+/// 2x RTX 2080 Ti the opt planner's R2 share measured 1891 ms against 2391 ms at 512 (1.26x) at 1024 and 4021 against
+/// 4051 ms at 4096
 fn prefill_cpu_max_n() -> usize {
-    static P: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *P.get_or_init(|| std::env::var("DSX_PREFILL_CPU_MAX_N").ok().and_then(|v| v.parse().ok()).unwrap_or(512))
+    static P: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    if let Some(v) = *P.get_or_init(|| std::env::var("DSX_PREFILL_CPU_MAX_N").ok().and_then(|v| v.parse().ok())) {
+        return v;
+    }
+    if PrefillBufs::opt() {
+        1024
+    } else {
+        512
+    }
 }
 
 /// DSX_PREFILL_CPU=0: prefill streams every expert no GPU holds (no CPU share)
@@ -481,19 +495,173 @@ fn pre_cpu_us() -> f64 {
     *P.get_or_init(|| std::env::var("DSX_PRE_CPU_US").ok().and_then(|v| v.parse().ok()).unwrap_or(200.0))
 }
 
+/// -1: `DSX_PREFILL_OPT` not read yet, else 0 / 1 (`PrefillBufs::opt`)
+static PREFILL_OPT: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+impl PrefillBufs {
+    /// DSX_PREFILL_OPT=0: prefill as it was before Wave 13P (kill switch and the A/B baseline). Default 1:
+    /// - the CPU's share of a layer's experts (`cpu_share`) is balanced against every link that streams (the main GPU's and the
+    ///   streaming aux GPUs'), not the main GPU's alone, and stops where the layer's longer side stops shrinking;
+    /// - the CPU job holds each expert's tokens in one window (`pack_cpu_windows`), so the CPU reads the expert once: windows of 16
+    ///   consecutive rows split an expert's tokens, and it was read once per window its tokens fell in (up to once per token),
+    ///   which the share's cost never counted;
+    /// - an IQ1_S expert the 2-bit shadow covers is charged the R2 kernel's cost (`pre_cpu_cost_r2`);
+    /// - each GPU's first streamed experts start copying as soon as the split is known (`prefill_kick`), ahead of the CPU job's x
+    ///   download and the shared expert, which the links waited for.
+    /// No kernel changes. The kick changes no bit; a different CPU share and windows change which experts the CPU sums and in what
+    /// order, so the f32 sums differ in the last bits (as any other CPU share does).
+    pub fn opt() -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        match PREFILL_OPT.load(Relaxed) {
+            -1 => {
+                let on = !std::env::var("DSX_PREFILL_OPT").is_ok_and(|v| v == "0");
+                PREFILL_OPT.store(on as i8, Relaxed);
+                on
+            }
+            v => v == 1,
+        }
+    }
+
+    /// Switch `opt` for this process, from here on (an in-process A/B: the `gpu_prefill_opt` probe)
+    pub fn set_opt(on: bool) {
+        PREFILL_OPT.store(on as i8, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+// host-begin (the planner below, with its tests at the end of the file, runs on its own: nvidia/tools/prefill_opt_host.sh)
 /// An expert's CPU cost for nt tokens in units of one token's: the multi-token kernel decodes each tile once per up to
 /// 8 tokens (t16k::gemv_multi; cpubench t16 at 14 threads on .102: x1.18 at 2 tokens, x1.67 at 4, x2.66 at 8, x5.29
 /// at 16), linear in between and beyond
 fn pre_cpu_cost(nt: usize) -> f64 {
-    const P: [(f64, f64); 5] = [(1.0, 1.0), (2.0, 1.18), (4.0, 1.67), (8.0, 2.66), (16.0, 5.29)];
+    curve(&[(1.0, 1.0), (2.0, 1.18), (4.0, 1.67), (8.0, 2.66), (16.0, 5.29)], nt)
+}
+
+/// `p` (points in increasing tokens) interpolated at `nt` tokens, and extended past its last point with the slope of its last interval
+fn curve(p: &[(f64, f64); 5], nt: usize) -> f64 {
     let x = nt as f64;
-    for w in P.windows(2) {
+    for w in p.windows(2) {
         if x <= w[1].0 {
             return w[0].1 + (x - w[0].0) / (w[1].0 - w[0].0) * (w[1].1 - w[0].1);
         }
     }
-    P[4].1 + (x - 16.0) * (P[4].1 - P[3].1) / 8.0
+    p[4].1 + (x - p[4].0) * (p[4].1 - p[3].1) / (p[4].0 - p[3].0)
 }
+
+/// `pre_cpu_cost` for an IQ1_S expert the 2-bit shadow covers (`rows_iq1_s_r2`), all its tokens in one window. The kernel reads the
+/// expert once for every token it takes and is DRAM bound until its arithmetic catches up: llvm-mca's Broadwell cycles per 74-byte
+/// block are 25.1 at 1 token, 65 at 4 and 115 at 8 (x1.19 for the measured one-token speedup, 2.01x against the model's 2.39x),
+/// against the ~65 cycles a block gets at the 48.2 GB/s the pool reads: free to 2 tokens, x1.2 at 4, x2.1 at 8, x3.9 at 16, where
+/// T16's curve above is x1.67 / x2.66 / x5.29. From the model, not measured on the rig: `gpu_prefill_opt` sweeps `DSX_PRE_CPU_US_R2`.
+fn pre_cpu_cost_r2(nt: usize) -> f64 {
+    curve(&[(1.0, 1.0), (2.0, 1.0), (4.0, 1.2), (8.0, 2.1), (16.0, 3.9)], nt)
+}
+
+/// DSX_PRE_CPU_US_R2: the R2 kernel's time for one expert and one token in prefill with the links streaming beside it (default 250:
+/// an R2 expert of Maya-XS is 10.6 MB, 220 us at the pool's 48.2 GB/s and 300 us at the 35 GB/s the 55 GB/s DRAM leaves while the
+/// two links read 20 GB/s of it; DSX_PRE_CPU_US, 200, is T16's on a 12700K). `DSX_PRE_CPU_US` set still wins.
+fn pre_cpu_us_r2() -> f64 {
+    static P: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var("DSX_PRE_CPU_US_R2").ok().and_then(|v| v.parse().ok()).unwrap_or(250.0))
+}
+
+/// The experts the CPU takes of `cand` (expert, tokens, bytes a link carries; sorted by tokens, which is cheapest first while the cost only grows with tokens).
+/// `link_bps`: what the links that stream carry in all, `cost(e, nt)`: the CPU's seconds for expert `e` with `nt` tokens. `legacy` is
+/// the old rule: take the next expert while the CPU's time stays under what is left of the links' (the layer waits on whichever side is
+/// longer, so that leaves the CPU a margin of the expert it did not take); else take it while it shortens the layer's longer side.
+/// The first expert that is refused ends the loop. With a cost that only grows with tokens the rest would be refused too; with a cost that differs by expert
+/// (R2 or not) it can stop early, which leaves the layer no longer than it was, only not as short as it could be.
+fn cpu_share(cand: &[(usize, usize, f64)], link_bps: f64, cost: impl Fn(usize, usize) -> f64, legacy: bool) -> Vec<usize> {
+    let mut link_s: f64 = cand.iter().map(|c| c.2 / link_bps).sum();
+    let mut cpu_s = 0.0;
+    let mut taken = vec![];
+    for &(e, nt, bytes) in cand {
+        let (cc, cl) = (cost(e, nt), bytes / link_bps);
+        let go = if legacy {
+            cpu_s + cc <= link_s - cl
+        } else {
+            (cpu_s + cc).max(link_s - cl) < cpu_s.max(link_s)
+        };
+        if !go {
+            break;
+        }
+        cpu_s += cc;
+        link_s -= cl;
+        taken.push(e);
+    }
+    taken
+}
+
+/// One window of the CPU job: the original rows whose x it holds (in this order), and its experts with their routing weights over
+/// those rows ([expert][row], 0 where a row is not routed to it), as `PrefillJob.windows` takes them
+#[derive(Debug, PartialEq)]
+struct CpuWindow {
+    rows: Vec<usize>,
+    ids: Vec<usize>,
+    w: Vec<f32>,
+}
+
+/// The CPU experts (`(expert, rows, routing weights)`) in windows of at most `mw` rows with each expert's rows in one window (an
+/// expert of more than `mw` rows takes `ceil(rows / mw)`): the CPU reads an expert once per window it is in, so an expert's tokens
+/// that sit in different row windows cost a read each. An expert goes to the window that has most of its rows already (and room for
+/// the rest), else a window of its own; a row can sit in several windows (its x is copied into each).
+fn pack_cpu_windows(experts: &[(usize, &[i32], &[f32])], mw: usize) -> Vec<CpuWindow> {
+    struct Win {
+        rows: Vec<usize>,
+        slot: std::collections::HashMap<usize, usize>,
+        ex: Vec<(usize, Vec<(usize, f32)>)>,
+    }
+    let mut wins: Vec<Win> = vec![];
+    for &(e, rows, w) in experts {
+        for (rc, wc) in rows.chunks(mw).zip(w.chunks(mw)) {
+            // (rows the window lacks, window index) of the window with most of rc and room for the rest
+            let best = wins
+                .iter()
+                .enumerate()
+                .map(|(i, win)| (rc.iter().filter(|&&r| !win.slot.contains_key(&(r as usize))).count(), i))
+                .filter(|&(miss, i)| wins[i].rows.len() + miss <= mw)
+                .min();
+            let i = match best {
+                Some((_, i)) => i,
+                None => {
+                    wins.push(Win {
+                        rows: vec![],
+                        slot: Default::default(),
+                        ex: vec![],
+                    });
+                    wins.len() - 1
+                }
+            };
+            let win = &mut wins[i];
+            let mut at = vec![];
+            for (&r, &x) in rc.iter().zip(wc) {
+                let r = r as usize;
+                let s = *win.slot.entry(r).or_insert_with(|| {
+                    win.rows.push(r);
+                    win.rows.len() - 1
+                });
+                at.push((s, x));
+            }
+            win.ex.push((e, at));
+        }
+    }
+    wins.into_iter()
+        .map(|win| {
+            let t = win.rows.len();
+            let mut w = vec![0f32; win.ex.len() * t];
+            for (i, (_, at)) in win.ex.iter().enumerate() {
+                for &(s, x) in at {
+                    w[i * t + s] = x;
+                }
+            }
+            CpuWindow {
+                rows: win.rows,
+                ids: win.ex.iter().map(|x| x.0).collect(),
+                w,
+            }
+        })
+        .collect()
+}
+// host-end
 
 /// tokens per pass of the decode kernels over prefill's few-token resident experts
 const PRE_DEV_TB: usize = 64;
@@ -704,6 +872,33 @@ impl GpuModel<'_> {
                 }
                 self.ring_copy(g, ring, b, li, e)?;
                 ring.prefetched.set(ring.prefetched.get() + 1);
+            }
+        }
+        self.g.bind();
+        Ok(())
+    }
+
+    /// DSX_PREFILL_OPT: `prefill_prefetch`'s copies, queued once the layer's split is known instead of before its router ran: the
+    /// first streamed experts of each GPU's queue (`main`, `aux[i]`: the spans `prefill_moe` queues, in its order), each into the slot
+    /// `queue_expert` will take it from, ahead of the CPU job's x download, the shared expert and the aux GPUs' setup that the links
+    /// waited for (the expert loop starts behind them). Only from the arena (pinned memory, as in `prefill_prefetch`). A slot that
+    /// already holds its expert is left, and `stage_expert` finds each of these in place, so what is computed and in what order is unchanged.
+    fn prefill_kick(&self, pb: &PrefillBufs, li: usize, main: &[(usize, usize, usize)], aux: &[Vec<(usize, usize, usize)>]) -> Result<()> {
+        let kick = |g: &Gpu, ring: &Ring, store: Option<&crate::experts::GpuExperts>, spans: &[(usize, usize, usize)]| -> Result<()> {
+            let streamed = spans.iter().map(|s| s.0).filter(|&e| store.and_then(|s| s.slot_ptrs(li, e)).is_none());
+            for (b, e) in streamed.take(ring.len()).enumerate() {
+                if self.arena.and_then(|a| a.get(li, e)).is_none() || ring.tag.borrow()[b] == Some((li, e)) {
+                    continue;
+                }
+                self.ring_copy(g, ring, b, li, e)?;
+                ring.kicked.set(ring.kicked.get() + 1);
+            }
+            Ok(())
+        };
+        kick(&self.g, &pb.ring, self.exp0.as_ref(), main)?;
+        for (a, spans) in self.aux.iter().zip(aux) {
+            if let (Some(gp), false) = (a.pre.as_ref(), spans.is_empty()) {
+                kick(&a.g, &gp.ring, Some(&a.exp), spans)?;
             }
         }
         self.g.bind();
@@ -1073,9 +1268,9 @@ impl GpuModel<'_> {
     /// queued late), and which GEMM path each GPU's expert matrices took (fused HMMA per tile, or dequant + cuBLAS)
     fn ring_stats(&self, pb: &PrefillBufs) {
         let line = |name: String, r: &Ring| {
-            let (p, h, m) = (r.prefetched.take(), r.hits.take(), r.misses.take());
+            let (p, k, h, m) = (r.prefetched.take(), r.kicked.take(), r.hits.take(), r.misses.take());
             if p + h + m > 0 {
-                eprintln!("prefill ring {name}: {} slots, {p} experts queued ahead of the router, {h} in place when wanted, {m} queued late", r.len());
+                eprintln!("prefill ring {name}: {} slots, {p} experts queued ahead of the router, {k} right after its split, {h} in place when wanted, {m} queued late", r.len());
             }
             let t = [r.gemm_hmma[0].take(), r.gemm_hmma[1].take(), r.gemm_hmma[2].take()];
             let (big, other) = (r.gemm_big_m.take(), r.gemm_other.take());
@@ -1682,10 +1877,11 @@ impl GpuModel<'_> {
         let mut plan = self.link_plan(n);
         let mut aux_spans: Vec<Vec<(usize, usize, usize)>> = vec![vec![]; self.aux.len()];
         let mut main_spans = Vec::with_capacity(spans.len());
-        // the CPU worker's share: of the experts no GPU holds, those with the fewest tokens, while the CPU's estimated
-        // time (pre_cpu_us per expert-token) stays below what is left for the main GPU's link (a few-token expert
-        // costs the link its whole weight, the CPU only a GEMV per token)
+        // the CPU worker's share: of the experts no GPU holds, those with the fewest tokens (`cpu_share`: while the CPU's estimated
+        // time stays below what is left for the main GPU's link, and with DSX_PREFILL_OPT while it shortens the layer against every
+        // link that streams): a few-token expert costs a link its whole weight, the CPU only a GEMV per token
         let resident = |e: usize| self.resident_any(li, e);
+        let opt = PrefillBufs::opt();
         let mut on_cpu = vec![false; c.n_experts];
         let mut cpu_spans = vec![];
         if self.worker.is_some() && prefill_cpu() && n <= prefill_cpu_max_n() {
@@ -1701,15 +1897,31 @@ impl GpuModel<'_> {
                 })
                 .collect();
             cand.sort_by_key(|c| c.1);
-            let mut link_s: f64 = cand.iter().map(|c| c.2 / link).sum();
-            let mut cpu_s = 0.0;
-            for &(e, nt, bytes) in &cand {
-                let (cc, cl) = (pre_cpu_cost(nt) * pre_cpu_us() * 1e-6, bytes / link);
-                if cpu_s + cc > link_s - cl {
-                    break;
+            let taken = if opt {
+                // every link that streams carries a share of what the CPU leaves (the main GPU's link alone counted twice the time)
+                let step = |gbs: f64| ((gbs / 4.0).round() * 4.0).max(1.0) * 1e9;
+                let agg = link + plan.streamers.iter().map(|&i| step(self.aux[i].pre.as_ref().unwrap().link_gbs)).sum::<f64>();
+                // an IQ1_S expert whose three matrices the 2-bit shadow covers runs the R2 kernel (the shadow is keyed by the arena's bytes,
+                // which is where the CPU job reads them); any other expert keeps the old curve
+                let shadow = crate::cpu::iq1s_shadow::active().filter(|_| crate::cpu::qdot::iq1s_kernel_is_auto());
+                let covered = |e: usize| {
+                    matches!(ml.experts[e].gate.ty, GType::Iq1S)
+                        && shadow.zip(self.arena.and_then(|a| a.get(li, e))).and_then(|(s, [g, u, d])| s.get(g, u, d)).is_some_and(|m| m.iter().all(|x| x.is_some()))
+                };
+                let (us_r2, us) = (if std::env::var_os("DSX_PRE_CPU_US").is_some() { pre_cpu_us() } else { pre_cpu_us_r2() }, pre_cpu_us());
+                let cost = |e: usize, nt: usize| if covered(e) { pre_cpu_cost_r2(nt) * us_r2 * 1e-6 } else { pre_cpu_cost(nt) * us * 1e-6 };
+                let taken = cpu_share(&cand, agg, &cost, false);
+                if std::env::var_os("DSX_PRE_CPU_LOG").is_some() {
+                    let cpu_s: f64 = cand.iter().filter(|c| taken.contains(&c.0)).map(|c| cost(c.0, c.1)).sum();
+                    let link_s: f64 = cand.iter().filter(|c| !taken.contains(&c.0)).map(|c| c.2 / agg).sum();
+                    let r2 = cand.iter().filter(|c| covered(c.0)).count();
+                    eprintln!("pre-cpu share layer {li}: n {n}, {} of {} streamed experts on the CPU ({r2} with the R2 shadow), est CPU {:.1} ms, est links {:.1} ms at {:.1} GB/s", taken.len(), cand.len(), cpu_s * 1e3, link_s * 1e3, agg / 1e9);
                 }
-                cpu_s += cc;
-                link_s -= cl;
+                taken
+            } else {
+                cpu_share(&cand, link, |_, nt| pre_cpu_cost(nt) * pre_cpu_us() * 1e-6, true)
+            };
+            for e in taken {
                 on_cpu[e] = true;
             }
         }
@@ -1728,6 +1940,9 @@ impl GpuModel<'_> {
                 let j = plan.pick(self.expert_bytes(li, e));
                 if j == 0 { main_spans.push(sp) } else { aux_spans[plan.streamers[j - 1]].push(sp) }
             }
+        }
+        if opt && !self.skip_experts {
+            self.prefill_kick(pb, li, &main_spans, &aux_spans)?;
         }
         // GPU0's resident experts with few tokens: decode's T16 kernels over all their picks at once (no f16 copy of the
         // weights, ~7 launches per 64 tokens instead of ~10 per expert); the rest keep dequant + GEMM
@@ -1750,30 +1965,49 @@ impl GpuModel<'_> {
         } else {
             (dev_spans, spans)
         };
-        // the CPU's experts start now, in windows of PREFILL_WINDOW rows, and run through the GPUs' whole layer
+        // the CPU's experts start now, in windows of PREFILL_WINDOW rows (DSX_PREFILL_OPT: windows that hold each expert's rows
+        // together, `pack_cpu_windows`), and run through the GPUs' whole layer
         let cpu_job = !cpu_spans.is_empty();
+        // DSX_PREFILL_OPT: the original row of each row of the job's x (its windows' rows one after the other, a row in as many
+        // windows as hold an expert it is routed to); empty: the job's rows are the chunk's
+        let mut cpu_rows: Vec<usize> = vec![];
         if cpu_job {
-            let mt = crate::cpu::moe::PREFILL_WINDOW;
             let mut job = crate::handoff::PrefillJob { layer: li, n, windows: vec![], x: self.g.download::<f32>(x, n * d)?, out: vec![] };
-            for t0 in (0..n).step_by(mt) {
-                let t = mt.min(n - t0);
-                let (mut ids, mut w) = (vec![], vec![]);
-                for &(e, off, nt) in &cpu_spans {
-                    let rows = &all_rows[off..off + nt];
-                    if !rows.iter().any(|&r| (r as usize) >= t0 && (r as usize) < t0 + t) {
-                        continue;
+            if opt && !dry {
+                let mw = if cpu_spans.iter().any(|&(e, _, _)| crate::t16::k2(ml.experts[e].gate.ty).is_some()) { crate::cpu::moe::PREFILL_WINDOW } else { crate::cpu::moe::MAX_TOKENS };
+                let ex: Vec<(usize, &[i32], &[f32])> = cpu_spans.iter().map(|&(e, off, nt)| (e, &all_rows[off..off + nt], &all_w[off..off + nt])).collect();
+                let mut xs = Vec::with_capacity(n * d);
+                for win in pack_cpu_windows(&ex, mw) {
+                    job.windows.push((cpu_rows.len(), win.rows.len(), win.ids, win.w));
+                    for &r in &win.rows {
+                        xs.extend_from_slice(&job.x[r * d..(r + 1) * d]);
                     }
-                    let i = ids.len();
-                    ids.push(e);
-                    w.resize((i + 1) * t, 0.0);
-                    for (k, &r) in rows.iter().enumerate() {
-                        let r = r as usize;
-                        if r >= t0 && r < t0 + t {
-                            w[i * t + r - t0] = all_w[off + k];
+                    cpu_rows.extend(win.rows);
+                }
+                job.n = cpu_rows.len();
+                job.x = xs;
+            } else {
+                let mt = crate::cpu::moe::PREFILL_WINDOW;
+                for t0 in (0..n).step_by(mt) {
+                    let t = mt.min(n - t0);
+                    let (mut ids, mut w) = (vec![], vec![]);
+                    for &(e, off, nt) in &cpu_spans {
+                        let rows = &all_rows[off..off + nt];
+                        if !rows.iter().any(|&r| (r as usize) >= t0 && (r as usize) < t0 + t) {
+                            continue;
+                        }
+                        let i = ids.len();
+                        ids.push(e);
+                        w.resize((i + 1) * t, 0.0);
+                        for (k, &r) in rows.iter().enumerate() {
+                            let r = r as usize;
+                            if r >= t0 && r < t0 + t {
+                                w[i * t + r - t0] = all_w[off + k];
+                            }
                         }
                     }
+                    job.windows.push((t0, t, ids, w));
                 }
-                job.windows.push((t0, t, ids, w));
             }
             self.worker.as_ref().unwrap().pre.submit(job);
         }
@@ -1924,8 +2158,19 @@ impl GpuModel<'_> {
             }
             // in stream order: the last experts may still be using go (a synchronous copy is not ordered against the
             // stream and overwrote it, nondeterministic outputs); from pageable memory the call returns once staged
-            self.g.htod(pb.go.ptr, &job.out)?;
-            self.g.launch(self.k["add_inplace"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.out.ptr), Arg::P(pb.go.ptr), Arg::I((n * d) as i32)])?;
+            if cpu_rows.is_empty() {
+                self.g.htod(pb.go.ptr, &job.out)?;
+                self.g.launch(self.k["add_inplace"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.out.ptr), Arg::P(pb.go.ptr), Arg::I((n * d) as i32)])?;
+            } else {
+                // DSX_PREFILL_OPT: the job's rows are its windows' one after the other. Each window's sums go to the rows they belong to
+                // (a window's rows are distinct, so scatter_add's writes do not meet; the windows queue one after the other)
+                for &(t0, t, _, _) in &job.windows {
+                    let idx: Vec<i32> = cpu_rows[t0..t0 + t].iter().map(|&r| r as i32).collect();
+                    self.g.htod(pb.go.ptr, &job.out[t0 * d..(t0 + t) * d])?;
+                    self.g.htod(pb.rows.ptr, &idx)?;
+                    self.g.launch(self.k["scatter_add"], ((d as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(pb.go.ptr), Arg::P(pb.rows.ptr), Arg::P(pb.out.ptr), Arg::I(d as i32)])?;
+                }
+            }
         }
         self.finish_moe(pb, r0, n)
     }
@@ -2509,3 +2754,304 @@ mod tests {
         }
     }
 }
+
+// host-test-begin (nvidia/tools/prefill_opt_host.sh runs this module and the planner above on their own, without the crate)
+#[cfg(test)]
+mod opt_tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// `n` rows routed to `top_k` of `ne` experts each (distinct per row): per expert its rows (ascending) and a small-integer weight per row
+    fn routing(rng: &mut Rng, n: usize, ne: usize, top_k: usize) -> Vec<(Vec<i32>, Vec<f32>)> {
+        let mut by = vec![(vec![], vec![]); ne];
+        for r in 0..n {
+            let mut picked = vec![];
+            while picked.len() < top_k {
+                let e = rng.below(ne);
+                if !picked.contains(&e) {
+                    picked.push(e);
+                }
+            }
+            for e in picked {
+                by[e].0.push(r as i32);
+                by[e].1.push(1.0 + rng.below(7) as f32);
+            }
+        }
+        by
+    }
+
+    /// (expert, tokens, bytes) of the experts that got a token, fewest tokens first (the order `prefill_moe` hands `cpu_share`)
+    fn cands(by: &[(Vec<i32>, Vec<f32>)], bytes: f64) -> Vec<(usize, usize, f64)> {
+        let mut c: Vec<_> = by
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !b.0.is_empty())
+            .map(|(e, b)| (e, b.0.len(), bytes))
+            .collect();
+        c.sort_by_key(|c| c.1);
+        c
+    }
+
+    /// seconds of the layer's longer side for the CPU set `taken` (the CPU's experts, the links carry the rest)
+    fn makespan(cand: &[(usize, usize, f64)], taken: &[usize], link_bps: f64, cost: &dyn Fn(usize, usize) -> f64) -> f64 {
+        let cpu: f64 = cand.iter().filter(|c| taken.contains(&c.0)).map(|c| cost(c.0, c.1)).sum();
+        let link: f64 = cand.iter().filter(|c| !taken.contains(&c.0)).map(|c| c.2 / link_bps).sum();
+        cpu.max(link)
+    }
+
+    #[test]
+    fn the_old_cpu_share_rule_is_what_it_was() {
+        // the loop `prefill_moe` had inline before it called cpu_share
+        let old = |cand: &[(usize, usize, f64)], link: f64| {
+            let mut link_s: f64 = cand.iter().map(|c| c.2 / link).sum();
+            let mut cpu_s = 0.0;
+            let mut on = vec![];
+            for &(e, nt, bytes) in cand {
+                let (cc, cl) = (pre_cpu_cost(nt) * 200.0 * 1e-6, bytes / link);
+                if cpu_s + cc > link_s - cl {
+                    break;
+                }
+                cpu_s += cc;
+                link_s -= cl;
+                on.push(e);
+            }
+            on
+        };
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for case in 0..40 {
+            let by = routing(&mut rng, 32 + 16 * case, 256, 6);
+            let cand = cands(&by, 7.14e6);
+            for link in [12e9, 24e9] {
+                assert_eq!(
+                    cpu_share(&cand, link, |_, nt| pre_cpu_cost(nt) * 200.0 * 1e-6, true),
+                    old(&cand, link),
+                    "case {case} link {link}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_new_cpu_share_never_lengthens_a_layer_and_beats_the_old_rule() {
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        let mut took_more = 0;
+        for case in 0..60 {
+            let n = [32, 128, 256, 512][case % 4];
+            let by = routing(&mut rng, n, 256, 6);
+            let cand = cands(&by, 7.14e6);
+            // every third expert has no R2 shadow and costs what T16's curve says, as `prefill_moe` prices a partly covered layer
+            let cost = |e: usize, nt: usize| {
+                if e % 3 == 0 {
+                    pre_cpu_cost(nt) * 200.0 * 1e-6
+                } else {
+                    pre_cpu_cost_r2(nt) * 250.0 * 1e-6
+                }
+            };
+            for link in [12e9, 24e9] {
+                let new = cpu_share(&cand, link, cost, false);
+                let old = cpu_share(&cand, link, cost, true);
+                let (m0, mn, mo) = (
+                    makespan(&cand, &[], link, &cost),
+                    makespan(&cand, &new, link, &cost),
+                    makespan(&cand, &old, link, &cost),
+                );
+                assert!(mn <= m0, "case {case}: the CPU's share must not lengthen the layer ({mn} > {m0})");
+                assert!(mn <= mo, "case {case}: the new rule is the old one's prefix and more ({mn} > {mo})");
+                assert!(
+                    new.len() >= old.len() && new[..old.len()] == old[..],
+                    "case {case}: the old rule's experts come first"
+                );
+                took_more += (new.len() > old.len()) as usize;
+            }
+        }
+        assert!(took_more > 0, "the new rule never took an expert more than the old one");
+    }
+
+    #[test]
+    fn two_links_halve_what_the_cpu_has_to_beat() {
+        let mut rng = Rng(7);
+        let by = routing(&mut rng, 256, 256, 6);
+        let cand = cands(&by, 7.14e6);
+        let cost = |_: usize, nt: usize| pre_cpu_cost_r2(nt) * 250.0 * 1e-6;
+        let one = cpu_share(&cand, 12e9, cost, false);
+        let two = cpu_share(&cand, 24e9, cost, false);
+        assert!(
+            !two.is_empty() && two.len() < one.len(),
+            "a layer's links streaming twice as fast leave the CPU fewer experts: {} against {}",
+            two.len(),
+            one.len()
+        );
+    }
+
+    #[test]
+    fn the_r2_curve_is_free_to_two_tokens_and_under_t16s_after() {
+        assert_eq!(pre_cpu_cost_r2(1), 1.0);
+        assert_eq!(pre_cpu_cost_r2(2), 1.0);
+        assert_eq!(pre_cpu_cost(1), 1.0);
+        let mut last = 0.0;
+        for nt in 1..=64 {
+            let (r2, t16) = (pre_cpu_cost_r2(nt), pre_cpu_cost(nt));
+            assert!(r2 >= last, "the cost never falls with more tokens: {nt}");
+            assert!(nt == 1 || r2 < t16, "R2 is cheaper than T16 from 2 tokens: {nt}: {r2} against {t16}");
+            last = r2;
+        }
+        assert!(
+            (pre_cpu_cost(8) - 2.66).abs() < 1e-12 && (pre_cpu_cost(16) - 5.29).abs() < 1e-12,
+            "the T16 curve is unchanged"
+        );
+        // past 16 tokens each curve goes on at the slope of its 8 to 16 interval
+        assert!((pre_cpu_cost(24) - (5.29 + 8.0 * (5.29 - 2.66) / 8.0)).abs() < 1e-12);
+        assert!((pre_cpu_cost_r2(32) - (3.9 + 16.0 * (3.9 - 2.1) / 8.0)).abs() < 1e-12);
+    }
+
+    /// the (expert, row, weight) triples a list of windows holds, sorted
+    fn triples(wins: &[CpuWindow]) -> Vec<(usize, usize, u32)> {
+        let mut v = vec![];
+        for win in wins {
+            let t = win.rows.len();
+            assert_eq!(win.w.len(), win.ids.len() * t);
+            for (i, &e) in win.ids.iter().enumerate() {
+                for (s, &r) in win.rows.iter().enumerate() {
+                    if win.w[i * t + s] != 0.0 {
+                        v.push((e, r, win.w[i * t + s].to_bits()));
+                    }
+                }
+            }
+        }
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn packed_windows_hold_every_expert_row_once_and_each_expert_in_one_window() {
+        let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+        for (n, mw) in [(32, 16), (256, 16), (256, 32), (512, 32), (100, 7)] {
+            let by = routing(&mut rng, n, 256, 6);
+            // the CPU takes the experts with the fewest tokens, and one with more than a window's rows
+            let cpu: Vec<usize> = cands(&by, 1.0)
+                .iter()
+                .take(90)
+                .map(|c| c.0)
+                .chain(std::iter::once(by.iter().position(|b| b.0.len() > mw).unwrap_or(0)))
+                .collect();
+            let mut cpu = cpu;
+            cpu.sort();
+            cpu.dedup();
+            let ex: Vec<(usize, &[i32], &[f32])> = cpu.iter().map(|&e| (e, &by[e].0[..], &by[e].1[..])).collect();
+            let wins = pack_cpu_windows(&ex, mw);
+            let mut want: Vec<(usize, usize, u32)> = ex
+                .iter()
+                .flat_map(|&(e, rows, w)| rows.iter().zip(w).map(move |(&r, x)| (e, r as usize, x.to_bits())))
+                .collect();
+            want.sort();
+            assert_eq!(triples(&wins), want, "n {n} mw {mw}: every (expert, row, weight) of the CPU, once");
+            for win in &wins {
+                assert!(win.rows.len() <= mw && !win.rows.is_empty(), "a window holds at most {mw} rows");
+                let mut r = win.rows.clone();
+                r.sort();
+                r.dedup();
+                assert_eq!(r.len(), win.rows.len(), "a window's rows are distinct (scatter_add writes one row once)");
+            }
+            for &(e, rows, _) in &ex {
+                let k = wins.iter().map(|w| w.ids.iter().filter(|&&i| i == e).count()).sum::<usize>();
+                assert_eq!(k, rows.len().div_ceil(mw), "expert {e}: one window per {mw} rows");
+            }
+            assert_eq!(wins, pack_cpu_windows(&ex, mw), "deterministic");
+            // windows are filled, not one per expert: the rows of all the experts, mw to a window, give the fewest there could be
+            let pairs: usize = ex.iter().map(|e| e.1.len()).sum();
+            assert!(
+                wins.len() <= pairs.div_ceil(mw) * 3 / 2 + 1,
+                "n {n} mw {mw}: {} windows for {pairs} (expert, row) pairs",
+                wins.len()
+            );
+        }
+    }
+
+    /// what the CPU does for window `win`: out[row] += weight * f(expert, row) over its experts, in exact integers
+    fn run(win: &CpuWindow, out: &mut [i64], f: &dyn Fn(usize, usize) -> i64, rows_of: &dyn Fn(usize) -> usize) {
+        let t = win.rows.len();
+        for (i, &e) in win.ids.iter().enumerate() {
+            for (s, &r) in win.rows.iter().enumerate() {
+                let w = win.w[i * t + s];
+                if w != 0.0 {
+                    out[rows_of(s)] += w as i64 * f(e, r);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_windows_sum_to_what_row_windows_sum_to() {
+        let mut rng = Rng(0x0F0F_1234_ABCD_9876);
+        let f = |e: usize, r: usize| ((e * 131 + r * 7) % 1000) as i64 - 500;
+        for (n, mw) in [(64, 32), (256, 32), (256, 16)] {
+            let by = routing(&mut rng, n, 128, 6);
+            let cpu: Vec<usize> = cands(&by, 1.0).iter().take(50).map(|c| c.0).collect();
+            let ex: Vec<(usize, &[i32], &[f32])> = cpu.iter().map(|&e| (e, &by[e].0[..], &by[e].1[..])).collect();
+            // the row windows of the old job: 16 consecutive rows, each expert with a row in it
+            let mut old = vec![0i64; n];
+            for t0 in (0..n).step_by(16) {
+                let t = 16.min(n - t0);
+                let rows: Vec<usize> = (t0..t0 + t).collect();
+                let (mut ids, mut w) = (vec![], vec![]);
+                for &(e, er, ew) in &ex {
+                    if er.iter().any(|&r| (r as usize) >= t0 && (r as usize) < t0 + t) {
+                        let mut row = vec![0f32; t];
+                        for (&r, &x) in er.iter().zip(ew) {
+                            if (r as usize) >= t0 && (r as usize) < t0 + t {
+                                row[r as usize - t0] = x;
+                            }
+                        }
+                        ids.push(e);
+                        w.extend(row);
+                    }
+                }
+                run(&CpuWindow { rows: rows.clone(), ids, w }, &mut old, &f, &|s| t0 + s);
+            }
+            // the packed job: each window's sums go to the rows its x rows came from
+            let mut packed = vec![0i64; n];
+            for win in pack_cpu_windows(&ex, mw) {
+                let rows = win.rows.clone();
+                run(&win, &mut packed, &f, &|s| rows[s]);
+            }
+            assert_eq!(packed, old, "n {n} mw {mw}");
+        }
+    }
+
+    #[test]
+    fn packing_cuts_the_passes_over_the_cpus_experts() {
+        // a pass = one expert in one window: what the CPU reads from DRAM
+        let mut rng = Rng(0xBADC_0FFE_E0DD_F00D);
+        for n in [128usize, 256, 512] {
+            let by = routing(&mut rng, n, 256, 6);
+            let cand = cands(&by, 1.0);
+            let cpu: Vec<usize> = cand.iter().take(cand.len() / 2).map(|c| c.0).collect();
+            let ex: Vec<(usize, &[i32], &[f32])> = cpu.iter().map(|&e| (e, &by[e].0[..], &by[e].1[..])).collect();
+            let old: usize = ex
+                .iter()
+                .map(|&(_, rows, _)| {
+                    (0..n)
+                        .step_by(16)
+                        .filter(|&t0| rows.iter().any(|&r| (r as usize) >= t0 && (r as usize) < t0 + 16))
+                        .count()
+                })
+                .sum();
+            let new: usize = pack_cpu_windows(&ex, 32).iter().map(|w| w.ids.len()).sum();
+            assert_eq!(new, ex.len(), "every expert of at most 32 rows is read once");
+            assert!(new * 3 < old * 2, "n {n}: {new} passes against {old} (at least a third fewer)");
+        }
+    }
+}
+// host-test-end
