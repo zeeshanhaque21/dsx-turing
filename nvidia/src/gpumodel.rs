@@ -505,7 +505,7 @@ pub const KERNELS: &[&str] = &[
     "q6k_gemm_hmma75_m8_r16_pair_k512", "q6k_gemm_hmma75_m8_r32_k512t", "q6k_gemm_hmma75_m8_r16_k512t",
     "kv_norm_rope_store_batch", "sparse_attn_tile75_batch", "sparse_attn_merge_rf_batch", "hc_pre_norm_rows",
     "sample_f32_batch",
-    "hc_part_fin", "hc_pre_norm_act_rows", "rms_act_f16", "round_act_f16", "swiglu_act_f16", "combine_post_rows",
+    "hc_part_fin", "hc_part_fin14a", "hc_pre_norm_act_rows", "rms_act_f16", "round_act_f16", "swiglu_act_f16", "combine_post_rows",
 ];
 
 /// DSX_WAVE10_FUSE=0 (read once): the batched step's launches of Wave 10A stay apart, as before: hc_part + hc_reduce + hc_finish_w, the f16 conversion of an

@@ -193,6 +193,63 @@ extern "C" __global__ void hc_part_fin(const float *fn, const float *h, float *p
   hc_finish_warp(mixes + (size_t)t * 24, lane < 24 ? __fmul_rn(a2, r) : 0.f, lane, scale, base, hc_eps, iters);
 }
 
+// Wave 14A: hc_part_fin with HCPF_GROUP = 8 dots a block, grid (ceil(25 / HCPF_GROUP) = 4, T, S), block 256. Group g owns dots
+// i = 8 g .. min(8 g + 8, 25) - 1 (the last group owns the sum-of-squares dot 24 alone). A thread reads its slice of h once and applies it
+// to its group's dot rows, so a row's h slice is read 4 times in place of 25. Each dot's partial is accumulated in hc_part_fin's order (the
+// same j loop and the same float4 expression) and reduced by the same block_sum tree, so `part` and `mixes` are hc_part_fin's bits and the
+// last block's finish is hc_part_fin's. `cnt` counts this launch's blocks (gridDim.x * gridDim.z).
+#define HCPF_GROUP 8
+extern "C" __global__ void hc_part_fin14a(const float *fn, const float *h, float *part, int hcd, int S, float eps, const float *scale, const float *base,
+                                          float hc_eps, int iters, float *mixes, unsigned *cnt) {
+  __shared__ float sh[32];
+  __shared__ int last;
+  const int i0 = blockIdx.x * HCPF_GROUP, t = blockIdx.y, sp = blockIdx.z;
+  const int chunk = hcd / S, j0 = sp * chunk;
+  const float *x = h + (size_t)t * hcd + j0;
+  const int ni = min(HCPF_GROUP, 25 - i0);
+  float acc[HCPF_GROUP];
+#pragma unroll
+  for (int q = 0; q < HCPF_GROUP; q++) acc[q] = 0.f;
+  for (int j = threadIdx.x * 4; j < chunk; j += blockDim.x * 4) {
+    const float4 xv = *(const float4 *)(x + j);
+#pragma unroll
+    for (int q = 0; q < HCPF_GROUP; q++) {
+      if (q < ni) {
+        const int i = i0 + q;
+        if (i < 24) {
+          const float4 wv = *(const float4 *)(fn + (size_t)i * hcd + j0 + j);
+          acc[q] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+        } else {
+          acc[q] += xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int q = 0; q < HCPF_GROUP; q++) {
+    if (q < ni) {
+      const float a = block_sum(acc[q], sh);
+      if (threadIdx.x == 0) part[((size_t)t * 25 + i0 + q) * S + sp] = a;
+    }
+  }
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) last = atomicAdd(cnt + t, 1u) == gridDim.x * gridDim.z - 1;
+  __syncthreads();
+  if (!last || threadIdx.x >= 32) return;
+  __threadfence();
+  const int lane = threadIdx.x;
+  if (lane == 0) cnt[t] = 0;
+  float ss = 0.f;
+  for (int s = 0; s < S; s++) ss += __ldcg(part + ((size_t)t * 25 + 24) * S + s);
+  const float r = rsqrtf(ss / hcd + eps);
+  float a2 = 0.f;
+  if (lane < 24)
+    for (int s = 0; s < S; s++) a2 += __ldcg(part + ((size_t)t * 25 + lane) * S + s);
+  // __fmul_rn as in hc_part_fin: the product must round once, not contract into hc_finish_warp's FMA
+  hc_finish_warp(mixes + (size_t)t * 24, lane < 24 ? __fmul_rn(a2, r) : 0.f, lane, scale, base, hc_eps, iters);
+}
+
 // ---------------------------------------------------------------- the end of a layer's MoE half
 
 // combine_experts + (inj_off >= 0) hc_add_post_rows + hc_post for T rows of a batched step: row r = blockIdx.y. a [T][dim] is the shared expert's
