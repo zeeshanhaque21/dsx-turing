@@ -1197,7 +1197,13 @@ impl GpuExperts {
 /// given, else layer-major round robin from expert 0). Stores with a lower `group` fill first (static stores before
 /// adaptive ones, which reshuffle at run time anyway); within a group each expert goes to the least-filled store
 /// that has room, so the hot experts, and the decode work, spread evenly over GPUs that run in parallel.
-pub fn place(m: &Model, rank: Option<&[(usize, usize)]>, caps: &[usize], group: &[u8]) -> Vec<Vec<(usize, usize)>> {
+/// `strategy` (`DSX_WAVE15B`, chosen by the engine: the balance split only for batched decode engines, `Off` for
+/// single-token ones, see `gpumodel::Placement::batch_decode` and `place_split`) overrides that split: `interleave`
+/// shares the ranking by room across all stores (the main GPU, which also runs the dense half and `sh_down`, gets its
+/// proportional share), `gpu0first` gives the main GPU the hottest experts first. Either way the same experts stay
+/// resident in the same total room: only their GPU changes, and the adaptive stores still swap their coldest residents
+/// for the hottest CPU experts as before.
+pub fn place(m: &Model, rank: Option<&[(usize, usize)]>, caps: &[usize], group: &[u8], strategy: crate::gpumodel::PlaceBalance) -> Vec<Vec<(usize, usize)>> {
     let c = &m.cfg;
     let order: Vec<(usize, usize)> = match rank {
         Some(r) => r.to_vec(),
@@ -1212,13 +1218,41 @@ pub fn place(m: &Model, rank: Option<&[(usize, usize)]>, caps: &[usize], group: 
     if hot && caps.len() > 1 {
         eprintln!("place: DSX_GPU1_HOT=1, the aux GPUs take the hottest experts before the main GPU");
     }
-    let group = hot_aux_groups(group, hot);
-    for ((l, e), st) in order.iter().zip(assign(order.iter().map(|&(l, e)| size(l, e)), caps, &group)) {
+    let (group, weight) = place_split(strategy, caps, group, hot);
+    if caps.len() > 1 && strategy != crate::gpumodel::PlaceBalance::Off {
+        eprintln!("place: DSX_WAVE15B placement {strategy:?}, hottest share {weight:?}");
+    }
+    for ((l, e), st) in order.iter().zip(assign_weighted(order.iter().map(|&(l, e)| size(l, e)), caps, &group, &weight)) {
         if let Some(i) = st {
             out[i].push((*l, *e));
         }
     }
     out
+}
+
+/// The `group` and per-store `weight` `place` fills with under the `DSX_WAVE15B` strategy: `Off` keeps the 2baefc2
+/// `hot_aux_groups` and equal weights; `Gpu0First` puts store 0 (the main GPU) in a group of its own ahead of the aux
+/// stores; `Interleave` puts every store in one group so the hot ranking splits in proportion to each store's room times
+/// its weight (store 0's `w0`, the aux stores' 1). One store (or a zero store 0 cap): no choice to change.
+fn place_split(strategy: crate::gpumodel::PlaceBalance, caps: &[usize], group: &[u8], hot: bool) -> (Vec<u8>, Vec<f64>) {
+    use crate::gpumodel::PlaceBalance;
+    let one = vec![1.0f64; caps.len()];
+    if caps.len() < 2 {
+        return (hot_aux_groups(group, hot), one);
+    }
+    match strategy {
+        PlaceBalance::Off => (hot_aux_groups(group, hot), one),
+        PlaceBalance::Gpu0First => {
+            // store 0's group 0; the aux stores keep their relative group order behind it (static before adaptive)
+            let g = (0..caps.len()).map(|i| if i == 0 { 0 } else { 1u8.saturating_add(group[i]) }).collect();
+            (g, one)
+        }
+        PlaceBalance::Interleave { w0 } => {
+            let mut w = one;
+            w[0] = w0;
+            (vec![0u8; caps.len()], w)
+        }
+    }
 }
 
 /// `DSX_GPU1_HOT=1`: the aux GPUs (stores 1..) fill with the hottest experts before the main GPU (store 0) takes any, whatever
@@ -1232,10 +1266,16 @@ fn hot_aux_groups(group: &[u8], hot: bool) -> Vec<u8> {
 
 /// place's fill rule on sizes: the store each item goes to (None = no room anywhere)
 fn assign(sizes: impl Iterator<Item = usize>, caps: &[usize], group: &[u8]) -> Vec<Option<usize>> {
+    assign_weighted(sizes, caps, group, &vec![1.0; caps.len()])
+}
+
+/// `assign` with a per-store multiplier on the fill ratio (`weight[i]`: store `i`'s share of the hot ranking is scaled by
+/// it; all 1.0 is the plain capacity-proportional split). Lower `group` first, then the least-filled `used / (cap * w)`.
+fn assign_weighted(sizes: impl Iterator<Item = usize>, caps: &[usize], group: &[u8], weight: &[f64]) -> Vec<Option<usize>> {
     let mut used = vec![0usize; caps.len()];
     sizes
         .map(|s| {
-            let fill = |i: usize| used[i] as f64 / caps[i] as f64;
+            let fill = |i: usize| used[i] as f64 / (caps[i] as f64 * weight[i]);
             let pick = (0..caps.len()).filter(|&i| used[i] + s <= caps[i]).min_by(|&i, &j| group[i].cmp(&group[j]).then(fill(i).total_cmp(&fill(j))));
             if let Some(i) = pick {
                 used[i] += s;
@@ -1274,6 +1314,43 @@ mod place_tests {
         // the old two-store rule: GPU1 (static) first, GPU0 takes what does not fit, smaller ones still go to GPU1
         let o = super::assign([3usize, 3, 1].into_iter(), &[4, 10], &[0, 1]);
         assert_eq!(o, vec![Some(0), Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn wave15b_place_split_balances_the_hot_ranking() {
+        use crate::gpumodel::PlaceBalance;
+        // the rig's two stores: main GPU (store 0, adaptive, group 1) of 4 and static aux (group 0) of 10
+        let (caps, group) = ([4usize, 10], [1u8, 0]);
+        // Off (2baefc2): the static aux store takes the hottest experts first
+        let (g, w) = super::place_split(PlaceBalance::Off, &caps, &group, false);
+        assert_eq!(g, vec![1, 0]);
+        assert_eq!(w, vec![1.0, 1.0]);
+        assert_eq!(super::assign_weighted([1usize; 8].into_iter(), &caps, &g, &w), vec![Some(1); 8]);
+        // gpu0first: the main store (0) takes the hottest four, the aux store the rest
+        let (g, w) = super::place_split(PlaceBalance::Gpu0First, &caps, &group, false);
+        assert_eq!(g, vec![0, 1]);
+        assert_eq!(
+            super::assign_weighted([1usize; 8].into_iter(), &caps, &g, &w),
+            vec![Some(0), Some(0), Some(0), Some(0), Some(1), Some(1), Some(1), Some(1)]
+        );
+        // interleave: one group, the ranking split in proportion to room (4 : 10 -> 3 and 5 of the first eight)
+        let (g, w) = super::place_split(PlaceBalance::Interleave { w0: 1.0 }, &caps, &group, false);
+        assert_eq!(g, vec![0, 0]);
+        assert_eq!(w, vec![1.0, 1.0]);
+        let il = super::assign_weighted([1usize; 8].into_iter(), &caps, &g, &w);
+        assert_eq!((il.iter().filter(|&&s| s == Some(0)).count(), il.iter().filter(|&&s| s == Some(1)).count()), (3, 5));
+        // a smaller GPU0 weight gives the main store fewer of the hottest experts
+        let first5 = |w0: f64| {
+            let (g, w) = super::place_split(PlaceBalance::Interleave { w0 }, &caps, &group, false);
+            super::assign_weighted([1usize; 30].into_iter(), &caps, &g, &w)[..5].iter().filter(|&&s| s == Some(0)).count()
+        };
+        assert!(first5(0.25) < first5(1.0), "w0 0.25 takes fewer of the hottest than w0 1.0");
+        // one store: nothing to reorder
+        let (g, w) = super::place_split(PlaceBalance::Interleave { w0: 0.5 }, &[4], &[1], false);
+        assert_eq!((g, w), (vec![1], vec![1.0]));
+        // an aux-only first group with Gpu0First: the aux static store is still behind the main one (group 1 vs 0)
+        let (g, _) = super::place_split(PlaceBalance::Gpu0First, &[2, 2, 2], &[1, 0, 1], false);
+        assert_eq!(g, vec![0, 1, 2]);
     }
 }
 

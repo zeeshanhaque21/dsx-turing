@@ -529,17 +529,26 @@ impl RowGather {
         let (tx, done) = std::sync::mpsc::channel();
         // the model outlives the step and this thread is joined by `Drop` before the step returns
         let ms: &'static Model = unsafe { std::mem::transmute::<&Model, &'static Model>(m) };
+        // DSX_WAVE15B `engram`: one thread gathers every row (no scoped spawn per phase) on the helper CPUs the
+        // aux-enqueue thread does not own, so it is not time-sliced against the step's GPU1 launches
+        let one = crate::gpumodel::wave15b().engram;
         let th = std::thread::spawn(move || {
-            crate::cpu::pool::pin_to_set(&crate::cpu::pool::topology().aux);
+            let aux = &crate::cpu::pool::topology().aux;
+            let cpus: &[usize] = if one && aux.len() > 1 { &aux[..aux.len() - 1] } else { aux };
+            crate::cpu::pool::pin_to_set(cpus);
             let out = unsafe { std::slice::from_raw_parts_mut(out as *mut f32, len) };
             // every Engram layer's row ids first: the pages of all of them are queued for read at once (`prefetch`)
             let t0 = std::time::Instant::now();
             let ids: Vec<Vec<Vec<u64>>> = (0..ms.cfg.engram_layers.len()).map(|eidx| tails.iter().map(|t| ms.engram_hashes_for(t, eidx)).collect()).collect();
             let t_hash = t0.elapsed();
-            Self::prefetch(ms, &ids);
+            if one {
+                Self::prefetch_serial(ms, &ids);
+            } else {
+                Self::prefetch(ms, &ids);
+            }
             let mut t_rows = vec![t_hash, t0.elapsed()];
             for (eidx, rows) in ids.iter().enumerate() {
-                let r = Self::layer(ms, rows, eidx, out);
+                let r = if one { Self::layer_serial(ms, rows, eidx, out) } else { Self::layer(ms, rows, eidx, out) };
                 t_rows.push(t0.elapsed());
                 let failed = r.is_err();
                 let _ = tx.send(r);
@@ -560,8 +569,7 @@ impl RowGather {
     /// kept GPU0 idle for ~7 ms at layer 1 of a divergent B = 8 step (2 threads x ~100 us of NVMe latency x ~96 rows).
     /// Queued together they cost about one device latency. `DSX_ROWGATHER_WILLNEED=0` skips it (A/B).
     fn prefetch(m: &Model, ids: &[Vec<Vec<u64>>]) {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("DSX_ROWGATHER_WILLNEED").map_or(true, |v| v != "0")) {
+        if !Self::willneed_on() {
             return;
         }
         let Some(tabs) = m.engram.as_ref() else { return };
@@ -625,6 +633,45 @@ impl RowGather {
                 });
             }
         });
+        Ok(())
+    }
+
+    /// `prefetch` on the gather thread itself (DSX_WAVE15B `engram`): the same distinct rows in layer order, queued
+    /// with one thread instead of a scoped spawn per phase. The spawns (2 threads, pinned) ran on the helper CPUs
+    /// against the aux-enqueue thread and cost 0.5-2 ms a step, most of the Engram wait.
+    fn prefetch_serial(m: &Model, ids: &[Vec<Vec<u64>>]) {
+        if !Self::willneed_on() {
+            return;
+        }
+        let Some(tabs) = m.engram.as_ref() else { return };
+        let Ok(layers) = (0..ids.len()).map(|e| tabs.layer(e, m.cfg.engram_dim)).collect::<Result<Vec<_>>>() else { return };
+        let mut rows: Vec<(usize, u64)> = ids.iter().enumerate().flat_map(|(e, per_stream)| per_stream.iter().flatten().map(move |&r| (e, r))).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        for &(e, r) in &rows {
+            super::prefill::willneed(layers[e].row_bytes(r as usize));
+        }
+    }
+
+    /// `prefetch`'s `DSX_ROWGATHER_WILLNEED=0` switch (`false`: no readahead queued)
+    fn willneed_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("DSX_ROWGATHER_WILLNEED").map_or(true, |v| v != "0"))
+    }
+
+    /// `layer` on the gather thread itself (DSX_WAVE15B `engram`): the same rows into the same slots, in order
+    fn layer_serial(m: &Model, rows: &[Vec<u64>], eidx: usize, out: &mut [f32]) -> Result<()> {
+        let c = &m.cfg;
+        let Some(tabs) = m.engram.as_ref() else { return Ok(()) };
+        let ed = c.engram_dim;
+        let row_floats = (c.engram_ngram - 1) * c.engram_heads * ed;
+        let tab = tabs.layer(eidx, ed)?;
+        let base = eidx * rows.len() * row_floats;
+        for (ids, dst) in rows.iter().zip(out[base..base + rows.len() * row_floats].chunks_mut(row_floats)) {
+            for (&rid, o) in ids.iter().zip(dst.chunks_mut(ed)) {
+                tab.row(rid as usize, o);
+            }
+        }
         Ok(())
     }
 

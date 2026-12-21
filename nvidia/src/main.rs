@@ -645,7 +645,7 @@ fn main() -> Result<()> {
             eprintln!("bench-batch: reserving {extra_gb:.2} GB on GPU0 for {max_b} KV slots ({:.1} MB each at ctx {ctx}) and {:.1} MB of step scratch", slot_bytes as f64 / 1e6, scratch_bytes as f64 / 1e6);
             let (gpu0_gb, gpu1_gb) = dsx::gpumodel::batch_headroom(gpu0_gb, gpu1_gb)?;
             let adj_gpu0 = if gpu0_gb < 0.0 { gpu0_gb - extra_gb } else { (gpu0_gb - extra_gb).max(0.0) };
-            let pl = dsx::gpumodel::Placement { gpu0_gb: adj_gpu0, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank };
+            let pl = dsx::gpumodel::Placement { gpu0_gb: adj_gpu0, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank, batch_decode: max_b >= 2 };
             let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, pl)?;
             let scratch = dsx::gpumodel::BatchScratch::new(&mut gm, max_b)?;
             let mut slots = Vec::with_capacity(max_b);
@@ -773,7 +773,7 @@ fn main() -> Result<()> {
             let ds = dsx::dspark::Dspark::load(&m, &st, &mtp)?;
             let chunk = if spec { chunk.max(dsx::handoff::MAXT) } else { 0 };
             let need = if gpu { dsx::gpumodel::DsparkGpu::estimate_bytes(&mtp)? } else { 0 };
-            let mut gm = dsx::gpumodel::GpuModel::with_placement_draft(&m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank }, need)?;
+            let mut gm = dsx::gpumodel::GpuModel::with_placement_draft(&m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank, batch_decode: false }, need)?;
             let pb = gm.pb.take();
             gm.capture_hidden(&ds.targets)?;
             let mut dg = if gpu {
@@ -981,7 +981,7 @@ fn main() -> Result<()> {
                 eprintln!("--chunk {chunk} raised to {fit}: a {total}-token prompt ends in a chunk of {} tokens (the decoder cone, or the whole prompt when it is shorter), which the {chunk}-token prefill buffers cannot hold", fit.min(cone));
             }
             let chunk = fit;
-            let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank: rank.clone() })?;
+            let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank: rank.clone(), batch_decode: false })?;
             let pb = gm.pb.take().unwrap();
             anyhow::ensure!(gm.cone() == cone, "the built model's decoder cone is {} tokens, not the {cone} the chunk plan used", gm.cone());
             let t0 = Instant::now();
@@ -1224,7 +1224,7 @@ fn main() -> Result<()> {
             }
             if check_verify > 0 {
                 drop(gm);
-                let mut g2 = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank: rank.clone() })?;
+                let mut g2 = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank: rank.clone(), batch_decode: false })?;
                 let pb2 = g2.pb.take().unwrap();
                 for (i, &(a, b)) in bounds.iter().enumerate() {
                     g2.prefill_chunk(&pb2, &ids[a..b], i + 1 == bounds.len())?;
@@ -1238,7 +1238,7 @@ fn main() -> Result<()> {
             }
             if check {
                 drop(gm);
-                let mut g2 = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: 0, rank: rank.clone() })?;
+                let mut g2 = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: 0, rank: rank.clone(), batch_decode: false })?;
                 let mut l2 = vec![];
                 for &t in &ids { l2 = g2.step(t)?; }
                 let maxd = l2.iter().zip(&logits).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
@@ -1302,7 +1302,7 @@ fn main() -> Result<()> {
             let tidx: Vec<i32> = rd("teacher_idx.i32")?.chunks(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
             let tlp: Vec<f32> = rd("teacher_lp.f32")?.chunks(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
             let m = load(&model, engram.as_deref())?;
-            let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, len + 64, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: len, rank })?;
+            let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, len + 64, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: len, rank, batch_decode: false })?;
             let (mut nll, mut kl, mut agree, mut cnt) = (0f64, 0f64, 0usize, 0usize);
             let mut rows: Vec<u8> = vec![];
             let watch: Vec<usize> = match &watch {
@@ -1491,7 +1491,7 @@ fn main() -> Result<()> {
             eprintln!("{np} prompt + {} continuation tokens; </think> = {end_think}", ids.len() - np);
             let m = load(&model, engram.as_deref())?;
             let chunk = prefill_check.max(4096);
-            let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, ids.len() + 64, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank })?;
+            let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, ids.len() + 64, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank, batch_decode: false })?;
             let lsm = |l: &[f32]| {
                 let mx = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
                 let lse = mx + l.iter().map(|&v| (v as f64 - mx).exp()).sum::<f64>().ln();
@@ -1528,7 +1528,7 @@ fn main() -> Result<()> {
         #[cfg(feature = "cuda")]
         Cmd::Cmp { model, engram, ids, ctx, no_ref, n, gpu0_gb, gpu1_gb, arena_gb } => {
             let m = load(&model, engram.as_deref())?;
-            let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: 0, rank: None })?;
+            let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: 0, rank: None, batch_decode: false })?;
             let t_all = Instant::now();
             let mut st = RefState::new(&m);
             let mut toks = ids.clone();

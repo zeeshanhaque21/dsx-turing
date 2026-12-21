@@ -514,6 +514,11 @@ pub struct Placement {
     /// expert hotness ranking (rank.json: [[layer, expert, tokens], ...] hottest first); GPUs take the hottest,
     /// then the arena, the coldest stay in the file. None = layer-major round robin.
     pub rank: Option<std::path::PathBuf>,
+    /// the engine will run batched decode steps (B >= 2): `DSX_WAVE15B`'s hot-expert balance gives the main GPU its
+    /// proportional share of the hottest experts. A single-token engine (B = 1 only) keeps the aux GPU store hottest,
+    /// because there the main GPU's serial stream (dense half, shared expert, its own experts) is the longer path and
+    /// the batched imbalance does not exist.
+    pub batch_decode: bool,
 }
 
 pub const KERNELS: &[&str] = &[
@@ -587,6 +592,75 @@ fn wave15a_parse(v: Option<&str>) -> Wave15a {
                     "y" => r.y = true,
                     "pub" | "publish" => r.publish = true,
                     _ => {}
+                }
+            }
+            r
+        }
+    }
+}
+
+/// DSX_WAVE15B (read once; default `1` = the verified winners, below): the startup expert-placement balance across the GPU
+/// stores and the batched step's Engram row gather. Same weights, same kernels, same bits: only which GPU a resident
+/// expert lives on and which thread gathers the Engram rows changes. The placement words apply to batched decode
+/// engines only (`Placement::batch_decode`); a single-token engine keeps the 2baefc2 split. Words (comma separated):
+/// `0` none (the 2baefc2 behavior); `1`/`all` (unset) the defaults below (`balance` + `engram`); `balance` the placement
+/// rebalance alone; `gpu0first` the main GPU (store 0) takes the hottest experts before the aux stores; `interleave`
+/// or `interleave=<w>` every store takes a share of the hot ranking in proportion to its room (store 0's share scaled
+/// by `w`, default `WAVE15B_W0`); `engram` the single-thread Engram row gather on the helper CPUs the aux-enqueue
+/// thread does not own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Wave15b {
+    pub place: PlaceBalance,
+    pub engram: bool,
+}
+
+/// How `experts::place` splits the hot ranking between the stores when `DSX_WAVE15B` names a placement strategy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PlaceBalance {
+    /// 2baefc2: stores fill in their `group` order (a static aux store before the adaptive main GPU), least-filled first
+    Off,
+    /// the main GPU (store 0) takes the hottest experts before any aux store takes one
+    Gpu0First,
+    /// all stores share the ranking in proportion to `cap * weight` (store 0's by `w0`, the aux stores' by 1)
+    Interleave { w0: f64 },
+}
+
+/// the default GPU0 share multiplier of the `interleave` placement (see `Wave15b`): 1.0, the plain capacity
+/// proportion; the measured optimum (the GPU0 tail 175 us and the GPU1 work 176 us a layer in the Wave 15B trace)
+pub(crate) const WAVE15B_W0: f64 = 1.0;
+
+/// the verified defaults: the placement rebalance (`interleave` at `WAVE15B_W0`) and the batched Engram gather on one
+/// thread (`engram`), the two components measured as wins
+pub(crate) const WAVE15B_DEFAULT: Wave15b = Wave15b { place: PlaceBalance::Interleave { w0: WAVE15B_W0 }, engram: true };
+
+pub(crate) fn wave15b() -> Wave15b {
+    static ON: std::sync::OnceLock<Wave15b> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| wave15b_parse(std::env::var("DSX_WAVE15B").ok().as_deref()))
+}
+
+/// `DSX_WAVE15B` word to its switches: `0` none, unset or `1`/`all` = the defaults, else the listed words (`balance`,
+/// `gpu0first`, `interleave`, `interleave=<w>`, `engram`).
+fn wave15b_parse(v: Option<&str>) -> Wave15b {
+    let off = Wave15b { place: PlaceBalance::Off, engram: false };
+    match v {
+        None => WAVE15B_DEFAULT,
+        Some(w) if matches!(w.trim(), "0" | "off" | "false") => off,
+        Some(w) if matches!(w.trim(), "1" | "all" | "on" | "true") => WAVE15B_DEFAULT,
+        Some(w) => {
+            let mut r = off;
+            for part in w.split(',') {
+                let p = part.trim();
+                match p {
+                    "1" | "all" | "on" | "true" => return WAVE15B_DEFAULT,
+                    "balance" => r.place = WAVE15B_DEFAULT.place,
+                    "gpu0first" => r.place = PlaceBalance::Gpu0First,
+                    "interleave" => r.place = PlaceBalance::Interleave { w0: WAVE15B_W0 },
+                    "engram" => r.engram = true,
+                    _ => {
+                        if let Some(x) = p.strip_prefix("interleave=").and_then(|s| s.parse::<f64>().ok()).filter(|x| x.is_finite() && *x > 0.0) {
+                            r.place = PlaceBalance::Interleave { w0: x };
+                        }
+                    }
                 }
             }
             r
@@ -769,7 +843,7 @@ fn f32buf(g: &Gpu, v: &[f32]) -> Result<Buf> {
 
 impl<'m> GpuModel<'m> {
     pub fn new(m: &'m Model, ordinal: i32, max_ctx: usize) -> Result<GpuModel<'m>> {
-        Self::with_placement(m, ordinal, max_ctx, Placement { gpu0_gb: 0.0, aux_gb: 0.0, arena_gb: 0.0, prefill_chunk: 0, rank: None })
+        Self::with_placement(m, ordinal, max_ctx, Placement { gpu0_gb: 0.0, aux_gb: 0.0, arena_gb: 0.0, prefill_chunk: 0, rank: None, batch_decode: false })
     }
 
     /// `ordinal` < 0: pick the main GPU by measurement (pick_main); every other GPU becomes an aux expert store
@@ -1230,7 +1304,9 @@ impl<'m> GpuModel<'m> {
         let uuids: Vec<String> = std::iter::once(crate::gpu::uuid(ordinal)).chain(aux_g.iter().map(|a| crate::gpu::uuid(a.0.ordinal))).collect();
         let mut tier_stores: Vec<crate::tier::StoreInfo> = vec![];
         if caps.iter().any(|&b| b > 0) {
-            let sets = crate::experts::place(m, rank.as_deref(), &caps, &group);
+            // the balance split is for batched decode engines; a single-token engine keeps the 2baefc2 split (see Placement)
+            let strategy = if pl.batch_decode { wave15b().place } else { PlaceBalance::Off };
+            let sets = crate::experts::place(m, rank.as_deref(), &caps, &group, strategy);
             // staging for in-flight replacements: the largest expert's raw bytes
             let max_raw = (0..c.n_layers)
                 .flat_map(|l| (0..c.n_experts).map(move |e| (l, e)))
@@ -4862,6 +4938,28 @@ mod verify_q6k_tests {
         assert_eq!(wave15a_parse(Some("pub,y")), default);
         assert_eq!(wave15a_parse(Some("x,y,pub")), Wave15a { x: true, y: true, publish: true });
         assert_eq!(wave15a_parse(Some("bogus")), none);
+    }
+
+    /// DSX_WAVE15B words: `0` none, unset / `1` / `all` the verified defaults, `balance`, `gpu0first`, `interleave`,
+    /// `interleave=<w>`, `engram`.
+    #[test]
+    fn wave15b_parse_words() {
+        let off = Wave15b { place: PlaceBalance::Off, engram: false };
+        assert_eq!(wave15b_parse(None), WAVE15B_DEFAULT);
+        assert_eq!(wave15b_parse(Some("1")), WAVE15B_DEFAULT);
+        assert_eq!(wave15b_parse(Some("all")), WAVE15B_DEFAULT);
+        assert_eq!(wave15b_parse(Some("0")), off);
+        assert_eq!(wave15b_parse(Some("off")), off);
+        assert_eq!(wave15b_parse(Some("balance")), Wave15b { place: WAVE15B_DEFAULT.place, ..off });
+        assert_eq!(wave15b_parse(Some("gpu0first")), Wave15b { place: PlaceBalance::Gpu0First, ..off });
+        assert_eq!(wave15b_parse(Some("interleave")), Wave15b { place: PlaceBalance::Interleave { w0: WAVE15B_W0 }, ..off });
+        assert_eq!(wave15b_parse(Some("interleave=0.75")), Wave15b { place: PlaceBalance::Interleave { w0: 0.75 }, ..off });
+        assert_eq!(wave15b_parse(Some("interleave=0")), off, "a zero weight is ignored");
+        assert_eq!(wave15b_parse(Some("engram")), Wave15b { engram: true, ..off });
+        assert_eq!(wave15b_parse(Some("gpu0first,engram")), Wave15b { place: PlaceBalance::Gpu0First, engram: true });
+        assert_eq!(wave15b_parse(Some("bogus")), off);
+        // the verified defaults are the placement rebalance and the Engram gather
+        assert_eq!(WAVE15B_DEFAULT, Wave15b { place: PlaceBalance::Interleave { w0: WAVE15B_W0 }, engram: true });
     }
 
     /// DSX_Q6K_HEAD_OPT replaces only the m8 kernel of a head-sized matrix (65536 rows or more) whose k is a multiple of 512, by the k512 kernel and rows per block the option names

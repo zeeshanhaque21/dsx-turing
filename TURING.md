@@ -975,6 +975,74 @@ and still publishes), `gpu_turing_custom` 15, `gpu_wave14a` 3 + 2 ignored, `gpu_
 `gpu_packed_prefill` 1 + 1 ignored; all passed. Full tables and the baseline profile are in
 `logs/wave15a-hw/RESULTS.md` and `logs/wave15a-hw/PROFILE.md`.
 
+### Wave 15B: the hottest experts split by room across the GPU stores, and the Engram gather on one thread
+
+Startup placement (`experts.rs::place`) fills stores in `group` order with the hottest experts of the ranking first.
+In the static engine (`DSX_ADAPT=0`) the aux store GPU1 is static (group 0) and the main GPU is adaptive (group 1), so
+GPU1 took the hottest 3,082 experts and GPU0 the next 1,930 (Maya-XS IQ1_S, tier `be2f34666353`, 5,012 resident); the
+route log showed GPU1 answering 5.02 hot expert-layer hits a layer against 0.67 on GPU0 (`sh_down -> combine_post_rows`
+6.46 ms/step in the Wave 15A profile: GPU0 waiting for GPU1's flag). The batched step's other two idle gaps were the
+Engram `RowGather::wait()` at layers 1 and 2 (`combine_post_rows -> quant_act_q8_75`, 0.77 ms/step) and the inter-step
+host turnaround (`sample_f32_batch -> hc_part_fin14a`, 0.53 ms/step).
+
+`DSX_WAVE15B` (default `1` = `balance` + `engram`; `0` is the 2baefc2 baseline; words `balance`, `gpu0first`,
+`interleave`, `interleave=<w>`, `engram`):
+
+- `balance` (`interleave`, `w0 = 1.0`): all stores in one group so the ranking splits in proportion to each store's
+  room (GPU0 1,930 / GPU1 3,082 gives GPU0 about 38.5 % of the hottest experts; 2.37 hits a layer against 3.32).
+  `gpu0first` puts the main GPU first (measured worse: GPU0 4.16 hits/layer, B = 8 static 195.4 tok/s against 203.4);
+  `interleave=<w>` scales GPU0's share. The strategy is for batched decode engines only (`Placement::batch_decode`;
+  bench-batch `max_b >= 2`, the batching server engine `max_slots > 1`): a single-token engine keeps the 2baefc2
+  split, because there the main GPU's serial stream is the longer path (B = 1 static fell 36.64 -> 35.41 tok/s with
+  the balanced split, GPU0-bound; `Placement::batch_decode` restores it with identical tokens).
+- `engram`: the batched step's `RowGather` does the prefetch and each layer's row copies on its own thread
+  (`prefetch_serial` / `layer_serial`: same rows, same slots) and pins to the helper CPUs other than the aux-enqueue
+  CPU (`aux[..len-1]`), instead of spawning two scoped threads per phase (7 spawns a step, time-sliced against GPU1's
+  40-layer enqueue on the helper CPU).
+- The same experts stay resident (interleave dumps GPU0 1,933 + GPU1 3,078 = 5,011 against 1,930 + 3,082 = 5,012:
+  unequal expert sizes round the last expert differently; the resident union differs only by `(28, 97)`, never picked
+  in the route dump); same kernels and math. Adaptive swaps and tier moves read the store tables as before; the tier
+  snapshot is untouched. The store split (and the one boundary expert on the CPU) decides rounding, so B decodes the
+  Wave 15A adaptive same-routing stream (`611c6c4073d5`) where A keeps the static one (`e899cb5a55c0`); each arm is
+  deterministic across its legs.
+- `turn`: profiled (sync wake 20 us, 107 us host code after the sync, 238 us staging, 64 us HtoD API, 57 us first
+  launch) and not shipped; no safe overlap cut won beyond the noise.
+
+Screening (B = 8 static same-routing, `-n 32`, single legs): baseline 203.44 tok/s (39.3 ms/step), `gpu0first` 195.36
+(41.0), `interleave` 205.08 (39.0), `interleave,engram` 208.37 (38.4, identical tokens to `interleave`). nsys
+(B = 8 static same-routing, 48 steps, last 16 steady): baseline 41.66 -> `interleave` 40.23 -> `interleave,engram`
+38.70 ms/step; GPU0 busy 31.51 / 33.30 / 33.28, idle 10.15 / 6.93 / 5.42; GPU0 `sh_down -> combine` wait median
+116.8 / 6.3 / 5.4 us; the residual wait is the CPU worker's flag; GPU0 `moe_gu` 0.925 -> 2.047 ms/step and
+`moe_down` 0.681 -> 0.782; GPU1 `moe_gu` 3.819 -> 2.815 and `moe_down` 2.961 -> 2.280; Engram gap 1.037 / 1.429 /
+0.192 ms/step; turnaround 0.526 / 0.543 / 0.542 ms/step.
+
+Counterbalanced A-B-B-A on one binary (`DSX_WAVE15B=0` against default), 90 s cool-downs, tier restored before and
+after every leg, DRAM gate 55.1-55.2 GB/s:
+
+| case | A (tok/s) | B (tok/s) | change | notes |
+|---|---:|---:|---:|---|
+| B = 8 static same-routing, `-n 32` | 201.54 / 205.67 (203.60) | 209.10 / 202.78 (205.94) | +1.1 % | B stream `611c6c4073d5` (adaptive stream), A `e899cb5a55c0`; CPU picks 7.8 against 9.8 %; nsys -7.3 % |
+| B = 8 adaptive same-routing, `-n 32` | 192.04 / 195.74 (193.89) | 195.01 / 194.97 (194.99) | +0.6 % | identical s0 `611c6c4073d5`; placement is the same split, the Engram cut |
+| B = 4 divergent adaptive, `-n 64` | 73.94 / 72.15 (73.05) | 72.15 / 73.61 (72.88) | -0.2 % | adaptive drift confounds (A legs differ) |
+| B = 8 divergent adaptive, `-n 64` | 100.27 / 95.14 (97.70) | 104.33 / 100.31 (102.32) | +4.7 % | identical s0 `006e8908c5ad`, CPU picks 17.8 / 18.7 against 16.5 / 17.4 % |
+| B = 1 static, `-n 64` | 36.54 / 36.58 (36.56) | 36.60 / 36.62 (36.61) | +0.1 % | identical s0 `bddc2673fd21`, CPU picks 8.2 % all legs (final tree, batched-only gate) |
+| `dsx-server --parallel 8`, packed | 88.19 / 91.93 (90.1) | 89.1 / 87.99 (88.5) | -1.7 % | within +-4 % burst noise; 8/8 HTTP 200 coherent Rust `fn`; TTFT 1.41 against 1.41 s; prefill 1019 against 1024 ms |
+
+Prefill probe (`prefill_opt_probe`, 1024/4096 x 1 seq and 8 x 32 packed): A against B within +0.2-0.4 % (parity).
+
+Final nsys A-B-B-A (B = 8 static same-routing, 48 steps, last 16 steady): A 41.66 / 41.83 against B 38.65 / 38.70
+ms/step window (mean 41.75 -> 38.68, -7.3 %); GPU0 idle 10.23 -> 5.36 ms/step, GPU0 busy 31.52 -> 33.32 (`moe_gu`
+0.925 -> 2.054, `moe_down` 0.68 -> 1.30), GPU1 `moe_gu` 3.92 -> 2.78, `moe_down` 3.03 -> 2.27, GPU0
+`sh_down -> combine` wait 7.49 -> 3.50 ms/step (median 120.6 -> 5.5 us), Engram gap 1.06 -> 0.24 ms/step, turnaround
+0.61 -> 0.57 ms/step. Peak VRAM 21342-21370 MiB on every run.
+
+Tests on the final tree: `dsx --lib --features cuda` 212 (new: `wave15b_parse_words`,
+`wave15b_place_split_balances_the_hot_ranking`), `dsx-core` 79 + 1 + 14 + 1, `gpu_wave15a` 2, `gpu_wave14a` 3 + 2
+ignored, `gpu_turing_custom` 15, `gpu_wave10a_fusion` 2 + 2 ignored, `gpu_wave12c_merge` 2 + 2 ignored,
+`gpu_batch_sample` 2 + 1 ignored, `gpu_expert_fast` 7, `gpu_pcie_offload` 6, `gpu_packed_prefill` 1 + 1 ignored;
+all passed. Full tables and the root-cause profile are in `logs/wave15b-hw/RESULTS.md` and
+`logs/wave15b-hw/PROFILE.md`.
+
 ### Zero-VRAM suffix speculation (`DSX_SERVER_SUFFIX_SPEC=1`)
 
 `core/src/suffix/` holds an online suffix automaton, tool-result "shadow" views and a drafter with a source ladder.

@@ -79,7 +79,7 @@ fn make_gm(m: &Model, slots: usize, ctx: usize, chunk: usize) -> anyhow::Result<
     let extra_gb = ((slots * slot_bytes + dsx::gpumodel::BatchScratch::reserve_bytes(m, slots)) as f64) / 1e9;
     let (gpu0_gb, aux_gb) = dsx::gpumodel::batch_headroom(-0.85, -0.45)?;
     let gpu0_gb = if gpu0_gb < 0.0 { gpu0_gb - extra_gb } else { (gpu0_gb - extra_gb).max(0.0) };
-    let pl = Placement { gpu0_gb, aux_gb, arena_gb: arena_gb(), prefill_chunk: chunk, rank: None };
+    let pl = Placement { gpu0_gb, aux_gb, arena_gb: arena_gb(), prefill_chunk: chunk, rank: None, batch_decode: true };
     let gm = GpuModel::with_placement(m, -1, ctx, pl)?;
     let shadow = dsx::cpu::iq1s_shadow::active().is_some() && dsx::cpu::qdot::iq1s_kernel_is_auto();
     eprintln!(

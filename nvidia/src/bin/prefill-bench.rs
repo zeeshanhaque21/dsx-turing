@@ -61,6 +61,7 @@ fn main() -> Result<()> {
             arena_gb: a.arena_gb,
             prefill_chunk: a.chunk,
             rank: Some(a.rank),
+            batch_decode: true,
         },
     )?;
     let pb = gm.pb.take().expect("prefill buffers");
