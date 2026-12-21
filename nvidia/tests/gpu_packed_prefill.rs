@@ -16,7 +16,10 @@
 //! own rows, so a few bf16 ring elements may land one step away: nrms 1.1e-3 on one 5-token window, measured in Wave 11, most windows are
 //! bit-identical): a leak between sequences or a wrong position shows there as an nrms of order 1. Beyond, and for the logits, the floor is chaotic from run to run, so the bound is
 //! only that the two paths are not unrelated: nrms < 0.8 (a cache that was never written scores exactly 1.0, the worst floor
-//! measured is 0.60). DSX_TEST_TOL=<x> replaces both with one fixed nrms bound. Positions, Engram history and compressed /
+//! measured is 0.60). Compressor carry rows (one pending token's f32 row) get that same not-unrelated bound: at layer 14 the serial
+//! floor sample for carry (scores) was 0.0386 with Wave 13P's opt path on and 0.0542 with it off, while packed against serial measured
+//! 0.136 and 0.302 (the opt path moves the row less), so the 0.05 floor threshold alone flipped its bound between 0.12 and 0.8.
+//! DSX_TEST_TOL=<x> replaces both with one fixed nrms bound. Positions, Engram history and compressed /
 //! indexer row counts must be equal exactly. The older top-1 assertion (equal tokens wherever the serial margin exceeds 0.5) is
 //! gone: the floor itself flips the top-1 token on 2 of 4 prompts, so it is printed, not asserted.
 //! Each scenario prints its nrms, the top-1 agreement and both wall times (run with `--nocapture`; DSX_TEST_LAYERS=1 also
@@ -138,6 +141,11 @@ impl Rig<'_> {
         }
         // a sequence of fewer than `TINY_PROMPT` tokens: only layer 0, whose floor is exactly 0, is held to a strict bound
         if tiny && !what.starts_with("layer 0:") {
+            return self.tol.unwrap_or(NOT_UNRELATED);
+        }
+        // a compressor carry row is one token's f32 hidden row, chaotic like the logits (module docs): the floor sample can sit
+        // just under the strict threshold while the packed difference is larger, or the other way round, so only "not unrelated"
+        if what.contains("compressor carry") {
             return self.tol.unwrap_or(NOT_UNRELATED);
         }
         match (self.tol, self.floor_by_what.get(what)) {

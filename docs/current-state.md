@@ -52,7 +52,7 @@ used a 256K context; changing `--ctx` changes available expert-cache memory and 
 | `DSX_T16_FUSED_POST_GU` | off; `1` enables | combine T16 gate/up post-processing with SwiGLU |
 | `DSX_PREFILL_REUSE_BUFFERS` | off; `1` enables | share prefill query/output/scratch storage; saves ~1.91 GB at 8K |
 | `DSX_PREFILL_CPU` | enabled; `0` disables | CPU assistance for short chunks |
-| `DSX_PREFILL_CPU_MAX_N` | 512 | maximum chunk size eligible for CPU assistance |
+| `DSX_PREFILL_CPU_MAX_N` | 1024 (512 with `DSX_PREFILL_OPT=0`) | maximum chunk size eligible for CPU assistance |
 | `DSX_ADAPT` | 8 | maximum adaptive expert replacements per token; `0` fixes residency |
 
 The lookup table and the projection matrices are different weights. Keeping F16 projections does not mean the

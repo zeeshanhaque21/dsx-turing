@@ -23,8 +23,9 @@
 //!   logits' nrms between the two. `DSX_PROF=1` adds the MoE's time per section in ms (its `wait CPU experts` is the time the GPUs waited
 //!   for the CPU: a share that is too big shows there, and a ring line per pass counts the copies the kick queued); `DSX_PRE_CPU_LOG=1`
 //!   prints each layer's share and the planner's estimate of both sides with the switch on (stderr; the links' GB/s is its last field).
-//!   Sweep the planner with `DSX_PRE_CPU_US_R2` (default 250; try 200 / 300 / 350) and `DSX_PREFILL_CPU_MAX_N` (default 512) in separate
-//!   runs: both are read once per process.
+//!   Sweep the planner with `DSX_PRE_CPU_US_R2` (default 250) and `DSX_PREFILL_CPU_MAX_N` (default 1024 with `DSX_PREFILL_OPT` on, 512 with
+//!   it off) in separate runs: both are read once per process (the cap picks its default from `PrefillBufs::opt()`, so the in-process off
+//!   legs keep 512).
 //! - `iq1s_gemm_hmma75_probe` (`#[ignore]`, sm_75, no model): the fused IQ1_S GEMM on its own at the token counts of a prefill expert
 //!   (16 .. 256), gate / up 2304 x 5120 and down 5120 x 2304: us, TFLOPS and GB/s of weights, against `dequant_f16_iq8` + cuBLAS, and
 //!   that two runs agree bit for bit.
