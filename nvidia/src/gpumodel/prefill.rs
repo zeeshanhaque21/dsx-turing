@@ -281,6 +281,17 @@ fn prefetch_min_n() -> usize {
     *P.get_or_init(|| std::env::var("DSX_PREFILL_PREFETCH_MIN_N").ok().and_then(|v| v.parse().ok()).unwrap_or(1024))
 }
 
+/// Wave 14P buffers (allocated only with `prefill_opt2`): separate router buffers so the shared expert can be queued
+/// before the router's rows are read on the host, the pinned embedding table and CPU-job x download, and their events.
+struct PrefillOpt2 {
+    sel: Buf,
+    wts: Buf,
+    h_host: crate::gpu::HostBuf,
+    x32_host: crate::gpu::HostBuf,
+    ev_dl: crate::gpu::Event,
+    ev_dl_done: crate::gpu::Event,
+}
+
 pub struct PrefillBufs {
     pub tmax: usize,
     h: Buf,
@@ -330,6 +341,7 @@ pub struct PrefillBufs {
     out: Buf,
     logits: Buf,
     attn_tc: crate::attn::SparseAttnTc,
+    o2: Option<PrefillOpt2>,
 }
 
 /// An aux GPU's share of prefill: its resident experts run there on activations shipped over its link
@@ -464,21 +476,25 @@ fn noise_rel(li: usize) -> Option<f32> {
 /// and the streaming aux GPUs. Default 2: an aux GPU also computes its resident experts (twice the main GPU's on 2x
 /// RTX 3090), and on PCIe 3.0 x16 links an expert's compute costs about as much as its copy; best of 1-3 on an 8K
 /// prompt (warm prefill 15.6 s streaming on the main GPU alone, 14.4-15.4 s at 1, 12.9-13.3 s at 2, 13.5 s at 3)
-/// DSX_PREFILL_CPU_MAX_N: chunks longer than this stream every expert. Default 1024 with `DSX_PREFILL_OPT` on, 512
-/// with it off (HEAD's cap, so the kill switch also restores HEAD at 1024). On .102 the CPU share helped at 60-300
-/// tokens (server turns 1137 -> 738 ms, 2227 -> 1698 ms), was 2% slower at 1024 and 5-20% slower at 2048-3000 (few
-/// experts have few tokens there, the x download stalls the stream, and the CPU competes for DRAM with the link); on
-/// 2x RTX 2080 Ti the opt planner's R2 share measured 1891 ms against 2391 ms at 512 (1.26x) at 1024 and 4021 against
-/// 4051 ms at 4096
+/// DSX_PREFILL_CPU_MAX_N: chunks longer than this stream every expert. Default 4096 with `DSX_PREFILL_OPT` and `DSX_PREFILL_OPT2`
+/// on (Wave 14P), 1024 with the planner on and `DSX_PREFILL_OPT2=0` (Wave 13P/14A), 512 with the planner off (the pre-13P
+/// cap, so the kill switch restores it). On .102 the CPU share helped at 60-300 tokens (server turns 1137 -> 738 ms,
+/// 2227 -> 1698 ms), was 2% slower at 1024 and 5-20% slower at 2048-3000 (few experts have few tokens there, the x
+/// download stalls the stream, and the CPU competes for DRAM with the link); on 2x RTX 2080 Ti the opt planner's R2
+/// share measured 1891 ms against 2391 ms at 512 (1.26x) at 1024 and 4021 against 4051 ms at 4096 before Wave 14P.
+/// Wave 14P (R2 150): at 4096 tokens the cap 4096 measured 3410 ms against 3704 ms with the share off there (cap 2048
+/// or 1024: -8%); with `DSX_PREFILL_OPT2=0` the 4096 share measured 3836 ms, so it pays only with Wave 14P's overlap.
 fn prefill_cpu_max_n() -> usize {
     static P: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     if let Some(v) = *P.get_or_init(|| std::env::var("DSX_PREFILL_CPU_MAX_N").ok().and_then(|v| v.parse().ok())) {
         return v;
     }
-    if PrefillBufs::opt() {
-        1024
-    } else {
+    if !PrefillBufs::opt() {
         512
+    } else if prefill_opt2() {
+        4096
+    } else {
+        1024
     }
 }
 
@@ -499,7 +515,8 @@ fn pre_cpu_us() -> f64 {
 static PREFILL_OPT: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
 
 impl PrefillBufs {
-    /// DSX_PREFILL_OPT=0: prefill as it was before Wave 13P (kill switch and the A/B baseline). Default 1:
+    /// DSX_PREFILL_OPT=0: prefill as it was before Wave 13P (kill switch and the A/B baseline; also turns off Wave 14P's
+    /// overlap, `PrefillBufs::o2`). Default 1:
     /// - the CPU's share of a layer's experts (`cpu_share`) is balanced against every link that streams (the main GPU's and the
     ///   streaming aux GPUs'), not the main GPU's alone, and stops where the layer's longer side stops shrinking;
     /// - the CPU job holds each expert's tokens in one window (`pack_cpu_windows`), so the CPU reads the expert once: windows of 16
@@ -526,9 +543,29 @@ impl PrefillBufs {
     pub fn set_opt(on: bool) {
         PREFILL_OPT.store(on as i8, std::sync::atomic::Ordering::Relaxed);
     }
+
+    /// Wave 14P's overlap state, when it is on (allocated with `DSX_PREFILL_OPT2` and `DSX_PREFILL_OPT`): the planner's
+    /// kill switch restores the pre-13P path, overlap included
+    fn o2(&self) -> Option<&PrefillOpt2> {
+        self.o2.as_ref().filter(|_| PrefillBufs::opt())
+    }
 }
 
 // host-begin (the planner below, with its tests at the end of the file, runs on its own: nvidia/tools/prefill_opt_host.sh)
+/// DSX_PREFILL_OPT2=0: Wave 13P prefill as Wave 14A left it (kill switch and the A/B baseline). Default 1 (Wave 14P,
+/// only with `DSX_PREFILL_OPT` on: the pre-13P planner is its own baseline):
+/// - prefill_moe queues the aux x shipment and the shared expert before its host-side planning, and the CPU job's
+///   f32 x download runs on the par stream into pinned memory, so host packing overlaps the GPUs
+/// - the chunk embedding table uploads from pinned memory (`PrefillOpt2::h_host`) instead of blocking on a
+///   pageable copy, and the per-chunk tables go through the pinned stage
+/// - the defaults of `DSX_PRE_CPU_US_R2` (150) and `DSX_PREFILL_CPU_MAX_N` (4096) differ (see those functions)
+/// On 2x RTX 2080 Ti (R2 150, cap 4096, on-leg ms, `DSX_PREFILL_OPT2=1` against `=0`): 256 1000 / 1007, 512 1296 / 1314,
+/// 1024 1740 / 1836, 4096 3410 / 3836, 8x32 packed 1245 / 1252 (no regression at any size).
+fn prefill_opt2() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("DSX_PREFILL_OPT2").is_ok_and(|v| v == "0"))
+}
+
 /// An expert's CPU cost for nt tokens in units of one token's: the multi-token kernel decodes each tile once per up to
 /// 8 tokens (t16k::gemv_multi; cpubench t16 at 14 threads on .102: x1.18 at 2 tokens, x1.67 at 4, x2.66 at 8, x5.29
 /// at 16), linear in between and beyond
@@ -556,12 +593,23 @@ fn pre_cpu_cost_r2(nt: usize) -> f64 {
     curve(&[(1.0, 1.0), (2.0, 1.0), (4.0, 1.2), (8.0, 2.1), (16.0, 3.9)], nt)
 }
 
-/// DSX_PRE_CPU_US_R2: the R2 kernel's time for one expert and one token in prefill with the links streaming beside it (default 250:
-/// an R2 expert of Maya-XS is 10.6 MB, 220 us at the pool's 48.2 GB/s and 300 us at the 35 GB/s the 55 GB/s DRAM leaves while the
-/// two links read 20 GB/s of it; DSX_PRE_CPU_US, 200, is T16's on a 12700K). `DSX_PRE_CPU_US` set still wins.
+/// DSX_PRE_CPU_US_R2: the R2 kernel's time for one expert and one token in prefill with the links streaming beside it.
+/// Default 150 with `DSX_PREFILL_OPT2` on (Wave 14P: swept 100 / 125 / 150 / 200 us at cap 4096 on 2x RTX 2080 Ti, on-leg
+/// ms at 256 / 512 / 1024 / 4096 / 8x32 packed: 100 1063 / 1398 / 1912 / 3617 / 1325, 125 1022 / 1329 / 1808 / 3477 / 1276,
+/// 150 1000 / 1296 / 1740 / 3410 / 1245, 200 1039 / 1319 / 1745 / 3369 / 1284: 150 best on four of the five, 200 1.2%
+/// ahead at 4096), 250 with it off (Wave 13P/14A as shipped: an R2 expert of Maya-XS is 10.6 MB, 220 us at the pool's
+/// 48.2 GB/s and 300 us at the 35 GB/s the 55 GB/s DRAM leaves while the two links read 20 GB/s of it; DSX_PRE_CPU_US,
+/// 200, is T16's on a 12700K). `DSX_PRE_CPU_US` set still wins.
 fn pre_cpu_us_r2() -> f64 {
-    static P: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *P.get_or_init(|| std::env::var("DSX_PRE_CPU_US_R2").ok().and_then(|v| v.parse().ok()).unwrap_or(250.0))
+    static P: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    if let Some(v) = *P.get_or_init(|| std::env::var("DSX_PRE_CPU_US_R2").ok().and_then(|v| v.parse().ok())) {
+        return v;
+    }
+    if prefill_opt2() {
+        150.0
+    } else {
+        250.0
+    }
 }
 
 /// The experts the CPU takes of `cand` (expert, tokens, bytes a link carries; sorted by tokens, which is cheapest first while the cost only grows with tokens).
@@ -721,6 +769,18 @@ impl PrefillBufs {
         let max_w = (32768 * 1280).max(c.dim * 8192).max(25600 * 6144).max(c.n_experts * c.dim);
         let nb = max_ctx / c.cand_block + 1;
         let reuse = std::env::var("DSX_PREFILL_REUSE_BUFFERS").is_ok_and(|v| v == "1");
+        let o2 = if prefill_opt2() && PrefillBufs::opt() {
+            Some(PrefillOpt2 {
+                sel: g.alloc(tmax * c.top_k * 4)?,
+                wts: g.alloc(tmax * c.top_k * 4)?,
+                h_host: crate::gpu::HostBuf::new(tmax * c.hc * c.dim * 4)?,
+                x32_host: crate::gpu::HostBuf::new(tmax * c.dim * 4)?,
+                ev_dl: g.event()?,
+                ev_dl_done: g.event()?,
+            })
+        } else {
+            None
+        };
         Ok(PrefillBufs {
             tmax,
             h: f(tmax * c.hc * c.dim)?,
@@ -766,11 +826,12 @@ impl PrefillBufs {
             },
             ev_x: g.event()?,
             x_host: crate::gpu::HostBuf::new(tmax * c.dim * 2)?,
-            stage: crate::gpu::HostBuf::new(8 << 20)?,
+            stage: crate::gpu::HostBuf::new(if o2.is_some() { 32 << 20 } else { 8 << 20 })?,
             stage_off: std::cell::Cell::new(0),
             out: f(tmax * c.dim)?,
             logits: f(crate::handoff::MAXT * c.vocab)?, // [rows][vocab]: a verify pass's logits
             attn_tc: crate::attn::SparseAttnTc::new(g)?,
+            o2,
         })
     }
 }
@@ -1159,7 +1220,11 @@ impl GpuModel<'_> {
         g.bind();
         // ---- per-chunk host tables: positions, window rows (ring slot or W + chunk row)
         let posv: Vec<i32> = (0..tn).map(|t| (p0 + t) as i32).collect();
-        g.htod_sync(pb.pos.ptr, &posv)?;
+        if pb.o2().is_some() {
+            self.up(pb, pb.pos.ptr, &posv)?;
+        } else {
+            g.htod_sync(pb.pos.ptr, &posv)?;
+        }
         let mut widx = vec![-1i32; tn * w];
         for t in 0..tn {
             let p = p0 + t;
@@ -1172,7 +1237,11 @@ impl GpuModel<'_> {
                 widx[t * w + i] = if q >= p0 { (w + q - p0) as i32 } else { (q % w) as i32 };
             }
         }
-        g.htod_sync(pb.winidx.ptr, &widx)?;
+        if pb.o2().is_some() {
+            self.up(pb, pb.winidx.ptr, &widx)?;
+        } else {
+            g.htod_sync(pb.winidx.ptr, &widx)?;
+        }
         // ---- image rows of this chunk (chunk-local ranges), embedding + engram history
         self.img_rows.clear();
         for (start, rows) in &self.images {
@@ -1204,24 +1273,43 @@ impl GpuModel<'_> {
                     }
                 });
             }
-            let mut hbuf = vec![0f32; tn * hc * d];
             let mut e = vec![0f32; d];
-            for (t, &tk) in tokens.iter().enumerate() {
-                let p = p0 + t;
-                match self.images.iter().find(|(s, r)| p >= *s && p < s + r.len() / d) {
-                    Some((s, r)) => e.copy_from_slice(&r[(p - s) * d..(p - s + 1) * d]),
-                    None => m.embed.dequant(tk as usize, &mut e),
+            if let Some(o2) = pb.o2() {
+                let hbuf = unsafe { std::slice::from_raw_parts_mut(o2.h_host.host_ptr() as *mut f32, tn * hc * d) };
+                for (t, &tk) in tokens.iter().enumerate() {
+                    let p = p0 + t;
+                    match self.images.iter().find(|(s, r)| p >= *s && p < s + r.len() / d) {
+                        Some((s, r)) => e.copy_from_slice(&r[(p - s) * d..(p - s + 1) * d]),
+                        None => m.embed.dequant(tk as usize, &mut e),
+                    }
+                    for k in 0..hc {
+                        hbuf[(t * hc + k) * d..(t * hc + k + 1) * d].copy_from_slice(&e);
+                    }
                 }
-                for k in 0..hc {
-                    hbuf[(t * hc + k) * d..(t * hc + k + 1) * d].copy_from_slice(&e);
+                self.g.htod(pb.h.ptr, &hbuf[..tn * hc * d])?;
+            } else {
+                let mut hbuf = vec![0f32; tn * hc * d];
+                for (t, &tk) in tokens.iter().enumerate() {
+                    let p = p0 + t;
+                    match self.images.iter().find(|(s, r)| p >= *s && p < s + r.len() / d) {
+                        Some((s, r)) => e.copy_from_slice(&r[(p - s) * d..(p - s + 1) * d]),
+                        None => m.embed.dequant(tk as usize, &mut e),
+                    }
+                    for k in 0..hc {
+                        hbuf[(t * hc + k) * d..(t * hc + k + 1) * d].copy_from_slice(&e);
+                    }
                 }
+                self.g.htod_sync(pb.h.ptr, &hbuf)?;
             }
-            self.g.htod_sync(pb.h.ptr, &hbuf)?;
             let mut pre = vec![0f32; tn * 24];
             for t in 0..tn {
                 pre[t * 24] = 1.0;
             }
-            self.g.htod_sync(pb.mix_f.ptr, &pre)?;
+            if pb.o2().is_some() {
+                self.up(pb, pb.mix_f.ptr, &pre)?;
+            } else {
+                self.g.htod_sync(pb.mix_f.ptr, &pre)?;
+            }
             self.prefill_layers(pb, tn, p0, last, all_logits, prefetch.then_some(&rx))
         })?;
         // a copy queued ahead of a layer that then did not use it (a GPU with fewer streamed experts than slots) must not
@@ -1816,6 +1904,41 @@ impl GpuModel<'_> {
         Ok(())
     }
 
+    /// the shared expert over all `n` rows into `pb.out` (gate/up, swiglu, down); independent of the router
+    fn prefill_shared_expert(&self, pb: &PrefillBufs, li: usize, x: u64, n: usize) -> Result<()> {
+        let c = &self.m.cfg;
+        let (d, inter) = (c.dim, c.inter);
+        let l = &self.layers[li];
+        self.gemm(pb, &l.sh_gate, x, pb.gg.ptr, n)?;
+        self.gemm(pb, &l.sh_up, x, pb.gu.ptr, n)?;
+        let lora = self.cur_lora;
+        if let Some(lo) = &lora {
+            self.lora_add(&lo.w1, x, d, false, pb.gg.ptr, inter, n, super::looped::Z_W1, lo.scale)?;
+            self.lora_add(&lo.w3, x, d, false, pb.gu.ptr, inter, n, super::looped::Z_W3, lo.scale)?;
+        }
+        self.g.launch(self.k["swiglu_rows_f16"], ((inter as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(pb.gg.ptr), Arg::P(pb.gu.ptr), Arg::P(0), Arg::P(pb.h16.ptr), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
+        let sd = &l.sh_down;
+        if sd.q6.is_some() {
+            // h16 is already f16: dequant + GEMM directly
+            let ([lo, hi, sc, d], _, dk) = sd.planes(0);
+            let kk = sd.cols;
+            self.g.launch(self.k[dk], ((kk as u32).div_ceil(256), sd.rows as u32, 1), 256, 0, &[Arg::P(lo), Arg::P(hi), Arg::P(sc), Arg::P(d), Arg::P(pb.w16.ptr), Arg::I(sd.rows as i32), Arg::I(kk as i32)])?;
+        }
+        let (sdw, sds, sdid) = sd.ptrs(0);
+        if sd.q6.is_none() {
+            self.g.launch(dq_kernel(&self.k, sdid, sd.cols), dq_grid(sdid, sd.rows, sd.cols), 256, 0, &[Arg::I(sdid), Arg::P(sdw), Arg::P(sds), Arg::P(pb.w16.ptr), Arg::I(sd.rows as i32), Arg::I(sd.cols as i32)])?;
+        }
+        if sd.act_fp8 {
+            // FP8 checkpoint: the down input is fake-quantized to FP8 first (bf16 h -> f32 -> fp8 -> f16)
+            bail!("prefill with the FP8 checkpoint's shared expert is not wired (use a GGUF export)");
+        }
+        self.g.gemm_f16(pb.h16.ptr, pb.w16.ptr, pb.out.ptr, n, inter, d, d)?;
+        if let Some(lo) = &lora {
+            self.lora_add(&lo.w2, pb.h16.ptr, inter, true, pb.out.ptr, d, n, super::looped::Z_W2, lo.scale)?;
+        }
+        Ok(())
+    }
+
     fn prefill_moe(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize) -> Result<()> {
         let m = self.m;
         let c = &m.cfg;
@@ -1828,11 +1951,28 @@ impl GpuModel<'_> {
         }
         let tp0 = std::time::Instant::now();
         let l = &self.layers[li];
+        let o2 = pb.o2();
+        // Wave 14P: start the CPU job's f32 x download now on the par stream (x is complete on the main stream), into
+        // pinned memory, so it runs under the router and the shared expert instead of blocking the host after them
+        let dl_started = match o2 {
+            Some(o2) if self.worker.is_some() && prefill_cpu() && n <= prefill_cpu_max_n() => {
+                self.g.par_after_main(o2.ev_dl)?;
+                let xh = unsafe { std::slice::from_raw_parts_mut(o2.x32_host.host_ptr() as *mut f32, n * d) };
+                self.g.dtoh_par(xh, x)?;
+                self.g.record_par(o2.ev_dl_done)?;
+                true
+            }
+            _ => false,
+        };
+        let mut dl_waited = false;
         // router (exact f32)
         // inputs are bf16-rounded, so bf16 x bf16 with f32 accumulation is exact
         self.g.launch(self.k["to_bf16"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(x), Arg::P(pb.act16.ptr), Arg::I((n * d) as i32)])?;
         self.g.gemm_bf16(pb.act16.ptr, l.gate_w.buf.ptr, pb.tmp_ptr(), n, d, c.n_experts, c.n_experts)?;
-        let (sel_buf, wts_buf) = (pb.gg.ptr, pb.go.ptr); // [n][k] each; both free until the experts run
+        let (sel_buf, wts_buf) = match o2 {
+            Some(o2) => (o2.sel.ptr, o2.wts.ptr), // [n][k] each; separate from gg/go so the shared expert can run first
+            None => (pb.gg.ptr, pb.go.ptr),       // [n][k] each; both free until the experts run
+        };
         self.g.launch(self.k["router_topk"], (n as u32, 1, 1), 32, 0, &[Arg::P(pb.tmp_ptr()), Arg::P(l.gate_bias.ptr), Arg::P(sel_buf), Arg::P(wts_buf), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li))])?;
         // tokens inside an image span select with the vision bias (model.py Gate: bias_vl)
         if let Some(bvl) = &l.gate_bias_vl {
@@ -1848,6 +1988,23 @@ impl GpuModel<'_> {
         }
         let sel: Vec<i32> = self.g.download(sel_buf, n * c.top_k)?;
         let wts: Vec<f32> = self.g.download(wts_buf, n * c.top_k)?;
+        if o2.is_some() {
+            if !self.skip_experts {
+                // queue the aux x shipment (if an aux GPU could take any of this layer's experts: one of them resident
+                // there, or a streaming aux GPU when some expert of the layer is no GPU's resident one) and the shared
+                // expert (independent of this layer's routed split) before the host-side planning below, so the GPUs
+                // and links run while the host builds the CPU job
+                let aux_maybe = self.aux.iter().any(|a| {
+                    a.pre.as_ref().is_some_and(|p| {
+                        (0..c.n_experts).any(|e| a.exp.has(li, e)) || (!p.ring.is_empty() && (0..c.n_experts).any(|e| !self.resident_any(li, e)))
+                    })
+                });
+                if aux_maybe {
+                    self.prefill_ship_x(pb, x, n)?;
+                }
+            }
+            self.prefill_shared_expert(pb, li, x, n)?;
+        }
         // routed experts grouped by expert
         let mut by: Vec<Vec<(i32, f32)>> = vec![vec![]; c.n_experts];
         for t in 0..n {
@@ -1867,8 +2024,14 @@ impl GpuModel<'_> {
                 all_w.extend(toks.iter().map(|x| x.1));
             }
         }
-        self.g.htod_sync(pb.rows.ptr, &all_rows)?;
-        self.g.htod_sync(pb.wrow.ptr, &all_w)?;
+        if o2.is_some() {
+            // pinned stage uploads: the shared expert is already queued on the main stream, a sync would wait for it
+            self.up(pb, pb.rows.ptr, &all_rows)?;
+            self.up(pb, pb.wrow.ptr, &all_w)?;
+        } else {
+            self.g.htod_sync(pb.rows.ptr, &all_rows)?;
+            self.g.htod_sync(pb.wrow.ptr, &all_w)?;
+        }
         // each aux GPU takes its resident experts; the experts on no GPU stream in over the main GPU's link and the
         // streaming aux GPUs' links, each to the GPU whose link frees up first (bytes / relative link speed, an aux
         // GPU starting with the f16 x it receives and the f32 sum it sends back). Link speeds count in quarters of the
@@ -1972,7 +2135,25 @@ impl GpuModel<'_> {
         // windows as hold an expert it is routed to); empty: the job's rows are the chunk's
         let mut cpu_rows: Vec<usize> = vec![];
         if cpu_job {
-            let mut job = crate::handoff::PrefillJob { layer: li, n, windows: vec![], x: self.g.download::<f32>(x, n * d)?, out: vec![] };
+            let xpinned: Option<&[f32]> = match o2 {
+                Some(o2) if dl_started => {
+                    // the par copy into x32_host must be done before the host reads it (and before a later layer
+                    // re-records ev_dl_done)
+                    self.g.bind();
+                    self.g.event_sync(o2.ev_dl_done)?;
+                    dl_waited = true;
+                    Some(unsafe { std::slice::from_raw_parts(o2.x32_host.host_ptr() as *const f32, n * d) })
+                }
+                _ => None,
+            };
+            let mut job = crate::handoff::PrefillJob {
+                layer: li,
+                n,
+                windows: vec![],
+                x: if xpinned.is_some() { vec![] } else { self.g.download::<f32>(x, n * d)? },
+                out: vec![],
+            };
+            let xsrc: &[f32] = xpinned.unwrap_or(&job.x);
             if opt && !dry {
                 let mw = if cpu_spans.iter().any(|&(e, _, _)| crate::t16::k2(ml.experts[e].gate.ty).is_some()) { crate::cpu::moe::PREFILL_WINDOW } else { crate::cpu::moe::MAX_TOKENS };
                 let ex: Vec<(usize, &[i32], &[f32])> = cpu_spans.iter().map(|&(e, off, nt)| (e, &all_rows[off..off + nt], &all_w[off..off + nt])).collect();
@@ -1980,13 +2161,16 @@ impl GpuModel<'_> {
                 for win in pack_cpu_windows(&ex, mw) {
                     job.windows.push((cpu_rows.len(), win.rows.len(), win.ids, win.w));
                     for &r in &win.rows {
-                        xs.extend_from_slice(&job.x[r * d..(r + 1) * d]);
+                        xs.extend_from_slice(&xsrc[r * d..(r + 1) * d]);
                     }
                     cpu_rows.extend(win.rows);
                 }
                 job.n = cpu_rows.len();
                 job.x = xs;
             } else {
+                if let Some(px) = xpinned {
+                    job.x = px.to_vec();
+                }
                 let mt = crate::cpu::moe::PREFILL_WINDOW;
                 for t0 in (0..n).step_by(mt) {
                     let t = mt.min(n - t0);
@@ -2011,38 +2195,20 @@ impl GpuModel<'_> {
             }
             self.worker.as_ref().unwrap().pre.submit(job);
         }
+        if let (Some(o2), true, false) = (o2, dl_started, dl_waited) {
+            // no CPU job took the copy: wait for it before returning, so neither the next layer overwriting x nor its
+            // download (which re-records ev_dl_done) can meet this one still in flight
+            self.g.bind();
+            self.g.event_sync(o2.ev_dl_done)?;
+        }
         let use_aux = aux_spans.iter().any(|v| !v.is_empty());
-        if use_aux {
+        if use_aux && o2.is_none() {
             self.prefill_ship_x(pb, x, n)?;
         }
         let tp1 = std::time::Instant::now();
-        // shared expert over all rows -> out
-        self.gemm(pb, &l.sh_gate, x, pb.gg.ptr, n)?;
-        self.gemm(pb, &l.sh_up, x, pb.gu.ptr, n)?;
-        let lora = self.cur_lora;
-        if let Some(lo) = &lora {
-            self.lora_add(&lo.w1, x, d, false, pb.gg.ptr, inter, n, super::looped::Z_W1, lo.scale)?;
-            self.lora_add(&lo.w3, x, d, false, pb.gu.ptr, inter, n, super::looped::Z_W3, lo.scale)?;
-        }
-        self.g.launch(self.k["swiglu_rows_f16"], ((inter as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(pb.gg.ptr), Arg::P(pb.gu.ptr), Arg::P(0), Arg::P(pb.h16.ptr), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
-        let sd = &l.sh_down;
-        if sd.q6.is_some() {
-            // h16 is already f16: dequant + GEMM directly
-            let ([lo, hi, sc, d], _, dk) = sd.planes(0);
-            let kk = sd.cols;
-            self.g.launch(self.k[dk], ((kk as u32).div_ceil(256), sd.rows as u32, 1), 256, 0, &[Arg::P(lo), Arg::P(hi), Arg::P(sc), Arg::P(d), Arg::P(pb.w16.ptr), Arg::I(sd.rows as i32), Arg::I(kk as i32)])?;
-        }
-        let (sdw, sds, sdid) = sd.ptrs(0);
-        if sd.q6.is_none() {
-            self.g.launch(dq_kernel(&self.k, sdid, sd.cols), dq_grid(sdid, sd.rows, sd.cols), 256, 0, &[Arg::I(sdid), Arg::P(sdw), Arg::P(sds), Arg::P(pb.w16.ptr), Arg::I(sd.rows as i32), Arg::I(sd.cols as i32)])?;
-        }
-        if sd.act_fp8 {
-            // FP8 checkpoint: the down input is fake-quantized to FP8 first (bf16 h -> f32 -> fp8 -> f16)
-            bail!("prefill with the FP8 checkpoint's shared expert is not wired (use a GGUF export)");
-        }
-        self.g.gemm_f16(pb.h16.ptr, pb.w16.ptr, pb.out.ptr, n, inter, d, d)?;
-        if let Some(lo) = &lora {
-            self.lora_add(&lo.w2, pb.h16.ptr, inter, true, pb.out.ptr, d, n, super::looped::Z_W2, lo.scale)?;
+        // shared expert over all rows -> out (already queued with opt2)
+        if o2.is_none() {
+            self.prefill_shared_expert(pb, li, x, n)?;
         }
         if self.skip_experts {
             // profiling only: shared expert alone
@@ -2364,8 +2530,13 @@ impl GpuModel<'_> {
         let tab: Vec<(usize, usize, usize)> = (0..ord.len()).map(|k| (p0s[k], ord[k].tokens.len(), lay.off[k])).collect();
         let (posv, widx) = pack_tables(&tab, w);
         self.g.bind();
-        self.g.htod_sync(pb.pos.ptr, &posv)?;
-        self.g.htod_sync(pb.winidx.ptr, &widx)?;
+        if pb.o2().is_some() {
+            self.up(pb, pb.pos.ptr, &posv)?;
+            self.up(pb, pb.winidx.ptr, &widx)?;
+        } else {
+            self.g.htod_sync(pb.pos.ptr, &posv)?;
+            self.g.htod_sync(pb.winidx.ptr, &widx)?;
+        }
         self.img_rows.clear();
         // each sequence's token history grows in its own slot; the n-grams of a row are hashed from that history alone
         let mut hists: Vec<(Vec<i64>, usize)> = Vec::with_capacity(ord.len());
@@ -2390,24 +2561,43 @@ impl GpuModel<'_> {
                     }
                 });
             }
-            let mut hbuf = vec![0f32; total * hc * d];
             let mut e = vec![0f32; d];
-            let mut row = 0;
-            for s in &ord {
-                for &tk in s.tokens {
-                    m.embed.dequant(tk as usize, &mut e);
-                    for k in 0..hc {
-                        hbuf[(row * hc + k) * d..(row * hc + k + 1) * d].copy_from_slice(&e);
+            if let Some(o2) = pb.o2() {
+                let hbuf = unsafe { std::slice::from_raw_parts_mut(o2.h_host.host_ptr() as *mut f32, total * hc * d) };
+                let mut row = 0;
+                for s in &ord {
+                    for &tk in s.tokens {
+                        m.embed.dequant(tk as usize, &mut e);
+                        for k in 0..hc {
+                            hbuf[(row * hc + k) * d..(row * hc + k + 1) * d].copy_from_slice(&e);
+                        }
+                        row += 1;
                     }
-                    row += 1;
                 }
+                self.g.htod(pb.h.ptr, &hbuf[..total * hc * d])?;
+            } else {
+                let mut hbuf = vec![0f32; total * hc * d];
+                let mut row = 0;
+                for s in &ord {
+                    for &tk in s.tokens {
+                        m.embed.dequant(tk as usize, &mut e);
+                        for k in 0..hc {
+                            hbuf[(row * hc + k) * d..(row * hc + k + 1) * d].copy_from_slice(&e);
+                        }
+                        row += 1;
+                    }
+                }
+                self.g.htod_sync(pb.h.ptr, &hbuf)?;
             }
-            self.g.htod_sync(pb.h.ptr, &hbuf)?;
             let mut pre = vec![0f32; total * 24];
             for t in 0..total {
                 pre[t * 24] = 1.0;
             }
-            self.g.htod_sync(pb.mix_f.ptr, &pre)?;
+            if pb.o2().is_some() {
+                self.up(pb, pb.mix_f.ptr, &pre)?;
+            } else {
+                self.g.htod_sync(pb.mix_f.ptr, &pre)?;
+            }
             self.prefill_packed_layers(pb, slots, &ord, &lay, &p0s, prefetch.then_some(&rx))
         })?;
         // as `prefill_pass`: no copy queued ahead of a layer may outlive the pass
