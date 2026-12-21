@@ -683,6 +683,86 @@ After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with
 - Not done: the divergent step in `nsys` and `ncu` on the two kernels (the isolated gain is measured, the in-situ gain is small, and why the in-situ MoE time does not move is not explained).
 - Status, on 2x RTX 2080 Ti: `cargo test -p dsx --lib --features cuda` 197 of 197, `dsx-core` 95 of 95 (79 unit, 1 native-quant, 14 server, 1 t16 golden), `gpu_expert_fast` 7 of 7, `gpu_turing_custom` 14 of 14, `gpu_packed_prefill` 1 of 1, `gpu_wave10a_fusion` 2 of 2, `gpu_batch_sample` 2 of 2, `gpu_pcie_offload` 6 of 6.
 
+### Wave 12B + 12C: the k512 Q6 GEMM on every dense matrix of the step, the attention descriptors as a kernel argument and a batched merge kernel on Maya-XS (`--parallel 8`)
+
+- Wave 12B: `DSX_Q6K_K512` (unset or 1 is the default; 0 / `off` / `false` keeps the Milestone 11 launches) runs the k512 Q6 kernel of the same rows per block (`q6k_gemm_hmma75_m8_r16_k512`, `_r32_k512`) on every dense fused Q6 GEMM of a B <= 8 step whose k is a multiple of 512 (`q_a`, `kv`, `sh_gate`, `sh_up`, `o_a`, `o_b`), and the pair launches (`q_a` + `kv`, gate + up) run `q6k_gemm_hmma75_m8_r16_pair_k512` (`nvidia/src/kernels/turing_custom.cuh`, dispatch in `GpuModel::q6k_hmma_plan` and `q6k_pair_kernel` in `nvidia/src/gpumodel.rs`).
+  `DSX_Q6K_K512=2` also runs the matrices whose k is 256 mod 512 (`q_b`, `idx_q_b` at k 1280, `sh_down` at k 2304) on the k tail kernels `q6k_gemm_hmma75_m8_{r32,r16}_k512t`; every row keeps the bits of the m8 kernel it replaces, so no logit moves.
+  The LM head stays with `DSX_Q6K_HEAD_OPT`, and a forced `DSX_Q6K_HMMA_BN` keeps its m8 kernel.
+- Wave 12C: `DSX_WAVE12C` (default 1; 0 is the Wave 11 kernels and the per-layer upload; `merge` and `desc` switch one change each) adds two kernels to `nvidia/src/kernels/batch32_kernels.cuh`:
+  `sparse_attn_merge_rf_batch12c` loads the S (m, l) pairs of a (stream, head) once, computes the S weights `expf(m_z - M)` once and issues the dim loads 8 splits ahead, with the sums and the epilogue of `sparse_attn_merge_rf_batch` in its order (same bits).
+  `kv_norm_rope_store_batch12c` takes the 40-byte attention descriptors of up to 32 streams as a by-value kernel argument (`BatchAttnPack`, 1,280 B, new `Arg::Raw` in `nvidia/src/gpu.rs`) and block s stores them to the device buffer the tile and merge kernels read, in place of a `cuMemcpyHtoDAsync` before the launch: 40 fewer copy-engine round trips a step on the decode stream.
+  `ptxas` sm_75 (nvcc 12.6): the new kernels have 0 spills (merge 61 registers, store 31), and the SASS of the 194 earlier kernels is unchanged.
+- Isolated on an RTX 2080 Ti (`test_q6k_k512_all_shapes` and `gpu_wave12c_merge`, 6 runs, medians; weights cycled out of the L2), per call, Milestone 11 kernel against the `DSX_Q6K_K512=1` pick:
+
+| matrix | B = 1 | B = 4 | B = 8 |
+|---|---|---|---|
+| `kv` | 17.0 to 13.2 us (1.29x) | 17.0 to 13.4 us (1.27x) | 17.7 to 14.2 us (1.25x) |
+| `q_a` | 23.0 to 19.6 us (1.17x) | 23.6 to 20.2 us (1.17x) | 24.1 to 21.2 us (1.14x) |
+| `sh_gate` / `sh_up` | 29.2 to 22.4 us (1.30x) | 29.6 to 23.2 us (1.28x) | 30.1 to 24.5 us (1.23x) |
+| `o_a` (8 groups) | 57.4 to 55.9 us (1.03x) | 59.2 to 57.2 us (1.03x) | 61.8 to 58.7 us (1.05x) |
+| `o_b` | 73.3 to 69.2 us (1.06x) | 75.2 to 70.6 us (1.06x) | 78.2 to 72.1 us (1.08x) |
+| `q_a` + `kv` pair | 23.9 to 17.1 us (1.40x) | 24.2 to 17.5 us (1.38x) | 24.4 to 18.2 us (1.34x) |
+| `sh_gate` + `sh_up` pair | 59.2 to 42.5 us (1.39x) | 60.6 to 43.9 us (1.38x) | 62.0 to 45.0 us (1.38x) |
+| `q_b`, `DSX_Q6K_K512=2` (`k512t`) | 68.8 to 97.4 us (0.71x) | 71.8 to 100.8 us (0.71x) | 75.5 to 103.7 us (0.73x) |
+| `idx_q_b`, mode 2 (`k512t`) | 21.1 to 29.2 us (0.72x) | 21.4 to 29.9 us (0.71x) | 21.8 to 30.5 us (0.71x) |
+| `sh_down`, mode 2 (`k512t`) | 20.7 to 25.4 us (0.82x) | 21.1 to 26.0 us (0.81x) | 21.9 to 26.6 us (0.82x) |
+
+  The dense Q6 GEMMs of one step sum to 14.16 against 12.91 ms at B = 1 (-1.24, 8.8%), 14.57 against 13.26 at B = 4 (-1.27, 8.8%) and 15.11 against 13.73 at B = 8 (-1.40, 9.2%).
+  Mode 2 is slower at every B (14.43, 14.78 and 15.22 ms): the `k512t` tail kernels lose 0.71x to 0.82x, so `DSX_Q6K_K512=2` is not the default.
+- Isolated on the same card (`gpu_wave12c_merge`, medians of 6 runs):
+  `descriptor_cost`, 40 layers: the descriptor upload plus window store alone is 0.55 against 0.20 ms at B = 4 (-0.34 ms) and 0.46 against 0.14 ms at B = 8 (-0.32 ms); with a 1 MB copy on the side stream before every layer it is 4.16 against 0.15 ms at B = 4 (-4.00 ms) and 4.18 against 0.17 ms at B = 8 (-4.03 ms).
+  `merge_cost`, 40 layers: the 12C merge is neutral: B = 8 S = 8 22.8 against 23.2 us (0.98x), S = 16 38.5 against 38.7 us (1.00x), S = 40 85.2 against 83.1 us (1.03x); B = 4 S = 8 5.7 against 6.1 us (0.94x).
+- Parity.
+  With static placement (`DSX_ADAPT=0`, 32 tokens) the tokens of stream 0 are identical at B = 1, 4 and 8 on all 5 legs: `DSX_Q6K_K512=0 DSX_WAVE12C=0` (twice), `=1` with `WAVE12C=0`, `=2` with `WAVE12C=0`, `=0` with `WAVE12C=1`, and the shipped defaults (sha12 `bcfb81ab0eed` at B = 1, `e9b64aad61a2` at B = 4 and 8, the same as Wave 12A's).
+  In the `-n 64` static legs below they equal Wave 10's, 11's and 12A's (sha12 `ffbfe293f500`).
+- Counterbalanced on Maya-XS (`IQ1_S`, 8 KV slots, `DSX_IQ1S_REPACK=auto`, `DSX_PCIE_OFFLOAD=0`, `DSX_POOL_SMT=1`, `DSX_BATCH_PROF=1`, the warmed tier restored before and after every leg, a 36-thread DRAM read of 55.2 GB/s (gate 50) before every leg, 90 s cool-downs, order A B B A, one binary):
+  A is `DSX_Q6K_K512=0 DSX_WAVE12C=0` (Milestone 12A's behaviour), B is the shipped defaults (`DSX_Q6K_K512=1 DSX_WAVE12C=1`).
+  `bench-batch` legs, aggregate tok/s in run order, mean of 2 legs per variant:
+
+| case | A | B | change |
+|---|---|---|---|
+| B = 8 one prompt on every stream, `-n 32` | 182.69 / 182.52 (182.61) | 188.79 / 189.65 (189.22) | +3.6% |
+| B = 4 static placement, `-n 64` | 64.79 / 64.01 (64.40) | 64.59 / 65.33 (64.96) | +0.9% |
+| B = 8 static placement, `-n 64` | 78.78 / 77.69 (78.23) | 78.73 / 78.82 (78.78) | +0.7% |
+| B = 4 divergent, `-n 64` | 85.63 / 84.14 (84.88) | 85.37 / 88.62 (87.00) | +2.5% |
+| B = 8 divergent, `-n 64` | 101.41 / 88.97 (95.19) | 89.72 / 88.94 (89.33) | -6.2%, not resolved |
+
+  The B = 8 divergent legs follow the CPU's share of the picks and not the variant (16.6% and 20.2% against 20.1% and 20.4%, three different token streams), so that row says little about the code; the B = 4 divergent legs have identical tokens on all 4 runs.
+  On the same-routing legs the four token streams agree except the second A leg, which differs at token 29 (CPU picks 9.6% against 9.4%).
+  A quick 2-leg check of `DSX_WAVE12C=desc` against `=1` at B = 8 same-routing (with `DSX_Q6K_K512=1`) gave 190.03 and 189.65 against 189.80 and 189.50 tok/s (-0.1%, inside the noise), so the default stays `1`.
+- `dsx-server --parallel 8` (`DSX_PACKED_PREFILL=1`, 1 cold and 1 warm sequential request, then 8 concurrent Rust requests, `max_tokens` 128, temperature 0), 2 legs per variant:
+
+| | A | B | change |
+|---|---|---|---|
+| burst aggregate tok/s with prefill and tail | 86.94 / 83.01 (85.0) | 88.33 / 88.34 (88.3) | +3.9% |
+| median / maximum time to first token | 1.649 / 1.653 s and 1.669 / 1.670 s | 1.676 / 1.678 s and 1.667 / 1.668 s | equal |
+| prefill per request | 1,323 and 1,324 ms | 1,342 and 1,339 ms | equal |
+| median decode step at B = 8 | 52.4 / 52.4 ms | 51.3 / 52.7 ms | inside the spread |
+| HTTP 200, answer is a Rust `fn` | 8 of 8, 8 of 8 | 8 of 8, 8 of 8 | |
+
+  The answers differ between legs of the same variant (adaptive placement and batch timing), so the first characters are not a parity check here.
+- In situ (`nsys`, B = 8, one prompt on every stream, the last 16 of 48 steps, order A B B A, nsys on): wall 43.80 and 44.61 ms a step against 44.19 and 42.55; GPU0 kernel time 35.39 and 35.31 ms against 34.73 and 34.82 (-0.57 ms); GPU0 idle 8.81 and 9.63 ms against 9.73 and 8.13; GPU0 launches 1,650 and cuLaunchKernel 1,810 in every leg.
+  Per kernel per step (A mean against B mean):
+
+| kernel | A | B | change |
+|---|---|---|---|
+| dense Q6 GEMMs (40 layers and the head) | 14.09 ms | 13.49 ms | -0.60 ms |
+| `sh_gate` + `sh_up` pair (40 calls) | 2.47 ms (61.6 us a call) | 2.01 ms (50.2 us) | -0.45 ms, 1.23x |
+| `q_a` + `kv` pair (40 calls) | 1.00 ms (24.8 us) | 0.78 ms (19.3 us) | -0.22 ms, 1.29x |
+| `o_a` (40 calls, 8192 rows) | 2.51 ms (62.3 us) | 2.49 ms (61.9 us) | -0.02 ms |
+| `o_b` (40 calls, 5120 rows) | 3.03 ms (75.4 us a call) | 3.09 ms (76.7 us) | +0.07 ms, no gain in the step |
+| `sh_down` (40 calls, 5120 rows) | 0.89 ms (22.2 us a call) | 0.91 ms (22.2 us) | unchanged (mode 1 keeps m8) |
+| `q_b` (40 calls, 32768 rows) | 3.04 ms (75.9 us) | 3.04 ms (75.9 us) | unchanged (mode 1 keeps m8) |
+| LM head (`k512` r32, 1 call) | 1.058 ms | 1.059 ms | unchanged |
+| `sparse_attn_merge_rf_batch` / `_batch12c` (40 calls) | 1.93 ms (48.2 us) | 1.87 ms (46.8 us) | -0.055 ms, 1.03x |
+| `kv_norm_rope_store_batch` / `_batch12c` (40 calls) | 0.138 ms (3.5 us) plus 40 x 320 B HtoD | 0.154 ms (3.9 us), no copy | |
+
+  The isolated 1.40 ms of dense GEMM saving does not carry in full: in the step the two pair kernels give -0.67 ms, `o_a` is flat and `o_b` loses about 0.07 ms (its isolated 1.08x did not show).
+  Wave 12C's descriptor change removes 40 HtoD copies a step (GPU0 memcpy calls 87.0 against 47.1, `cuMemcpyHtoDAsync` 206 against 166) and the GPU0 gap into `kv_norm_rope_store_batch` falls from 1.19 and 1.00 ms to 0.022 and 0.023 ms (-1.07 ms): those copies queued on the decode stream behind the swap stream's 1 MB DMA, as the isolated `descriptor_cost` with a side-stream copy predicted.
+  The gap into `repack_expert` does not move (2.93 and 3.34 against 3.66 and 3.00 ms), and the merge kernel's -0.055 ms matches its neutral isolated timing.
+  The wait before `combine_post_rows` moves with the CPU's pick share (6.5% and 6.9% on the A legs against 8.1% and 6.4% on the B legs), so the idle difference between the legs is mostly that.
+- Status, on 2x RTX 2080 Ti: `cargo test -p dsx --lib --features cuda` 198 of 198, `dsx-core` 95 of 95 (79 unit, 1 native-quant, 14 server, 1 t16 golden), `gpu_turing_custom` 15 of 15, `gpu_wave12c_merge` 2 of 2, `gpu_expert_fast` 7 of 7, `gpu_packed_prefill` 1 of 1, `gpu_wave10a_fusion` 2 of 2, `gpu_batch_sample` 2 of 2, `gpu_pcie_offload` 6 of 6.
+
 ### Zero-VRAM suffix speculation (`DSX_SERVER_SUFFIX_SPEC=1`)
 
 `core/src/suffix/` holds an online suffix automaton, tool-result "shadow" views and a drafter with a source ladder.
