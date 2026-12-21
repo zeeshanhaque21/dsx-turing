@@ -502,6 +502,7 @@ pub const KERNELS: &[&str] = &[
     "q6k_act_f16_75", "q6k_gemm_hmma75_m16_r64", "q6k_gemm_hmma75_m16_r32", "q6k_gemm_hmma75_m16_r16", "q6k_gemm_hmma75_m32_r64", "q6k_gemm_hmma75_m32_r32", "q6k_gemm_hmma75_m32_r16",
     "q6k_gemm_hmma75_m8_r32", "q6k_gemm_hmma75_m8_r16",
     "q6k_gemm_hmma75_m8_r16_pair", "q6k_gemm_hmma75_m8_r16_swiglu", "q6k_gemm_hmma75_m8_r32_k512", "q6k_gemm_hmma75_m8_r16_k512",
+    "q6k_gemm_hmma75_m8_r16_pair_k512", "q6k_gemm_hmma75_m8_r32_k512t", "q6k_gemm_hmma75_m8_r16_k512t",
     "kv_norm_rope_store_batch", "sparse_attn_tile75_batch", "sparse_attn_merge_rf_batch", "hc_pre_norm_rows",
     "sample_f32_batch",
     "hc_part_fin", "hc_pre_norm_act_rows", "rms_act_f16", "round_act_f16", "swiglu_act_f16", "combine_post_rows",
@@ -594,6 +595,40 @@ pub fn q6k_head_kernel(kn: &str, rows: usize, k: usize, head_opt: u8) -> Option<
         2 => Some(("q6k_gemm_hmma75_m8_r16_k512", 16)),
         _ => None,
     }
+}
+
+/// DSX_Q6K_K512: 1 (unset) = every dense fused Q6 GEMM of up to 8 rows of x whose k is a multiple of 512 (`q_a`, `kv`, `sh_gate`, `sh_up`, `o_a`, `o_b`) runs the k512 kernel of the rows per block its
+/// m8 kernel had (`q6k_dense_k512_kernel`), and the pair launches (`q_a` + `kv`, gate + up) run `q6k_gemm_hmma75_m8_r16_pair_k512`; 2 = also the matrices whose k is 256 mod 512 (`q_b`, `idx_q_b` k 1280,
+/// `sh_down` k 2304) on `q6k_gemm_hmma75_m8_{r32,r16}_k512t`; 0 / "off" / "false" = the Milestone 11 launches (k512 on the head alone, `DSX_Q6K_HEAD_OPT`). Every row has the bits of the m8 kernel it replaces, so
+/// no logit moves. The LM head stays with `DSX_Q6K_HEAD_OPT`, and a forced `DSX_Q6K_HMMA_BN` keeps its m8 kernel.
+fn q6k_k512() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("DSX_Q6K_K512").as_deref() {
+        Ok("0" | "off" | "false") => 0,
+        Ok("2") => 2,
+        _ => 1,
+    })
+}
+
+/// the k512 kernel that DSX_Q6K_K512 (`mode`) puts in place of the m8 kernel `kn` (`bn` rows per block) of a dense matrix of `rows` rows and `k` columns (`k % 256 == 0`); None keeps `kn`. The k512 kernel
+/// keeps the rows per block, so every row has the bits of the m8 kernel (Wave 11B's table: r16 wins on 2304 and 5120 rows, r32 on 8192 rows and up, the m8 rule's own split). The head (`Q6K_HEAD_ROWS` rows
+/// or more) is `q6k_head_kernel`'s; k % 512 == 256 takes the k512t kernel and only in mode 2.
+pub fn q6k_dense_k512_kernel(kn: &str, bn: usize, rows: usize, k: usize, mode: u8) -> Option<&'static str> {
+    if mode == 0 || rows >= Q6K_HEAD_ROWS || !kn.starts_with("q6k_gemm_hmma75_m8_") {
+        return None;
+    }
+    match (bn, k % 512 == 0, mode) {
+        (32, true, _) => Some("q6k_gemm_hmma75_m8_r32_k512"),
+        (16, true, _) => Some("q6k_gemm_hmma75_m8_r16_k512"),
+        (32, false, 2) => Some("q6k_gemm_hmma75_m8_r32_k512t"),
+        (16, false, 2) => Some("q6k_gemm_hmma75_m8_r16_k512t"),
+        _ => None,
+    }
+}
+
+/// the pair kernel for matrices of `k` columns: the k512 one (two 256-weight chunks per pass) when DSX_Q6K_K512 (`mode`) is on and k is a multiple of 512, else the Wave 11B pair kernel
+pub fn q6k_pair_kernel(k: usize, mode: u8) -> &'static str {
+    if mode >= 1 && k % 512 == 0 { "q6k_gemm_hmma75_m8_r16_pair_k512" } else { "q6k_gemm_hmma75_m8_r16_pair" }
 }
 
 /// The fused Q6 GEMM kernel for `t` rows of x and `bn` rows per block (16 / 32 / 64). `b8_opt`: `q6k_b8_opt()`; the m8 kernels exist for r32 and r16 only, so a forced r64 keeps m16.
@@ -689,7 +724,8 @@ impl<'m> GpuModel<'m> {
             let _ = g.set_smem_carveout(k["sparse_attn_tile75"], 100);
             // 3 blocks of up to 19.5 KB static smem per SM need the 64 KB carve-out (ptxas: 0 spills at 72..140 registers)
             for n in ["q6k_gemm_hmma75_m16_r64", "q6k_gemm_hmma75_m16_r32", "q6k_gemm_hmma75_m16_r16", "q6k_gemm_hmma75_m32_r64", "q6k_gemm_hmma75_m32_r32", "q6k_gemm_hmma75_m32_r16", "q6k_gemm_hmma75_m8_r32", "q6k_gemm_hmma75_m8_r16",
-                "q6k_gemm_hmma75_m8_r16_pair", "q6k_gemm_hmma75_m8_r16_swiglu", "q6k_gemm_hmma75_m8_r32_k512", "q6k_gemm_hmma75_m8_r16_k512"] {
+                "q6k_gemm_hmma75_m8_r16_pair", "q6k_gemm_hmma75_m8_r16_swiglu", "q6k_gemm_hmma75_m8_r32_k512", "q6k_gemm_hmma75_m8_r16_k512", "q6k_gemm_hmma75_m8_r16_pair_k512",
+                "q6k_gemm_hmma75_m8_r32_k512t", "q6k_gemm_hmma75_m8_r16_k512t"] {
                 let _ = g.set_smem_carveout(k[n], 100);
             }
             let _ = g.set_smem_carveout(k["sparse_attn_tile75_batch"], 100);
@@ -2513,6 +2549,8 @@ impl<'m> GpuModel<'m> {
         let kn = q6k_kernel_name(t, bn, q6k_b8_opt());
         let head = if self.q6k_bn.is_none() { q6k_head_kernel(kn, rows, k, q6k_head_opt()) } else { None };
         let (kn, bn) = head.unwrap_or((kn, bn));
+        // DSX_Q6K_K512: the other dense matrices take the k512 kernel of the same rows per block (the head is `head`'s, a forced rows per block keeps its m8 kernel)
+        let kn = if self.q6k_bn.is_none() && head.is_none() { q6k_dense_k512_kernel(kn, bn, rows, k, q6k_k512()).unwrap_or(kn) } else { kn };
         Some((bn, kn))
     }
 
@@ -2563,7 +2601,7 @@ impl<'m> GpuModel<'m> {
     }
 
     /// y0 = w0 x and y1 = w1 x for the `t` rows of a batched decode step (rows [t][w0.cols] f32 at `x`), the two fused Q6 GEMMs of `gemv_q6k_hmma` as ONE launch of
-    /// `q6k_gemm_hmma75_m8_r16_pair` over one f16 copy of x (q_a + kv). Every row has the bits the two separate launches write. Returns false, having launched nothing, when
+    /// `q6k_gemm_hmma75_m8_r16_pair` (`q6k_gemm_hmma75_m8_r16_pair_k512` with DSX_Q6K_K512 and k % 512 == 0, `q6k_pair_kernel`) over one f16 copy of x (q_a + kv). Every row has the bits the two separate launches write. Returns false, having launched nothing, when
     /// it does not apply (`q6k_pair_ok`): the caller runs the two GEMMs. `act`: x's f16 rows when `actq` already holds them (`ActRows`): the conversion is not launched again.
     #[allow(clippy::too_many_arguments)]
     fn gemv_q6k_pair(&self, w0: &DMat, w1: &DMat, x: u64, y0: u64, y1: u64, t: usize, act: ActRows) -> Result<bool> {
@@ -2577,7 +2615,7 @@ impl<'m> GpuModel<'m> {
         }
         let ([lo0, hi0, sc0, d0], [lo1, hi1, sc1, d1]) = (w0.planes(0).0, w1.planes(0).0);
         self.g.launch(
-            self.k["q6k_gemm_hmma75_m8_r16_pair"],
+            self.k[q6k_pair_kernel(k, q6k_k512())],
             ((w0.rows.div_ceil(16) + w1.rows.div_ceil(16)) as u32, 1, 1),
             128,
             0,
@@ -4708,6 +4746,47 @@ mod verify_q6k_tests {
         assert_eq!(q6k_head_kernel("q6k_gemm_hmma75_m8_r32", 32768, 5120, 1), None, "q_b is not the head");
         assert_eq!(q6k_head_kernel("q6k_gemm_hmma75_m8_r32", 129280, 2304, 1), None, "k % 512 != 0");
         assert_eq!(q6k_head_kernel("q6k_gemm_hmma75_m16_r64", 129280, 5120, 1), None, "more than 8 rows of x keeps its kernel");
+    }
+
+    /// DSX_Q6K_K512 keeps the rows per block of the m8 kernel and swaps in its k512 kernel on every dense matrix of the decode step (k % 512 == 0; k % 512 == 256 only in mode 2);
+    /// mode 0, the head, more than 8 rows of x and a forced m16 kernel keep what they had
+    #[test]
+    fn q6k_dense_k512_kernel_picks() {
+        let pick = |rows: usize, k: usize, t: usize, mode: u8| {
+            let bn = q6k_auto_bn(rows, t);
+            q6k_dense_k512_kernel(q6k_kernel_name(t, bn, true), bn, rows, k, mode)
+        };
+        for t in [1, 4, 8] {
+            for (name, rows, k, want) in [
+                ("kv", 512, 5120, "q6k_gemm_hmma75_m8_r16_k512"),
+                ("q_a", 1280, 5120, "q6k_gemm_hmma75_m8_r16_k512"),
+                ("sh_gate / sh_up", 2304, 5120, "q6k_gemm_hmma75_m8_r16_k512"),
+                ("o_b", 5120, 8192, "q6k_gemm_hmma75_m8_r16_k512"),
+                ("o_a", 8192, 4096, "q6k_gemm_hmma75_m8_r32_k512"),
+            ] {
+                for mode in [1, 2] {
+                    assert_eq!(pick(rows, k, t, mode), Some(want), "{name} at {t} rows of x, mode {mode}");
+                }
+                assert_eq!(pick(rows, k, t, 0), None, "{name}: DSX_Q6K_K512=0 keeps the m8 kernel");
+            }
+            for (name, rows, k, want) in [
+                ("q_b", 32768, 1280, "q6k_gemm_hmma75_m8_r32_k512t"),
+                ("idx_q_b", 8192, 1280, "q6k_gemm_hmma75_m8_r32_k512t"),
+                ("sh_down", 5120, 2304, "q6k_gemm_hmma75_m8_r16_k512t"),
+            ] {
+                assert_eq!(pick(rows, k, t, 1), None, "{name}: k % 512 == 256 is mode 2");
+                assert_eq!(pick(rows, k, t, 2), Some(want), "{name} at {t} rows of x");
+                assert_eq!(pick(rows, k, t, 0), None, "{name}");
+            }
+            assert_eq!(pick(129280, 5120, t, 1), None, "the head is DSX_Q6K_HEAD_OPT's");
+        }
+        assert_eq!(pick(1280, 5120, 16, 1), None, "more than 8 rows of x keeps its m16 kernel");
+        assert_eq!(q6k_dense_k512_kernel("q6k_gemm_hmma75_m8_r16", 16, 1280, 5120, 1), Some("q6k_gemm_hmma75_m8_r16_k512"));
+        assert_eq!(q6k_dense_k512_kernel("q6k_gemm_hmma75_m16_r16", 16, 1280, 5120, 1), None);
+        assert_eq!(q6k_pair_kernel(5120, 1), "q6k_gemm_hmma75_m8_r16_pair_k512");
+        assert_eq!(q6k_pair_kernel(5120, 2), "q6k_gemm_hmma75_m8_r16_pair_k512");
+        assert_eq!(q6k_pair_kernel(5120, 0), "q6k_gemm_hmma75_m8_r16_pair");
+        assert_eq!(q6k_pair_kernel(1280, 1), "q6k_gemm_hmma75_m8_r16_pair", "k % 512 != 0 keeps the Wave 11B pair kernel");
     }
 
     /// verify passes take the fused Q6 GEMM unless DSX_VERIFY_Q6K_HMMA says no; the scratch for MAXT rows of Maya's widest activation row fits `actq`

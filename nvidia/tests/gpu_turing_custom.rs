@@ -14,6 +14,9 @@
 //!   9. Wave 11B: q6k_gemm_hmma75_m8_r16_pair (q_a + kv, sh_gate + sh_up in one launch), q6k_gemm_hmma75_m8_r16_swiglu (gate + up + SwiGLU in one launch) and
 //!      q6k_gemm_hmma75_m8_{r32,r16}_k512 (the head): bit for bit the single-matrix m8 kernels (the swiglu: within 1 bf16 ulp of the `swiglu` kernel), and the
 //!      per-call and per-step time of the separate launches against the new ones (test_q6k_b8_suite_pair_swiglu_head)
+//!  10. Wave 12B: DSX_Q6K_K512, the k512 kernels on every dense Q6 matrix of the step: q6k_gemm_hmma75_m8_r16_pair_k512, q6k_gemm_hmma75_m8_{r32,r16}_k512 and
+//!      the k tail kernels q6k_gemm_hmma75_m8_{r32,r16}_k512t, bit for bit the m8 kernels of the same rows per block on every real shape at 1 .. 8 tokens, and
+//!      the per-call and per-step time of the Milestone 11 launches against them (test_q6k_k512_all_shapes)
 //!
 //! Run on a Turing (sm_75) GPU, e.g. the second GPU of a 2x RTX 2080 Ti box:
 //!   CUDA_VISIBLE_DEVICES=1 cargo test --release -p dsx --features cuda --test gpu_turing_custom -- --nocapture
@@ -1574,9 +1577,10 @@ fn q6_upload(g: &Gpu, hp: &Q6Host) -> Q6Dev {
 /// the Wave 11B kernels, resolved once, and dsx.cu's `swiglu` (the separate launch the fused kernel replaces)
 struct Q6W {
     pair: Kernel,
+    pair_k512: Kernel,
     fused: Kernel,
-    k512_r32: Kernel,
-    k512_r16: Kernel,
+    /// the m8 family by name (m8, k512 and k512t, r32 and r16): `dense` launches one of them as the host's `gemv_q6k_hmma_launch` does
+    named: Vec<(&'static str, Kernel)>,
     swiglu: Kernel,
 }
 impl Q6W {
@@ -1587,20 +1591,36 @@ impl Q6W {
             let _ = g.set_smem_carveout(kern, 100); // as the host loads them (gpumodel.rs)
             kern
         };
-        Q6W {
-            pair: k("q6k_gemm_hmma75_m8_r16_pair"),
-            fused: k("q6k_gemm_hmma75_m8_r16_swiglu"),
-            k512_r32: k("q6k_gemm_hmma75_m8_r32_k512"),
-            k512_r16: k("q6k_gemm_hmma75_m8_r16_k512"),
-            swiglu: g.kernel("swiglu").unwrap(),
-        }
+        let named = [
+            "q6k_gemm_hmma75_m8_r32",
+            "q6k_gemm_hmma75_m8_r16",
+            "q6k_gemm_hmma75_m8_r32_k512",
+            "q6k_gemm_hmma75_m8_r16_k512",
+            "q6k_gemm_hmma75_m8_r32_k512t",
+            "q6k_gemm_hmma75_m8_r16_k512t",
+        ]
+        .into_iter()
+        .map(|n| (n, k(n)))
+        .collect();
+        Q6W { pair: k("q6k_gemm_hmma75_m8_r16_pair"), pair_k512: k("q6k_gemm_hmma75_m8_r16_pair_k512"), fused: k("q6k_gemm_hmma75_m8_r16_swiglu"), named, swiglu: g.kernel("swiglu").unwrap() }
     }
 
     /// y0 = p0 x, y1 = p1 x (plain GEMVs, ldx = k) on the f16 copy of x in `x16`: ONE launch, what `GpuModel::gemv_q6k_pair` runs
     #[allow(clippy::too_many_arguments)]
     fn pair(&self, g: &Gpu, p0: &Q6Dev, p1: &Q6Dev, x16: u64, y0: u64, y1: u64, rows0: usize, rows1: usize, k: usize, t: usize) -> anyhow::Result<()> {
+        self.pair_with(self.pair, g, p0, p1, x16, y0, y1, rows0, rows1, k, t)
+    }
+
+    /// `pair` with two 256-weight chunks per pass (k % 512 == 0): what `GpuModel::gemv_q6k_pair` runs with DSX_Q6K_K512
+    #[allow(clippy::too_many_arguments)]
+    fn pair_k512(&self, g: &Gpu, p0: &Q6Dev, p1: &Q6Dev, x16: u64, y0: u64, y1: u64, rows0: usize, rows1: usize, k: usize, t: usize) -> anyhow::Result<()> {
+        self.pair_with(self.pair_k512, g, p0, p1, x16, y0, y1, rows0, rows1, k, t)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pair_with(&self, kern: Kernel, g: &Gpu, p0: &Q6Dev, p1: &Q6Dev, x16: u64, y0: u64, y1: u64, rows0: usize, rows1: usize, k: usize, t: usize) -> anyhow::Result<()> {
         g.launch(
-            self.pair,
+            kern,
             ((rows0.div_ceil(16) + rows1.div_ceil(16)) as u32, 1, 1),
             128,
             0,
@@ -1664,8 +1684,14 @@ impl Q6W {
     /// the GEMM alone with the k512 kernel of `bn` rows per block (32 / 16), on the f16 copy `q6k_act_f16_75` left in `x16` (k % 512 == 0)
     #[allow(clippy::too_many_arguments)]
     fn k512(&self, g: &Gpu, p: &Q6Dev, x16: u64, y: u64, rows: usize, k: usize, t: usize, ldx: usize, rpg: usize, xgs: usize, bn: usize) -> anyhow::Result<()> {
+        self.dense(g, if bn == 32 { "q6k_gemm_hmma75_m8_r32_k512" } else { "q6k_gemm_hmma75_m8_r16_k512" }, p, x16, y, rows, k, t, ldx, rpg, xgs, bn)
+    }
+
+    /// the GEMM alone with the m8-family kernel `name` of `bn` rows per block (what `dsx::gpumodel` picks: `q6k_kernel_name`, `q6k_head_kernel`, `q6k_dense_k512_kernel`), on the f16 copy in `x16`
+    #[allow(clippy::too_many_arguments)]
+    fn dense(&self, g: &Gpu, name: &str, p: &Q6Dev, x16: u64, y: u64, rows: usize, k: usize, t: usize, ldx: usize, rpg: usize, xgs: usize, bn: usize) -> anyhow::Result<()> {
         g.launch(
-            if bn == 32 { self.k512_r32 } else { self.k512_r16 },
+            self.named.iter().find(|e| e.0 == name).unwrap_or_else(|| panic!("no kernel {name}")).1,
             (rows.div_ceil(bn) as u32, 1, 1),
             128,
             0,
@@ -1974,6 +2000,212 @@ fn test_q6k_b8_suite_pair_swiglu_head() {
         );
         if *b >= 4 {
             assert!(default_new <= default_old * 1.02, "at B = {b} the default pair launches ({default_new:.2} ms) are slower than the separate ones ({default_old:.2} ms)");
+        }
+    }
+}
+
+// =============================================================================================================
+// Wave 12B: DSX_Q6K_K512, the k512 kernels on every dense Q6 matrix of the decode step
+// =============================================================================================================
+
+/// the kernel and rows per block `GpuModel::q6k_hmma_plan` runs for a matrix of `rows` x `k` (`rpg` rows per x group) read by `t` rows of x at DSX_Q6K_K512 = `mode`, with DSX_Q6K_HEAD_OPT at its default 1
+fn q6k_plan(rows: usize, rpg: usize, k: usize, t: usize, mode: u8) -> (&'static str, usize) {
+    let bn = q6k_host_bn(rows, rpg, t);
+    let kn = dsx::gpumodel::q6k_kernel_name(t, bn, true);
+    if let Some(head) = dsx::gpumodel::q6k_head_kernel(kn, rows, k, 1) {
+        return head;
+    }
+    (dsx::gpumodel::q6k_dense_k512_kernel(kn, bn, rows, k, mode).unwrap_or(kn), bn)
+}
+
+/// a kernel's name without its prefix, for the table
+fn q6k_short(name: &str) -> &str {
+    name.strip_prefix("q6k_gemm_hmma75_").unwrap_or(name)
+}
+
+/// Wave 12B, DSX_Q6K_K512 (`dsx::gpumodel::q6k_dense_k512_kernel`, `q6k_pair_kernel`) on every dense Q6 matrix of the decode step, with the Milestone 11 launches (`mode` 0: m8, the pair, the k512 head) as the baseline:
+///  - parity, bit for bit: for every real shape (kv, q_a, q_b, idx_q_b, o_a with its 8 groups, o_b, sh_gate / sh_up, sh_down and the head at the real row counts), token counts 1 .. 8 and four activation modes, the kernel the host
+///    would pick at DSX_Q6K_K512 = 1 and = 2 against the m8 kernel of the same rows per block, nothing written past the last token; the dispatch itself is asserted (k % 512 == 0 -> `k512`, k % 512 == 256 -> m8 at 1 and
+///    `k512t` at 2, the head its own); `q6k_gemm_hmma75_m8_r16_pair_k512` against two m8_r16 launches (q_a + kv, a 1536 + 576 pair, sh_gate + sh_up, odd rows 1000 + 37), nothing written past either output;
+///  - speed, B = 1, 4, 8, weights cycled out of the L2 (about 64 MB between two reads of one copy): per call the Milestone 11 kernel against the DSX_Q6K_K512 = 1 and = 2 picks and, on every shape the picks change, the
+///    other rows per block (to check the r16 / r32 rule), us and GB/s of weights; the pair against `pair_k512`; then the modeled ms per step (43 layers of q_a + kv, q_b, o_a, o_b, gate + up and sh_down, 8 indexer layers of idx_q_b, the
+///    head once) at DSX_Q6K_K512 = 0, 1 and 2. Asserts that the DSX_Q6K_K512 = 1 step is at most 2% slower than the baseline at B = 4 and 8 (B = 1 is printed only: the host runs the old GEMVs below 4 rows of x).
+/// Run on the RTX 2080 Ti: CUDA_VISIBLE_DEVICES=1 cargo test --release -p dsx --features cuda --test gpu_turing_custom test_q6k_k512_all_shapes -- --nocapture
+#[test]
+fn test_q6k_k512_all_shapes() {
+    let (_one_at_a_time, g) = gpu0();
+    if g.arch != 75 {
+        println!("skipping q6k_gemm_hmma75 k512 suite on sm_{}", g.arch);
+        return;
+    }
+    let kn = Q6K::new(&g);
+    let w = Q6W::new(&g);
+    let mut rng = Rng(0x12B0_C0DE_5EED_0001);
+    let sentinel = f32::from_bits(0x7fc0_0001);
+    let bs = [1usize, 4, 8];
+    // (shape, calls per layer of 43; the pair rows below carry kv + q_a and sh_gate + sh_up). idx_q_b: 64 heads x 128 on 8 layers
+    let shapes = [
+        (Q6Shape { name: "kv", groups: 1, rpg: 512, k: 5120 }, 0.0),
+        (Q6Shape { name: "q_a", groups: 1, rpg: 1280, k: 5120 }, 0.0),
+        (Q6Shape { name: "q_b", groups: 1, rpg: 32768, k: 1280 }, 1.0),
+        (Q6Shape { name: "idx_q_b", groups: 1, rpg: 8192, k: 1280 }, 8.0 / 43.0),
+        (Q6Shape { name: "o_a (8 groups)", groups: 8, rpg: 1024, k: 4096 }, 1.0),
+        (Q6Shape { name: "o_b", groups: 1, rpg: 5120, k: 8192 }, 1.0),
+        (Q6Shape { name: "sh_gate / sh_up", groups: 1, rpg: 2304, k: 5120 }, 0.0),
+        (Q6Shape { name: "sh_down", groups: 1, rpg: 5120, k: 2304 }, 1.0),
+        (Q6Shape { name: "head (once)", groups: 1, rpg: 129280, k: 5120 }, 1.0 / 43.0),
+        // not model matrices (calls per layer 0): rows that are not a multiple of 16 / 32 on the k tail, and a 3-chunk k
+        (Q6Shape { name: "odd rows 1000 k1280", groups: 1, rpg: 1000, k: 1280 }, 0.0),
+        (Q6Shape { name: "odd rows 777 k768", groups: 1, rpg: 777, k: 768 }, 0.0),
+    ];
+    let mut tot = [[0f64; 3]; 3]; // [DSX_Q6K_K512 = 0, 1, 2][B = 1, 4, 8]: ms per step
+
+    // ---- the pair: bit for bit two m8_r16 launches
+    let x16 = g.alloc(8 * (2 * 32768 + 4)).unwrap();
+    for (name, r0, r1, k) in [("q_a + kv", 1280usize, 512usize, 5120usize), ("q_a 1536 + kv 576", 1536, 576, 5120), ("sh_gate + sh_up", 2304, 2304, 5120), ("odd rows 1000 + 37", 1000, 37, 1024)] {
+        let (p0, p1) = (q6_upload(&g, &q6_planes(&mut rng, r0, k)), q6_upload(&g, &q6_planes(&mut rng, r1, k)));
+        for mode in 0..4u32 {
+            let dx = g.upload(&q6_x(&mut rng, 8, k, mode)).unwrap();
+            for m in 1..=8usize {
+                g.launch(kn.act, (m as u32, 1, 1), 256, 0, &[Arg::P(dx.ptr), Arg::P(x16.ptr), Arg::I(k as i32)]).unwrap();
+                let (y0, y1) = (g.alloc_zeroed(m * r0 * 4).unwrap(), g.alloc_zeroed(m * r1 * 4).unwrap());
+                kn.gemm_x(&g, &p0, x16.ptr, y0.ptr, r0, k, m, k, r0, 0, 16, true).unwrap();
+                kn.gemm_x(&g, &p1, x16.ptr, y1.ptr, r1, k, m, k, r1, 0, 16, true).unwrap();
+                let (z0, z1) = (g.alloc((m * r0 + 1024) * 4).unwrap(), g.alloc((m * r1 + 1024) * 4).unwrap());
+                g.htod(z0.ptr, &vec![sentinel; m * r0 + 1024]).unwrap();
+                g.htod(z1.ptr, &vec![sentinel; m * r1 + 1024]).unwrap();
+                w.pair_k512(&g, &p0, &p1, x16.ptr, z0.ptr, z1.ptr, r0, r1, k, m).unwrap();
+                for (zi, yi, rows, which) in [(&z0, &y0, r0, 0), (&z1, &y1, r1, 1)] {
+                    let all: Vec<f32> = g.download(zi.ptr, m * rows + 1024).unwrap();
+                    let want: Vec<f32> = g.download(yi.ptr, m * rows).unwrap();
+                    assert!(all[m * rows..].iter().all(|v| v.to_bits() == sentinel.to_bits()), "{name} mode {mode} m {m}: pair_k512 wrote past output {which}");
+                    let bad = all[..m * rows].iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    assert_eq!(bad, 0, "{name} mode {mode} m {m}: {bad} of {} outputs of matrix {which} differ bitwise between pair_k512 and the single m8_r16 kernel", m * rows);
+                }
+            }
+        }
+    }
+    println!("pair_k512: bit for bit two m8_r16 launches on q_a + kv, 1536 + 576, sh_gate + sh_up, odd rows 1000 + 37; tokens 1 .. 8, four activation modes, no write past either output");
+
+    println!(
+        "{:16} {:>2} | {:<16} {:>8} {:>5} | {:<16} {:>8} {:>5} {:>6} {:>9} | {:<16} {:>8} {:>5} {:>6} {:>9}   (per call, weights cycled out of the L2; GB/s of weights; other = the other rows per block)",
+        "shape", "B", "Milestone 11", "us", "GB/s", "K512=1", "us", "GB/s", "speed", "other", "K512=2", "us", "GB/s", "speed", "other"
+    );
+    for (sh, per_layer) in &shapes {
+        let (rows, k, ldx, xgs, rpg) = (sh.rows(), sh.k, sh.ldx(), sh.xgs(), sh.rpg);
+        let bytes = q6_bytes(rows, k);
+        let copies: Vec<Q6Dev> = (0..q6_copies(bytes)).map(|_| q6_upload(&g, &q6_planes(&mut rng, rows, k))).collect();
+        let x16s = g.alloc(8 * (2 * ldx + 4)).unwrap();
+        let dy = g.alloc_zeroed(8 * rows * 4).unwrap();
+        let iters = if bytes > 2e8 { 8 } else { 40 };
+
+        // ---- parity: the host's pick at DSX_Q6K_K512 = 1 and 2 against the m8 kernel of the same rows per block
+        for mode in 0..4u32 {
+            let dx = g.upload(&q6_x(&mut rng, 8, ldx, mode)).unwrap();
+            for m in 1..=8usize {
+                g.launch(kn.act, (m as u32, 1, 1), 256, 0, &[Arg::P(dx.ptr), Arg::P(x16s.ptr), Arg::I(ldx as i32)]).unwrap();
+                let host_bn = q6k_host_bn(rows, rpg, m);
+                let ya = g.alloc_zeroed(m * rows * 4).unwrap();
+                kn.gemm_x(&g, &copies[0], x16s.ptr, ya.ptr, rows, k, m, ldx, rpg, xgs, host_bn, true).unwrap();
+                let want: Vec<f32> = g.download(ya.ptr, m * rows).unwrap();
+                for kmode in [1u8, 2] {
+                    let (name, bn) = q6k_plan(rows, rpg, k, m, kmode);
+                    assert_eq!(bn, host_bn, "{}: DSX_Q6K_K512 keeps the rows per block", sh.name);
+                    let is_head = rows >= dsx::gpumodel::Q6K_HEAD_ROWS;
+                    let expect_k512 = is_head || k % 512 == 0 || kmode == 2;
+                    assert_eq!(name.contains("k512"), expect_k512, "{} mode {kmode}: {name}", sh.name);
+                    assert_eq!(name.ends_with("k512t"), !is_head && k % 512 != 0 && kmode == 2, "{} mode {kmode}: {name}", sh.name);
+                    let yb = g.alloc((m * rows + 1024) * 4).unwrap();
+                    g.htod(yb.ptr, &vec![sentinel; m * rows + 1024]).unwrap();
+                    w.dense(&g, name, &copies[0], x16s.ptr, yb.ptr, rows, k, m, ldx, rpg, xgs, bn).unwrap();
+                    let all: Vec<f32> = g.download(yb.ptr, m * rows + 1024).unwrap();
+                    assert!(all[m * rows..].iter().all(|v| v.to_bits() == sentinel.to_bits()), "{} {name} m {m}: wrote past its output", sh.name);
+                    let bad = all[..m * rows].iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    assert_eq!(bad, 0, "{} mode {mode} m {m} {name}: {bad} of {} outputs differ bitwise from the m8 kernel", sh.name, m * rows);
+                }
+            }
+        }
+
+        // ---- speed: the Milestone 11 kernel, the two picks, and the other rows per block of each pick
+        let dx = g.upload(&q6_x(&mut rng, 8, ldx, 0)).unwrap();
+        let time = |name: &str, bn: usize, b: usize| time_cycled(&g, copies.len(), iters, |c| w.dense(&g, name, &copies[c], x16s.ptr, dy.ptr, rows, k, b, ldx, rpg, xgs, bn));
+        for (bi, &b) in bs.iter().enumerate() {
+            g.launch(kn.act, (b as u32, 1, 1), 256, 0, &[Arg::P(dx.ptr), Arg::P(x16s.ptr), Arg::I(ldx as i32)]).unwrap();
+            let (n0, bn0) = q6k_plan(rows, rpg, k, b, 0);
+            let t0 = time(n0, bn0, b);
+            let mut cols = Vec::new(); // per DSX_Q6K_K512 = 1, 2: (kernel, time, other rows per block's time)
+            for kmode in [1u8, 2] {
+                let (n, bn) = q6k_plan(rows, rpg, k, b, kmode);
+                if n == n0 {
+                    cols.push((n, t0, f64::NAN));
+                    continue;
+                }
+                if kmode == 2 && n == cols[0].0 {
+                    cols.push(cols[0]); // the same kernel as at DSX_Q6K_K512 = 1: not timed twice
+                    continue;
+                }
+                let alt = if bn == 32 { 16 } else { 32 };
+                let kn_alt = dsx::gpumodel::q6k_dense_k512_kernel(dsx::gpumodel::q6k_kernel_name(b, alt, true), alt, rows, k, kmode);
+                let t_alt = match kn_alt {
+                    Some(a) if sh.groups == 1 || rpg % alt == 0 => time(a, alt, b),
+                    _ => f64::NAN,
+                };
+                cols.push((n, time(n, bn, b), t_alt));
+            }
+            let cell = |c: &(&str, f64, f64)| {
+                if c.1 == t0 {
+                    format!("| {:<16} {:>8} {:>5} {:>6} {:>9}", q6k_short(c.0), "same", "", "", "")
+                } else {
+                    format!("| {:<16} {:8.1} {:5.0} {:5.2}x {:>9}", q6k_short(c.0), c.1 * 1e3, bytes / c.1 / 1e6, t0 / c.1, if c.2.is_nan() { "n/a".to_string() } else { format!("{:.1}us", c.2 * 1e3) })
+                }
+            };
+            println!("{:16} {b:2} | {:<16} {:8.1} {:5.0} {} {}{}", sh.name, q6k_short(n0), t0 * 1e3, bytes / t0 / 1e6, cell(&cols[0]), cell(&cols[1]), if cols.iter().any(|c| c.1 > t0 * 1.03) { "   <-- slower" } else { "" });
+            tot[0][bi] += t0 * per_layer * 43.0;
+            tot[1][bi] += cols[0].1 * per_layer * 43.0;
+            tot[2][bi] += cols[1].1 * per_layer * 43.0;
+        }
+    }
+
+    // ---- the pairs (q_a + kv, sh_gate + sh_up): Wave 11B's pair kernel against its k512 form, the activation conversion left out (the same in both)
+    for (label, r0, r1, k) in [("q_a + kv (pair)", 1280usize, 512usize, 5120usize), ("sh_gate + sh_up (pair)", 2304, 2304, 5120)] {
+        let bytes = q6_bytes(r0, k) + q6_bytes(r1, k);
+        let copies: Vec<(Q6Dev, Q6Dev)> = (0..q6_copies(bytes)).map(|_| (q6_upload(&g, &q6_planes(&mut rng, r0, k)), q6_upload(&g, &q6_planes(&mut rng, r1, k)))).collect();
+        let dx = g.upload(&q6_x(&mut rng, 8, k, 0)).unwrap();
+        let (ya, yb) = (g.alloc_zeroed(8 * r0 * 4).unwrap(), g.alloc_zeroed(8 * r1 * 4).unwrap());
+        for (bi, &b) in bs.iter().enumerate() {
+            g.launch(kn.act, (b as u32, 1, 1), 256, 0, &[Arg::P(dx.ptr), Arg::P(x16.ptr), Arg::I(k as i32)]).unwrap();
+            let old = time_cycled(&g, copies.len(), 40, |c| w.pair(&g, &copies[c].0, &copies[c].1, x16.ptr, ya.ptr, yb.ptr, r0, r1, k, b));
+            let new = time_cycled(&g, copies.len(), 40, |c| w.pair_k512(&g, &copies[c].0, &copies[c].1, x16.ptr, ya.ptr, yb.ptr, r0, r1, k, b));
+            println!(
+                "{:16} {b:2} | {:<16} {:8.1} {:5.0} | {:<16} {:8.1} {:5.0} {:5.2}x{}",
+                label,
+                "m8_r16_pair",
+                old * 1e3,
+                bytes / old / 1e6,
+                "m8_r16_pair_k512",
+                new * 1e3,
+                bytes / new / 1e6,
+                old / new,
+                if new > old * 1.03 { "   <-- slower" } else { "" }
+            );
+            tot[0][bi] += old * 43.0;
+            tot[1][bi] += new * 43.0;
+            tot[2][bi] += new * 43.0;
+        }
+    }
+    for (bi, b) in bs.iter().enumerate() {
+        println!(
+            "dense Q6 GEMMs per decode step at B = {b}: Milestone 11 {:6.2} ms, DSX_Q6K_K512=1 {:6.2} ms (saves {:5.2}, {:.1}%), DSX_Q6K_K512=2 {:6.2} ms (saves {:5.2}, {:.1}%)",
+            tot[0][bi],
+            tot[1][bi],
+            tot[0][bi] - tot[1][bi],
+            100.0 * (tot[0][bi] - tot[1][bi]) / tot[0][bi],
+            tot[2][bi],
+            tot[0][bi] - tot[2][bi],
+            100.0 * (tot[0][bi] - tot[2][bi]) / tot[0][bi]
+        );
+        if *b >= 4 {
+            assert!(tot[1][bi] <= tot[0][bi] * 1.02, "at B = {b} the DSX_Q6K_K512=1 step ({:.2} ms) is slower than Milestone 11's ({:.2} ms)", tot[1][bi], tot[0][bi]);
         }
     }
 }
