@@ -215,8 +215,10 @@ fn batch_attn() -> bool {
 ///   merge reads are halved (at B = 8, 640 rows: 20 splits, 21.1 MB of fp32 partials in place of 40 splits and 42.1 MB). The split boundaries
 ///   differ from the 16-row partition, so those rows' attention output matches the single-token step to the last bits of the online-softmax
 ///   sums, not bit for bit (`tests/gpu_wave14a.rs`); with `DSX_ATTN_TILE16=0` both paths already use 32-row splits and nothing changes.
-/// * `hc_part_fin14a` for `hc_part_fin`: 8 dots per block (4 groups of 8 dots, the last the sum of squares) in place of 1: each block's h slice
-///   is read once for its 8 dots (4 reads of h a row in place of 25), the same partials and the same bits.
+/// * `hc_part_fin14a` for `hc_part_fin` from B = 4 rows (`hc_part_fin14a_for`): 8 dots per block (4 groups of 8 dots, the last the sum of
+///   squares) in place of 1: each block's h slice is read once for its 8 dots (4 reads of h a row in place of 25), the same partials and the
+///   same bits. Below B = 4 the 4-block grid underfills the SMs (13.4 us a call against 9.0 at B = 1, 15.4 against 15.9 at B = 4, 20.1
+///   against 25.2 at B = 8; `tests/gpu_wave14a.rs` `hc_part_fin_cost`; in situ nsys at B = 8: 1.72 against 2.07 ms a step, 80 calls).
 fn wave14a() -> (bool, bool) {
     static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
     *ON.get_or_init(|| wave14a_parse(std::env::var("DSX_WAVE14A").ok().as_deref()))
@@ -230,6 +232,12 @@ fn wave14a_parse(v: Option<&str>) -> (bool, bool) {
         Some("kernel") => (false, true),
         _ => (true, true),
     }
+}
+
+/// `hc_part_fin14a` for `hc_part_fin` only from B = 4 rows and with the kernel switch on: at B = 1 its 4 x 1 x 8 = 32 blocks underfill the
+/// 68 SMs (gpu_wave14a: 13.4 us a call against 9.0; B = 4: 15.4 against 15.9; B = 8: 20.1 against 25.2).
+fn hc_part_fin14a_for(batch: usize, kernel_on: bool) -> bool {
+    kernel_on && batch >= 4
 }
 
 /// Splits of a batched stream's `rows` attention rows: `s16` is the 16-row partition `attn_splits` gives. With Wave 14A on, the 32-row
@@ -1325,8 +1333,8 @@ impl GpuModel<'_> {
         let c = &self.m.cfg;
         let hcd = (c.hc * c.dim) as i32;
         if wave10_fuse() {
-            // Wave 14A: 8 dots a block (`HCPF_GROUP` in wave10a_kernels.cuh), 4 groups of the 25 dots
-            let (kn, gx) = if wave14a().1 { ("hc_part_fin14a", 4u32) } else { ("hc_part_fin", 25u32) };
+            // Wave 14A: 8 dots a block (`HCPF_GROUP` in wave10a_kernels.cuh), 4 groups of the 25 dots, from B = 4 rows
+            let (kn, gx) = if hc_part_fin14a_for(b, wave14a().1) { ("hc_part_fin14a", 4u32) } else { ("hc_part_fin", 25u32) };
             return self.g.launch(
                 self.k[kn],
                 (gx, b as u32, HC_SPLITS as u32),
@@ -1429,6 +1437,16 @@ mod tests {
         assert_eq!(wave14a_parse(Some("0")), (false, false));
         assert_eq!(wave14a_parse(Some("split")), (true, false));
         assert_eq!(wave14a_parse(Some("kernel")), (false, true));
+    }
+
+    /// `hc_part_fin14a` starts at B = 4 rows and only with the kernel switch on.
+    #[test]
+    fn hc_part_fin14a_starts_at_b4() {
+        assert!(!hc_part_fin14a_for(1, true));
+        assert!(!hc_part_fin14a_for(3, true));
+        assert!(hc_part_fin14a_for(4, true));
+        assert!(hc_part_fin14a_for(8, true));
+        assert!(!hc_part_fin14a_for(8, false));
     }
 
     /// The `hc_part_fin14a` launch covers the 25 dots of `hc_part_fin` in groups of 8: 4 groups (8, 8, 8, 1).
