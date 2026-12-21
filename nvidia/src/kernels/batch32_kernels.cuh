@@ -202,6 +202,99 @@ extern "C" __global__ void sparse_attn_merge_rf_batch(const float *part, int par
   sparse_attn_merge_rf_body(part + (size_t)blockIdx.x * part_ld, a.S, sinks, o + (size_t)blockIdx.x * H * hd, H, hd, freqs, rd, a.pos);
 }
 
+// ---------------------------------------------------------------- Wave 12C: the merge with its split loads in flight, the descriptors as an argument
+
+#define MERGE12C_S 64   // most splits a stream has (ATTN_SPLITS_MAIN in gpumodel.rs: the partial slot of a stream holds 64)
+#define MERGE12C_CH 8   // split partials a thread has in flight
+
+// sparse_attn_merge_rf_batch with the same arithmetic in the same order, so the same bits (tests/gpu_wave12c_merge.rs compares the bytes of both on
+// the GPU, nvidia/tools/wave12c_host_emu.sh on the host). What changed is where the time goes: the original walks the S splits of a (stream, head)
+// twice, once for the max and once for the sums, and every one of its 256 threads reloads m_z and l_z of every split from global memory (a strided
+// load, 130 KB apart) and runs expf(m_z - M) for each, so a block waits on S / 4 rounds of dependent loads and does the same S expf in all of its
+// 8 warps. Here the S pairs (m_z, l_z) are loaded once by S threads, the maximum is taken in the same z order, the S weights f_z = expf(m_z - M) are
+// computed by S threads at once and shared through shared memory, and the dim loads (the float2 of split z) are issued before the first barrier,
+// MERGE12C_CH splits ahead of the sums that use them. Every thread then runs L += l_z * f_z; a0 += v.x * f_z; a1 += v.y * f_z in z order, the
+// original's expressions (so the same FMA contraction under any --fmad), and the original's epilogue. S <= MERGE12C_S, as every stream's
+// GpuModel::attn_splits is. Grid (nb, H), block hd / 2 (= 256 for hd 512, as the epilogue's 16-thread fake-FP8 groups need).
+extern "C" __global__ void __launch_bounds__(256, 4)
+sparse_attn_merge_rf_batch12c(const float *part, int part_ld, const float *sinks, float *o, int H, int hd, const float *freqs, int rd,
+                              const BatchAttn *d) {
+  __shared__ float sm[MERGE12C_S], sl[MERGE12C_S], sf[MERGE12C_S];  // m_z, l_z, expf(m_z - M)
+  const int tid = threadIdx.x, h = blockIdx.y;
+  const BatchAttn a = d[blockIdx.x];
+  const int S = a.S;
+  const float *p0 = part + (size_t)blockIdx.x * part_ld + (size_t)h * (hd + 2);
+  const size_t zs = (size_t)H * (hd + 2);
+  // the first splits' dims and every split's (m, l): nothing here waits for anything
+  float2 vb[MERGE12C_CH];
+#pragma unroll
+  for (int j = 0; j < MERGE12C_CH; j++) vb[j] = j < S ? *(const float2 *)(p0 + j * zs + 2 * tid) : make_float2(0.f, 0.f);
+  if (tid < S) {
+    const float *pz = p0 + tid * zs;
+    sm[tid] = pz[hd];
+    sl[tid] = pz[hd + 1];
+  }
+  __syncthreads();
+  float M = -1e30f;
+  for (int z = 0; z < S; z++) M = fmaxf(M, sm[z]);
+  if (tid < S) sf[tid] = expf(sm[tid] - M);
+  __syncthreads();
+  float L = 0.f, a0 = 0.f, a1 = 0.f;
+  for (int z0 = 0; z0 < S; z0 += MERGE12C_CH) {
+    float2 vn[MERGE12C_CH];  // the next chunk's loads go out before this chunk's sums
+#pragma unroll
+    for (int j = 0; j < MERGE12C_CH; j++) vn[j] = z0 + MERGE12C_CH + j < S ? *(const float2 *)(p0 + (z0 + MERGE12C_CH + j) * zs + 2 * tid) : make_float2(0.f, 0.f);
+#pragma unroll
+    for (int j = 0; j < MERGE12C_CH; j++) {
+      if (z0 + j < S) {
+        const float f = sf[z0 + j];
+        L += sl[z0 + j] * f;
+        a0 += vb[j].x * f;
+        a1 += vb[j].y * f;
+      }
+      vb[j] = vn[j];
+    }
+  }
+  L += expf(sinks[h] - M);
+  float x0 = bf16r(a0 / L), x1 = bf16r(a1 / L);
+  // the rest is sparse_attn_merge_rf_body's: the inverse RoPE of the last rd dims at the stream's position, then fake FP8 per 32 values
+  int p = tid - (hd - rd) / 2;
+  if (p >= 0) {
+    float ang = (float)a.pos * freqs[p];
+    float sn, cs;
+    sincosf(ang, &sn, &cs);
+    sn = -sn;
+    float u = x0, v = x1;
+    x0 = __fmaf_rn(u, cs, -__fmul_rn(v, sn));
+    x1 = __fmaf_rn(v, cs, __fmul_rn(u, sn));
+  }
+  float amax = fmaxf(fabsf(x0), fabsf(x1));
+#pragma unroll
+  for (int off = 1; off < 16; off <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+  amax = fmaxf(amax, 1e-4f);
+  float sc = pow2_ceil(amax / 448.f);
+  float *oh = o + ((size_t)blockIdx.x * H + h) * hd;
+  oh[2 * tid] = e4m3_round(fminf(fmaxf(x0 / sc, -448.f), 448.f)) * sc;
+  oh[2 * tid + 1] = e4m3_round(fminf(fmaxf(x1 / sc, -448.f), 448.f)) * sc;
+}
+
+#define BATCH_ATTN_PACK 32  // MAX_BATCH (handoff.rs): the descriptors of up to 32 streams
+// The descriptors of a launch's streams as a kernel argument (1280 bytes: the limit is 4 KB, 32 KB from CUDA 12.1 on Volta and later).
+struct BatchAttnPack {
+  BatchAttn a[BATCH_ATTN_PACK];
+};
+static_assert(sizeof(BatchAttnPack) == 1280, "BatchAttnPack is mirrored by [AttnDesc; PACK_ROWS] in batch.rs (Arg::Raw passes the host array's bytes)");
+
+// kv_norm_rope_store_batch with the descriptors passed by value, and stored to d for the attention kernels after it in the stream. The host's
+// copy of a layer's descriptors (one cuMemcpyHtoDAsync a layer, a copy-engine round trip on the decode stream, queued behind whatever the swap
+// stream has in flight) is gone: the arguments travel with the launch, and block s stores its stream's 40 bytes. Grid (nb), block 1024.
+extern "C" __global__ void kv_norm_rope_store_batch12c(float *x, const float *w, int n, float eps, const float *freqs, int rd, BatchAttnPack pk,
+                                                      BatchAttn *d, int W) {
+  const BatchAttn a = pk.a[blockIdx.x];
+  if (threadIdx.x == 0) d[blockIdx.x] = a;
+  kv_norm_rope_store_body(x + (size_t)blockIdx.x * n, w, n, eps, freqs, rd, a.pos, (__nv_bfloat16 *)a.win + (size_t)(a.pos % W) * n);
+}
+
 // ---------------------------------------------------------------- routed experts, up to 32 tokens in one pass
 
 #define MOE32_T 32                  // tokens of one call: four groups of the 8 mma columns

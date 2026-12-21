@@ -158,6 +158,9 @@ pub enum Arg {
     P(u64),
     I(i32),
     F(f32),
+    /// A struct argument passed by value: the host address of its bytes (as an integer, so `Arg` stays `Send`), exactly the size the kernel's parameter
+    /// has. The driver copies them into the launch, so they may be dropped when `launch` returns (a stack array will do).
+    Raw(usize),
 }
 
 pub struct Gpu {
@@ -795,10 +798,14 @@ impl Gpu {
                 Arg::P(p) => p,
                 Arg::I(v) => v as u32 as u64,
                 Arg::F(v) => v.to_bits() as u64,
+                Arg::Raw(_) => 0,
             };
         }
         for i in 0..args.len() {
-            ptrs[i] = (&mut vals[i] as *mut u64).cast();
+            ptrs[i] = match args[i] {
+                Arg::Raw(addr) => addr as *mut c_void,
+                _ => (&mut vals[i] as *mut u64).cast(),
+            };
         }
         self.bind();
         unsafe {
