@@ -812,6 +812,51 @@ After the Milestone 2 reserve tightening (51 more experts stay on GPU1) and with
   Carry rows now get the not-unrelated bound (0.8) like the logits (the test's module doc records these numbers).
 - Status: `cargo test --release -p dsx --features cuda --lib` 205 of 205; `dsx-core` all passed; `prefill_opt_parity` off against off 0.00e0, on against off 9.91e-2; `gpu_packed_prefill` 1 of 1; `test_iq1s_gemm_hmma75_accuracy_edges_and_speed` passed.
 
+### Wave 14A: the batched attention's 32-row split partition and the grouped `hc_part_fin14a`
+
+- `DSX_WAVE14A` (default `1`, read once as `(split, kernel)`): `0` neither (the Wave 13P baseline, the A/B switch), `split` or `kernel` one of the two changes, `1` (or unset) both.
+- Attention splits (`nvidia/src/gpumodel/batch.rs`, `batch_attn_splits`): a chunk of streams whose 32-row tile grid (`chunk_streams` x `n_heads / 16` x `ceil(rows / 32)`) still holds two waves of the tile kernel's 3 blocks per SM (2 x 3 x 68 = 408 blocks) runs 32-row splits in place of `attn_splits`' 16-row ones.
+  `sparse_attn_tile75_batch` already takes a split count sized for 32-row tiles, so at B = 8 with 640 rows (window 128 + top-512) the partials go from 40 splits / 42.1 MB to 20 splits / 21.1 MB.
+  The split boundaries differ from the 16-row partition, so those rows' attention output matches the single-token step to the last bits of the online-softmax sums (nrms 1.35e-6 at 640 rows, 0 at 320 / 256 / 128 rows), not bit for bit; greedy tokens were identical on every run measured.
+  With `DSX_ATTN_TILE16=0` both paths already use 32-row splits and nothing changes.
+- `hc_part_fin14a` (`nvidia/src/kernels/wave10a_kernels.cuh`, `HCPF_GROUP`): 8 dots per block (4 groups of 8, the last the sum of squares) in place of 1, so each block reads its h slice once for 8 dots; the same partials and bits as `hc_part_fin` (60 launches bit-identical).
+  It runs only from B = 4 rows (`hc_part_fin14a_for`): 48 registers, 0 spills at sm_75, 4 x B x 8 blocks.
+  Isolated cost (gpu_wave14a `hc_part_fin_cost`): B = 1 13.4 us a call against 9.0, B = 4 15.4 against 15.9, B = 8 20.1 against 25.2.
+  In situ nsys at B = 8 (80 calls a step): 2.068 -> 1.722 ms a step (-0.35 ms, 21.5 us a call).
+- In situ nsys, B = 8 same-routing adaptive (Maya-XS, 8 KV slots, 48 steps, last 16 = steady state, A B B A, A = `DSX_WAVE14A=0`, B = default 1):
+
+| leg | window ms/step | GPU0 kernel ms/step | GPU0 idle ms | hc_part_fin / 14a ms/step | tile ms/step | merge ms/step |
+|---|---:|---:|---:|---|---:|---:|
+| A1 | 44.22 | 34.86 | 9.66 | hc_part_fin 2.068 | 4.164 | 1.875 |
+| B2 | 43.39 | 34.56 | 9.15 | hc_part_fin14a 1.722 | 4.170 | 1.874 |
+| B3 | 44.34 | 34.59 | 10.11 | hc_part_fin14a 1.727 | 4.170 | 1.874 |
+| A4 | 44.72 | 34.94 | 10.15 | hc_part_fin 2.075 | 4.172 | 1.874 |
+
+  On the 152-token benchmark prompt (positions 152-199) the attention has 128 window + up to ~200 compressed rows, so the 32-row grid is at most 8 x 4 x 11 = 352 blocks < 408 and split never fires: the tile grids (z in 8..21) and tile/merge times are identical in A and B.
+- Long-context check, 4096-token prompt at B = 8 static same-routing (`DSX_ADAPT=0 DSX_BENCH_SAME=1`, 640 rows, A = `DSX_WAVE14A=0`, B = `DSX_WAVE14A=split`):
+  nsys shows split firing on the 38 compressed layers: `sparse_attn_tile75_batch` grid 8 x 4 x 40 at 238.3 us against 8 x 4 x 20 at 186.9 us, `sparse_attn_merge_rf_batch12c` 89.2 against 52.0 us = 88.6 us a layer, 3.37 ms a step of GPU0 kernel time; tokens identical (s0 hash a42003c08f0a in all four legs).
+  End to end that step is CPU-expert bound (77.3% CPU picks, CPU busy 97% of the 100-117 ms step), so the decode wall did not move (68.52 / 81.04 / 68.29 / 79.30 tok/s A B B A, legs alternating slow/fast with host CPU throughput independent of A/B).
+- End-to-end decode A B B A on Maya-XS (8 KV slots, `DSX_IQ1S_REPACK=auto DSX_PCIE_OFFLOAD=0`, 90 s cool-downs, 55.2 GB/s DRAM gate every leg, tier restored before and after every leg; A = `DSX_WAVE14A=0`, B = default 1):
+  - B = 8 same-routing static (`DSX_ADAPT=0 DSX_BENCH_SAME=1 --streams 8 -n 32`, tokens identical, CPU picks 10.1% in all legs): A 197.14 / 193.30 (mean 195.22) against B 194.08 / 194.93 (mean 194.50) tok/s, -0.4% (inside the leg spread; the isolated kernel saving is 0.35 ms of a ~41 ms step).
+  - B = 8 same-routing adaptive: 195.40 / 196.65 against 198.77 / 193.48 tok/s, +0.1%.
+  - B = 4 divergent: 88.77 / 91.98 against 90.47 / 86.91 tok/s, -1.9% (CPU picks differ per leg).
+  - B = 8 divergent: 97.74 / 99.37 against 101.65 / 99.75 tok/s, +2.2% (CPU picks 17.4-18.1%).
+  - B = 1: 34.26 / 35.20 against 34.33 / 34.30 tok/s, -1.2% (one A leg ran 4.2% CPU picks).
+  - Screening (B = 8 static same-routing, 2 legs each): `0` 192.45 / 193.60, `split` 191.60 / 195.82, `kernel` 193.83 / 198.43, `1` 198.23 / 199.13 tok/s; `split` is a no-op on this prompt, and the leg spread is about +-1.5%.
+  The 200+ tok/s target was not reached: the static same-routing decode stays at 194-199 tok/s (the Wave 13P decode sanity recorded 196.27).
+- Live `dsx-server --parallel 8` (`DSX_PACKED_PREFILL=1`, 8 concurrent Rust prompts, max_tokens 128, A B B A):
+
+| leg | burst tok/s | TTFT median s | prefill_ms median | B = 8 step ms median | HTTP 200 |
+|---|---:|---:|---:|---:|---|
+| A1 | 87.49 | 1.444 | 974 | 51.4 | 8/8 Rust `fn` |
+| B2 | 87.79 | 1.418 | 1018 | 52.9 | 8/8 Rust `fn` |
+| B3 | 90.93 | 1.421 | 1032 | 51.5 | 8/8 Rust `fn` |
+| A4 | 87.63 | 1.428 | 1029 | 52.4 | 8/8 Rust `fn` |
+
+  Means A 87.6 against B 89.4 tok/s (+2.1%), TTFT 1.436 against 1.419 s, B = 8 step 51.9 against 52.2 ms; all legs 8/8 HTTP 200 with coherent Rust `fn`.
+- Status: `cargo test --release -p dsx --features cuda --lib` 209 of 209; `dsx-core` 79 unit + 1 native_quant + 14 server + 1 t16 golden; `gpu_wave14a` 3 parity passed + 2 ignored timing passed; `gpu_turing_custom` 15; `gpu_wave10a_fusion` 2; `gpu_wave12c_merge` 2; `gpu_batch_sample` 2; `gpu_expert_fast` 7; `gpu_pcie_offload` 6; `gpu_packed_prefill` 1; all passed.
+  Gate check on the rebuilt binary: B = 4 launches `hc_part_fin14a` (1280 calls in 16 steps), B = 1 takes the single-token path (`hc_part` + `hc_reduce_finish`, no `hc_part_fin14a`).
+
 ### Zero-VRAM suffix speculation (`DSX_SERVER_SUFFIX_SPEC=1`)
 
 `core/src/suffix/` holds an online suffix automaton, tool-result "shadow" views and a drafter with a source ladder.
