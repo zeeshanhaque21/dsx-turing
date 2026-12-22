@@ -79,9 +79,17 @@ extern "C" __global__ void __launch_bounds__(1024) hc_pre_norm_rows(const float 
 // compressed rows and indices from d[s]. Stream s writes its split partials to part + s * part_ld, laid out as the
 // single-stream kernel's T = 1 part [z][h][hd + 2] with S = d[s].S splits, which sparse_attn_merge_rf_batch reads.
 // Grid (nb, H / 16, max S of the chunk), block 256: a stream with fewer splits than the grid's z extent returns at once.
-extern "C" __global__ void __launch_bounds__(256, 3)
-sparse_attn_tile75_batch(const float *q, const int *win_idx, int win_idx_ld, int W, float *part, int part_ld, const BatchAttn *dsc,
-                         int H, int hd, float scale) {
+//
+// Wave 16B: the body is a template over the split-partial format PART and the pass-loop shape SPILLFREE:
+// * PART 0: f32 partials, a row [z][h] of hd floats of acc then m, l (hd + 2 floats, part_ld in floats): the d8e921f kernel.
+// * PART 1 / 2: the numerator normalized by the split's l (acc / l) as hd half / bfloat16 values, m and l still floats
+//   (hd * 2 + 8 bytes a row, part_ld in bytes): the partial round trip through DRAM is halved. The merge multiplies the
+//   normalized numerator by l_z * f_z, the same sum before the 16-bit rounding of acc / l.
+// * SPILLFREE: the pass loop recomputes its bound from the row base instead of keeping the pass count live (ptxas spilled
+//   two loop invariants, 8 B, at the 80 registers of 3 blocks / SM). Same arithmetic, same partials.
+template <int PART, bool SPILLFREE>
+__device__ __forceinline__ void sparse_attn_tile75_batch_body(const float *q, const int *win_idx, int win_idx_ld, int W, void *part_v, int part_ld,
+                                                              const BatchAttn *dsc, int H, int hd, float scale) {
   __shared__ __align__(16) __nv_bfloat16 R[AP75_R][AP75_LD];
   __shared__ __align__(16) float P[AP75_H][AP75_R];
   __shared__ float Sc[AP75_H];  // factor the accumulators take when a pass raises a head's running max
@@ -92,11 +100,13 @@ sparse_attn_tile75_batch(const float *q, const int *win_idx, int win_idx_ld, int
   if (z >= S) return;  // uniform over the block, before any barrier
   const __nv_bfloat16 *win = a.win, *comp = a.comp;
   const int *comp_idx = a.comp_idx, *wi = win_idx + (size_t)t * win_idx_ld;
-  float *pt = part + (size_t)t * part_ld;
   const int nrows = W + K;
   int per = (nrows + S - 1) / S;
   per = max((per + AP75_R - 1) / AP75_R, 1) * AP75_R;
-  const int npass = per / AP75_R, rr = lane & 15, hf = lane >> 4;
+  const int rr = lane & 15, hf = lane >> 4;
+  const int npass = SPILLFREE ? 0 : per / AP75_R;
+  const int s_end = SPILLFREE ? min(nrows, z * per + per) : 0;  // this split's rows end (at most per) and the row count
+  int sbase = z * per;
   // scores: warp w = heads 2w, 2w + 1; lane = (row rr, half hf of the 512 dims)
   const float *qa = q + ((size_t)t * H + h0 + 2 * w) * hd + hf * 256, *qb = qa + hd;
   float ma_run = -1e30f, mb_run = -1e30f, la_run = 0.f, lb_run = 0.f;
@@ -105,9 +115,9 @@ sparse_attn_tile75_batch(const float *q, const int *win_idx, int win_idx_ld, int
 #pragma unroll
   for (int h = 0; h < AP75_H; h++) acc[h][0] = acc[h][1] = 0.f;
 
-  for (int pass = 0; pass < npass; pass++) {
-    const int base = z * per + pass * AP75_R;
-    if (base >= nrows) break;  // uniform: the rest of this split is empty
+  for (int pass = 0; SPILLFREE ? sbase < s_end : pass < npass; pass++, sbase += AP75_R) {
+    const int base = SPILLFREE ? sbase : z * per + pass * AP75_R;
+    if (!SPILLFREE && base >= nrows) break;  // uniform: the rest of this split is empty
     for (int c = tid; c < AP75_R * 64; c += 256) {  // 16 rows x 64 chunks of 16 B
       const int r = c >> 6, p16 = c & 63, i = base + r;
       const int idx = i >= nrows ? -1 : (i < W ? wi[i] : comp_idx[i - W]);
@@ -180,18 +190,78 @@ sparse_attn_tile75_batch(const float *q, const int *win_idx, int win_idx_ld, int
     }
     __syncthreads();  // R, P and Sc are rewritten by the next pass
   }
+  if constexpr (PART == 0) {
+    float *pt = (float *)part_v + (size_t)t * part_ld;
 #pragma unroll
-  for (int h = 0; h < AP75_H; h++) {
-    float *ph = pt + ((size_t)z * H + h0 + h) * (hd + 2);
-    *(float2 *)(ph + 2 * tid) = make_float2(acc[h][0], acc[h][1]);
+    for (int h = 0; h < AP75_H; h++) {
+      float *ph = pt + ((size_t)z * H + h0 + h) * (hd + 2);
+      *(float2 *)(ph + 2 * tid) = make_float2(acc[h][0], acc[h][1]);
+    }
+    if (lane == 0) {
+      float *pa = pt + ((size_t)z * H + h0 + 2 * w) * (hd + 2), *pb = pa + (hd + 2);
+      pa[hd] = ma_run;
+      pa[hd + 1] = la_run;
+      pb[hd] = mb_run;
+      pb[hd + 1] = lb_run;
+    }
+  } else {
+    __shared__ float Lh[AP75_H];  // 1 / l of every head, for the acc / l normalization of the stored numerator
+    if (lane == 0) {
+      Lh[2 * w] = la_run;
+      Lh[2 * w + 1] = lb_run;
+    }
+    __syncthreads();
+    if (tid < AP75_H) Lh[tid] = Lh[tid] > 0.f ? 1.f / Lh[tid] : 0.f;  // a split with no valid row (l = 0) stores zeros
+    __syncthreads();
+    const int rbytes = hd * 2 + 8;
+    unsigned char *pt = (unsigned char *)part_v + (size_t)t * part_ld;
+#pragma unroll
+    for (int h = 0; h < AP75_H; h++) {
+      const float inv = Lh[h];
+      unsigned char *ph = pt + ((size_t)z * H + h0 + h) * rbytes;
+      if constexpr (PART == 1) {
+        *(__half2 *)(ph + 4 * tid) = __floats2half2_rn(acc[h][0] * inv, acc[h][1] * inv);
+      } else {
+        *(__nv_bfloat162 *)(ph + 4 * tid) = __floats2bfloat162_rn(acc[h][0] * inv, acc[h][1] * inv);
+      }
+    }
+    if (lane == 0) {
+      unsigned char *pa = pt + ((size_t)z * H + h0 + 2 * w) * rbytes, *pb = pa + rbytes;
+      *(float *)(pa + hd * 2) = ma_run;
+      *(float *)(pa + hd * 2 + 4) = la_run;
+      *(float *)(pb + hd * 2) = mb_run;
+      *(float *)(pb + hd * 2 + 4) = lb_run;
+    }
   }
-  if (lane == 0) {
-    float *pa = pt + ((size_t)z * H + h0 + 2 * w) * (hd + 2), *pb = pa + (hd + 2);
-    pa[hd] = ma_run;
-    pa[hd + 1] = la_run;
-    pb[hd] = mb_run;
-    pb[hd + 1] = lb_run;
-  }
+}
+
+// The tile launches of `sparse_attn_tile75_batch_body`: the d8e921f float-partial kernel, its spill-free variant, the two 16-bit
+// partial kernels (half: PART 1, bfloat16: PART 2) and the spill-free half one. Each is a separate kernel so the batched step
+// picks one per DSX_WAVE16B.
+extern "C" __global__ void __launch_bounds__(256, 3)
+sparse_attn_tile75_batch(const float *q, const int *win_idx, int win_idx_ld, int W, float *part, int part_ld, const BatchAttn *dsc,
+                         int H, int hd, float scale) {
+  sparse_attn_tile75_batch_body<0, false>(q, win_idx, win_idx_ld, W, part, part_ld, dsc, H, hd, scale);
+}
+extern "C" __global__ void __launch_bounds__(256, 3)
+sparse_attn_tile75_batch_ns(const float *q, const int *win_idx, int win_idx_ld, int W, float *part, int part_ld, const BatchAttn *dsc,
+                            int H, int hd, float scale) {
+  sparse_attn_tile75_batch_body<0, true>(q, win_idx, win_idx_ld, W, part, part_ld, dsc, H, hd, scale);
+}
+extern "C" __global__ void __launch_bounds__(256, 3)
+sparse_attn_tile75_batch16(const float *q, const int *win_idx, int win_idx_ld, int W, unsigned char *part, int part_ld, const BatchAttn *dsc,
+                           int H, int hd, float scale) {
+  sparse_attn_tile75_batch_body<1, false>(q, win_idx, win_idx_ld, W, part, part_ld, dsc, H, hd, scale);
+}
+extern "C" __global__ void __launch_bounds__(256, 3)
+sparse_attn_tile75_batch16_ns(const float *q, const int *win_idx, int win_idx_ld, int W, unsigned char *part, int part_ld, const BatchAttn *dsc,
+                              int H, int hd, float scale) {
+  sparse_attn_tile75_batch_body<1, true>(q, win_idx, win_idx_ld, W, part, part_ld, dsc, H, hd, scale);
+}
+extern "C" __global__ void __launch_bounds__(256, 3)
+sparse_attn_tile75_batch16b(const float *q, const int *win_idx, int win_idx_ld, int W, unsigned char *part, int part_ld, const BatchAttn *dsc,
+                            int H, int hd, float scale) {
+  sparse_attn_tile75_batch_body<2, false>(q, win_idx, win_idx_ld, W, part, part_ld, dsc, H, hd, scale);
 }
 
 // sparse_attn_merge_rf of every stream of a chunk: stream s merges its S = d[s].S splits at part + s * part_ld into the
@@ -276,6 +346,107 @@ sparse_attn_merge_rf_batch12c(const float *part, int part_ld, const float *sinks
   float *oh = o + ((size_t)blockIdx.x * H + h) * hd;
   oh[2 * tid] = e4m3_round(fminf(fmaxf(x0 / sc, -448.f), 448.f)) * sc;
   oh[2 * tid + 1] = e4m3_round(fminf(fmaxf(x1 / sc, -448.f), 448.f)) * sc;
+}
+
+// ---------------------------------------------------------------- Wave 16B: 16-bit split partials
+
+// sparse_attn_merge_rf_batch12c for the 16-bit split partials of sparse_attn_tile75_batch_body<1 / 2>: a row is hd half (BF16 = false)
+// or bfloat16 (BF16 = true) values of the numerator normalized by the split's l, then m, l as f32 (hd * 2 + 8 bytes, part_ld in
+// bytes), in place of the hd + 2 floats. Same arithmetic in the same z order as the 12c merge otherwise: the S (m, l) pairs are
+// loaded once by S threads, the weights f_z = expf(m_z - M) computed once, the S chunk dim loads issued ahead of their sums;
+// each thread reads its dim pair as one half2 / bfloat162, converts it to float2 and runs L += w; a0 += v.x * w; a1 += v.y * w
+// with w = l_z * f_z, i.e. the float path's numerator (acc / l_z) * l_z * f_z before the 16-bit rounding of acc / l. The epilogue
+// is the 12c merge's end for end (inverse RoPE, fake FP8 per 32 values). S <= MERGE12C_S, grid (nb, H), block hd / 2.
+template <bool BF16>
+__device__ __forceinline__ void sparse_attn_merge_rf_batch12c16_body(const unsigned char *part, int part_ld, const float *sinks, float *o, int H,
+                                                                    int hd, const float *freqs, int rd, const BatchAttn *d) {
+  __shared__ float sm[MERGE12C_S], sl[MERGE12C_S], sf[MERGE12C_S];  // m_z, l_z, expf(m_z - M)
+  const int tid = threadIdx.x, h = blockIdx.y;
+  const BatchAttn a = d[blockIdx.x];
+  const int S = a.S;
+  const int rbytes = hd * 2 + 8;
+  const unsigned char *p0 = part + (size_t)blockIdx.x * part_ld + (size_t)h * rbytes;
+  const size_t zs = (size_t)H * rbytes;
+  const int v_off = 4 * tid;  // this thread's dim pair (2 * tid, 2 * tid + 1) as one half2 / bfloat162
+  // the first splits' dims and every split's (m, l): nothing here waits for anything
+  float2 vb[MERGE12C_CH];
+#pragma unroll
+  for (int j = 0; j < MERGE12C_CH; j++) {
+    if (j < S) {
+      const unsigned char *p = p0 + (size_t)j * zs + v_off;
+      if constexpr (BF16) vb[j] = __bfloat1622float2(*(const __nv_bfloat162 *)p);
+      else vb[j] = __half22float2(*(const __half2 *)p);
+    } else {
+      vb[j] = make_float2(0.f, 0.f);
+    }
+  }
+  if (tid < S) {
+    const unsigned char *pz = p0 + (size_t)tid * zs + hd * 2;
+    sm[tid] = *(const float *)pz;
+    sl[tid] = *(const float *)(pz + 4);
+  }
+  __syncthreads();
+  float M = -1e30f;
+  for (int z = 0; z < S; z++) M = fmaxf(M, sm[z]);
+  if (tid < S) sf[tid] = expf(sm[tid] - M);
+  __syncthreads();
+  float L = 0.f, a0 = 0.f, a1 = 0.f;
+  for (int z0 = 0; z0 < S; z0 += MERGE12C_CH) {
+    float2 vn[MERGE12C_CH];  // the next chunk's loads go out before this chunk's sums
+#pragma unroll
+    for (int j = 0; j < MERGE12C_CH; j++) {
+      if (z0 + MERGE12C_CH + j < S) {
+        const unsigned char *p = p0 + (size_t)(z0 + MERGE12C_CH + j) * zs + v_off;
+        if constexpr (BF16) vn[j] = __bfloat1622float2(*(const __nv_bfloat162 *)p);
+        else vn[j] = __half22float2(*(const __half2 *)p);
+      } else {
+        vn[j] = make_float2(0.f, 0.f);
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < MERGE12C_CH; j++) {
+      if (z0 + j < S) {
+        const float f = sf[z0 + j];
+        const float w = sl[z0 + j] * f;  // the stored numerator is acc / l_z: multiply back by l_z * f_z
+        L += w;
+        a0 += vb[j].x * w;
+        a1 += vb[j].y * w;
+      }
+      vb[j] = vn[j];
+    }
+  }
+  L += expf(sinks[h] - M);
+  float x0 = bf16r(a0 / L), x1 = bf16r(a1 / L);
+  // the rest is the 12c merge's: the inverse RoPE of the last rd dims at the stream's position, then fake FP8 per 32 values
+  int p = tid - (hd - rd) / 2;
+  if (p >= 0) {
+    float ang = (float)a.pos * freqs[p];
+    float sn, cs;
+    sincosf(ang, &sn, &cs);
+    sn = -sn;
+    float u = x0, v = x1;
+    x0 = __fmaf_rn(u, cs, -__fmul_rn(v, sn));
+    x1 = __fmaf_rn(v, cs, __fmul_rn(u, sn));
+  }
+  float amax = fmaxf(fabsf(x0), fabsf(x1));
+#pragma unroll
+  for (int off = 1; off < 16; off <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+  amax = fmaxf(amax, 1e-4f);
+  float sc = pow2_ceil(amax / 448.f);
+  float *oh = o + ((size_t)blockIdx.x * H + h) * hd;
+  oh[2 * tid] = e4m3_round(fminf(fmaxf(x0 / sc, -448.f), 448.f)) * sc;
+  oh[2 * tid + 1] = e4m3_round(fminf(fmaxf(x1 / sc, -448.f), 448.f)) * sc;
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+sparse_attn_merge_rf_batch12c16(const unsigned char *part, int part_ld, const float *sinks, float *o, int H, int hd, const float *freqs, int rd,
+                                const BatchAttn *d) {
+  sparse_attn_merge_rf_batch12c16_body<false>(part, part_ld, sinks, o, H, hd, freqs, rd, d);
+}
+extern "C" __global__ void __launch_bounds__(256, 4)
+sparse_attn_merge_rf_batch12c16b(const unsigned char *part, int part_ld, const float *sinks, float *o, int H, int hd, const float *freqs, int rd,
+                                 const BatchAttn *d) {
+  sparse_attn_merge_rf_batch12c16_body<true>(part, part_ld, sinks, o, H, hd, freqs, rd, d);
 }
 
 #define BATCH_ATTN_PACK 32  // MAX_BATCH (handoff.rs): the descriptors of up to 32 streams
