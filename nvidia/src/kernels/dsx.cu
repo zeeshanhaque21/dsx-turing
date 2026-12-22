@@ -2833,6 +2833,92 @@ extern "C" __global__ void gemv_f32_sk(const void *w, const float *x, float *y, 
 extern "C" __global__ void gemv_f16_sk1(const void *w, const float *x, float *y, int rows, int k, int T, int ldx, int ldy) { gemv_sk_plain<1, 1>(w, x, y, rows, k, 1, ldx, ldy); }
 extern "C" __global__ void gemv_bf16_sk1(const void *w, const float *x, float *y, int rows, int k, int T, int ldx, int ldy) { gemv_sk_plain<30, 1>(w, x, y, rows, k, 1, ldx, ldy); }
 
+// Wave 17 `gate`: RW rows per 128-thread block, the same 4 warps splitting k, sharing each x load across the rows.
+// The per-row arithmetic and the 4-warp reduction order are gemv_sk_plain's, so each row's bits are gemv_sk_plain's
+// (test gpu_wave17). Grid ceil(rows / RW).
+template <int TY, int TT, int RW>
+__device__ void gemv_sk_rows(const void *w, const float *x, float *y, int rows, int k, int T, int ldx, int ldy) {
+  __shared__ float red[4][TT][RW];
+  int r0 = blockIdx.x * RW, wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  float acc[RW][TT];
+#pragma unroll
+  for (int rr = 0; rr < RW; rr++)
+#pragma unroll
+    for (int t = 0; t < TT; t++) acc[rr][t] = 0.f;
+  size_t base[RW];
+#pragma unroll
+  for (int rr = 0; rr < RW; rr++) base[rr] = (size_t)min(r0 + rr, rows - 1) * k;
+  for (int i = threadIdx.x * 4; i < k; i += blockDim.x * 4) {
+    float w0[RW], w1[RW], w2[RW], w3[RW];
+#pragma unroll
+    for (int rr = 0; rr < RW; rr++) load_w4<TY>(w, base[rr] + i, w0[rr], w1[rr], w2[rr], w3[rr]);
+#pragma unroll
+    for (int t = 0; t < TT; t++) {
+      if (t < T) {
+        float4 a = *(const float4 *)(x + (size_t)t * ldx + i);
+#pragma unroll
+        for (int rr = 0; rr < RW; rr++) acc[rr][t] += w0[rr] * a.x + w1[rr] * a.y + w2[rr] * a.z + w3[rr] * a.w;
+      }
+    }
+  }
+#pragma unroll
+  for (int rr = 0; rr < RW; rr++)
+#pragma unroll
+    for (int t = 0; t < TT; t++) {
+      if (t < T) {
+        float s = warp_sum(acc[rr][t]);
+        if (lane == 0) red[wid][t][rr] = s;
+      }
+    }
+  __syncthreads();
+  if (threadIdx.x < T) {
+#pragma unroll
+    for (int rr = 0; rr < RW; rr++) {
+      const int r = r0 + rr;
+      if (r < rows) y[(size_t)threadIdx.x * ldy + r] = red[0][threadIdx.x][rr] + red[1][threadIdx.x][rr] + red[2][threadIdx.x][rr] + red[3][threadIdx.x][rr];
+    }
+  }
+}
+
+// Wave 17 `gate`: RW rows per block with a 128-thread group per row (blockDim = 128 RW); each row runs gemv_sk_plain's
+// thread partition exactly (bit-identical), the groups share x in L1 on the same SM. Grid ceil(rows / RW).
+template <int TY, int TT, int RW>
+__device__ void gemv_sk_pairs(const void *w, const float *x, float *y, int rows, int k, int T, int ldx, int ldy) {
+  __shared__ float red[RW][4][TT];
+  const int g = threadIdx.x >> 7, tix = threadIdx.x & 127, wid = tix >> 5, lane = tix & 31;
+  const int r = blockIdx.x * RW + g;
+  float acc[TT] = {0};
+  if (r < rows) {
+    size_t base = (size_t)r * k;
+    for (int i = tix * 4; i < k; i += 128 * 4) {
+      float w0, w1, w2, w3;
+      load_w4<TY>(w, base + i, w0, w1, w2, w3);
+#pragma unroll
+      for (int t = 0; t < TT; t++) {
+        if (t < T) {
+          float4 a = *(const float4 *)(x + (size_t)t * ldx + i);
+          acc[t] += w0 * a.x + w1 * a.y + w2 * a.z + w3 * a.w;
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < TT; t++) {
+    if (t < T) {
+      float s = warp_sum(acc[t]);
+      if (lane == 0) red[g][wid][t] = s;
+    }
+  }
+  __syncthreads();
+  if (tix < T && r < rows) y[(size_t)tix * ldy + r] = red[g][0][tix] + red[g][1][tix] + red[g][2][tix] + red[g][3][tix];
+}
+extern "C" __global__ void gemv_bf16_sk_r2(const void *w, const float *x, float *y, int rows, int k, int T, int ldx, int ldy) { gemv_sk_rows<30, MAXT, 2>(w, x, y, rows, k, T, ldx, ldy); }
+extern "C" __global__ void gemv_bf16_sk1_r2(const void *w, const float *x, float *y, int rows, int k, int T, int ldx, int ldy) { gemv_sk_rows<30, 1, 2>(w, x, y, rows, k, 1, ldx, ldy); }
+extern "C" __global__ void gemv_bf16_sk_r4(const void *w, const float *x, float *y, int rows, int k, int T, int ldx, int ldy) { gemv_sk_rows<30, MAXT, 4>(w, x, y, rows, k, T, ldx, ldy); }
+extern "C" __global__ void gemv_bf16_sk_p2(const void *w, const float *x, float *y, int rows, int k, int T, int ldx, int ldy) { gemv_sk_pairs<30, MAXT, 2>(w, x, y, rows, k, T, ldx, ldy); }
+extern "C" __global__ void gemv_bf16_sk1_p2(const void *w, const float *x, float *y, int rows, int k, int T, int ldx, int ldy) { gemv_sk_pairs<30, 1, 2>(w, x, y, rows, k, 1, ldx, ldy); }
+extern "C" __global__ void gemv_bf16_sk_p4(const void *w, const float *x, float *y, int rows, int k, int T, int ldx, int ldy) { gemv_sk_pairs<30, MAXT, 4>(w, x, y, rows, k, T, ldx, ldy); }
+
 template <int TT>
 __device__ void gemv_q8r_sk_body(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y, int rows,
                                  int k, int T, int ldx, int ldy, const __half *__restrict__ d) {

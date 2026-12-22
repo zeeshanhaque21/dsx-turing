@@ -27,6 +27,9 @@ const RU_MIN: usize = 16;
 const RD_MIN: usize = 8;
 /// units per worker a phase is cut to by default (`DSX_CPU_UNIT_ROUNDS` overrides, `DSX_CPU_W10=0` keeps the fixed units)
 const UNIT_ROUNDS: usize = 8;
+/// units per worker a phase is cut to under `DSX_WAVE17=cpu` (the finer units: gate/up 16 rows and down 8 rows at 18 to 37
+/// workers, all but the smallest expert counts; screened with `cpubench r2pf`, see TURING.md)
+const UNIT_ROUNDS_W17: usize = 32;
 
 /// Gate/up rows and down rows per work unit for a call of `ne` experts on `threads` workers (default on, `DSX_CPU_W10=0` keeps `RU` / `RD`).
 ///
@@ -231,8 +234,9 @@ fn dot_rows_or_r2(ty: GType, raw: &[u8], r2: Option<&[u8]>, r0: usize, nr: usize
 
 impl CpuMoe {
     pub fn new(pool: Pool) -> CpuMoe {
+        let default_rounds = if crate::cpu::wave17().cpu { UNIT_ROUNDS_W17 } else { UNIT_ROUNDS };
         let w10_rounds = if std::env::var("DSX_CPU_W10").map_or(true, |v| v != "0") {
-            std::env::var("DSX_CPU_UNIT_ROUNDS").ok().and_then(|v| v.trim().parse().ok()).filter(|&r| r > 0).unwrap_or(UNIT_ROUNDS)
+            std::env::var("DSX_CPU_UNIT_ROUNDS").ok().and_then(|v| v.trim().parse().ok()).filter(|&r| r > 0).unwrap_or(default_rounds)
         } else {
             0
         };
@@ -894,6 +898,23 @@ mod tests {
             assert!(ru % 2 == 0 && QK % ru == 0 && inter % ru == 0 && (RU_MIN..=RU).contains(&ru), "{ru} gate/up rows for inter {inter}");
             assert!(rd % 2 == 0 && dim % rd == 0 && (RD_MIN..=RD).contains(&rd), "{rd} down rows for dim {dim}");
         }
+    }
+
+    /// `DSX_WAVE17=cpu` cuts each phase to `UNIT_ROUNDS_W17` units per worker: the fine units (gate/up 16 rows, down 8 rows)
+    /// at 18..37 workers (the Xeon's pool with and without SMT, with and without the joining caller) and 1..12 experts,
+    /// while the default (`UNIT_ROUNDS`) stays the d8e921f sizes. The units change no bit (`w10_units_are_bit_identical_to_the_fixed_ones`).
+    #[test]
+    fn wave17_cpu_rounds_are_the_finer_units() {
+        assert_eq!(UNIT_ROUNDS_W17, 32);
+        for th in [18usize, 19, 36, 37] {
+            for ne in [1usize, 2, 3, 6, 12] {
+                let (ru, rd) = unit_rows(ne, 2304, 5120, th, UNIT_ROUNDS_W17);
+                assert!(ru == RU_MIN || (ru == 32 && ne == 12 && th < 36), "ne {ne} th {th}: gate/up unit {ru}");
+                assert_eq!(rd, RD_MIN, "ne {ne} th {th}: down unit {rd}");
+            }
+        }
+        assert_eq!(unit_rows(6, 2304, 5120, 18, UNIT_ROUNDS), (RU, RD));
+        assert_eq!(unit_rows(6, 2304, 5120, 36, UNIT_ROUNDS), (32, 16));
     }
 
     /// `DSX_CPU_W10`'s finer work units change no bit: one call with the fixed units against the same call with each phase cut to
