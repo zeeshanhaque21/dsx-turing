@@ -266,12 +266,14 @@ fn sum_slabs(n: usize) -> impl Iterator<Item = (usize, usize)> {
     (0..SUM_SLABS).map(move |s| (n * s / SUM_SLABS, n * (s + 1) / SUM_SLABS)).filter(|(lo, hi)| lo < hi)
 }
 
-/// DSX_PREFILL_PREFETCH=1: a layer's experts are queued for streaming before its router has run. Off by default: on 4K
-/// prefill 90-99% of the queued copies were not the experts the router then asked for (3 of 528 slots hit on GPU1), and
-/// the 16-slot ring it wants evicts experts from GPU0 (+0.15 s). Without it a layer's experts queue once its router ran.
+/// DSX_PREFILL_PREFETCH=1 (or DSX_WAVE17P word `prefetch`): a layer's experts are queued for streaming before its
+/// router has run. Off by default: on 4K prefill 90-99% of the queued copies were not the experts the router then asked
+/// for (3 of 528 slots hit on GPU1), and the 16-slot ring it wants evicts experts from GPU0 (+0.15 s). Without it a
+/// layer's experts queue once its router ran. With the `prefetch` word `prefill_moe` takes the same router-independent
+/// link split (every non-resident expert in expert order), so an expert no token reached no longer shifts the rest.
 fn prefill_prefetch_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("DSX_PREFILL_PREFETCH").is_ok_and(|v| v == "1"))
+    *V.get_or_init(|| std::env::var("DSX_PREFILL_PREFETCH").is_ok_and(|v| v == "1") || wave17p().prefetch)
 }
 
 /// DSX_PREFILL_PREFETCH_MIN_N: layers with fewer rows are not prefetched (default 1024: from there on a layer's router
@@ -427,6 +429,10 @@ struct ExpQueue<'a> {
     ring: &'a Ring,
     /// streamed experts queued so far this layer: the next one takes ring slot `nstaged % ring.len()`
     nstaged: usize,
+    /// DSX_WAVE17P word `prefetch`: each expert's ring slot is its position in the router-independent link list
+    /// (`slots[e] % ring.len()`, the slot `prefill_prefetch` copied it into), not the running streamed-expert count, so
+    /// an expert with no token between two others does not shift them off the slots queued ahead; None: `nstaged`
+    slots: Option<&'a [usize]>,
 }
 
 impl ExpQueue<'_> {
@@ -709,6 +715,81 @@ fn pack_cpu_windows(experts: &[(usize, &[i32], &[f32])], mw: usize) -> Vec<CpuWi
         })
         .collect()
 }
+
+/// DSX_WAVE17P (read once): Wave 17P's prefill switches. `0` / `off` = d8e921f; unset / `1` / `all` = the verified
+/// winners (`WAVE17P_DEFAULT`); else a comma-separated list of words: `prefetch` (`prefill_prefetch` on, with the
+/// streamed experts' link split and ring slots independent of which experts got a token), `bw` (the links' aggregate
+/// bandwidth the CPU share planner credits shrunk by the measured DRAM contention at large row counts), `r2n` (the R2
+/// per-token cost rising with the layer's row count), `pack` (reserved: hoisting the packed pass's compressor projections).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct Wave17p {
+    pub prefetch: bool,
+    pub bw: bool,
+    pub r2n: bool,
+    pub pack: bool,
+}
+
+/// the verified winner: `r2n` (flat zero effect below 1024 rows; measured at 4096 in the A-B-B-A probe)
+const WAVE17P_DEFAULT: Wave17p = Wave17p { prefetch: false, bw: false, r2n: true, pack: false };
+
+fn wave17p_parse(v: Option<&str>) -> Wave17p {
+    match v {
+        None | Some("1") | Some("all") => WAVE17P_DEFAULT,
+        Some("0") | Some("off") => Wave17p::default(),
+        Some(s) => {
+            let mut w = Wave17p::default();
+            for it in s.split(',') {
+                match it.trim() {
+                    "prefetch" => w.prefetch = true,
+                    "bw" => w.bw = true,
+                    "r2n" => w.r2n = true,
+                    "pack" => w.pack = true,
+                    _ => {}
+                }
+            }
+            w
+        }
+    }
+}
+
+fn wave17p() -> Wave17p {
+    static W: std::sync::OnceLock<Wave17p> = std::sync::OnceLock::new();
+    *W.get_or_init(|| wave17p_parse(std::env::var("DSX_WAVE17P").ok().as_deref()))
+}
+
+/// `us` (the flat R2 per-token cost) scaled by the layer's rows: 150 us holds below 1024 rows and rises linearly to 200 us
+/// at 4096 (Wave 14P's sweep: R2 200 beat 150 by 1.2% at 4096 while 150 won 256 / 512 / 1024 / 8x32 packed). At large row
+/// counts the CPU pool reads the arena out of DRAM beside the two links and the GPUs and the R2 kernel runs slower than
+/// the flat cost charges it (`wait CPU experts` 157 ms in the Wave 14P 4K profile at R2 150).
+fn r2_rows_scale(us: f64, n: usize) -> f64 {
+    us + 50.0 * ((n as f64 - 1024.0) / (4096.0 - 1024.0)).clamp(0.0, 1.0)
+}
+
+/// `pre_cpu_us_r2()` under DSX_WAVE17P word `r2n`; `DSX_PRE_CPU_US_R2` or `DSX_PRE_CPU_US` set still wins, and with the
+/// word off (or `DSX_WAVE17P=0`) the cost stays flat.
+fn pre_cpu_us_r2_n(us: f64, n: usize) -> f64 {
+    if !wave17p().r2n || std::env::var_os("DSX_PRE_CPU_US_R2").is_some() || std::env::var_os("DSX_PRE_CPU_US").is_some() {
+        return us;
+    }
+    r2_rows_scale(us, n)
+}
+
+/// the links' aggregate bandwidth the CPU-share planner credits, scaled with the layer's rows: the links read the arena
+/// from the same DRAM as the CPU pool, and the effective link rate measured over the moe fell from 11.67 GB/s at 1024 rows
+/// to 9.06 GB/s at 4096 (0.78x). The planner balances the CPU against the links at the startup 24 GB/s whatever the row
+/// count; from 1024 rows up the credited share shrinks with that ratio and below 1024 rows it is unchanged.
+fn link_agg_rows(agg: f64, n: usize) -> f64 {
+    agg * (1.0 - (1.0 - 9.06 / 11.67) * ((n as f64 - 1024.0) / (4096.0 - 1024.0)).clamp(0.0, 1.0))
+}
+
+/// `agg` under DSX_WAVE17P word `bw`; unchanged with the word off
+fn pre_link_agg(agg: f64, n: usize) -> f64 {
+    if wave17p().bw {
+        link_agg_rows(agg, n)
+    } else {
+        agg
+    }
+}
 // host-end
 
 /// tokens per pass of the decode kernels over prefill's few-token resident experts
@@ -944,10 +1025,14 @@ impl GpuModel<'_> {
     /// `queue_expert` will take it from, ahead of the CPU job's x download, the shared expert and the aux GPUs' setup that the links
     /// waited for (the expert loop starts behind them). Only from the arena (pinned memory, as in `prefill_prefetch`). A slot that
     /// already holds its expert is left, and `stage_expert` finds each of these in place, so what is computed and in what order is unchanged.
-    fn prefill_kick(&self, pb: &PrefillBufs, li: usize, main: &[(usize, usize, usize)], aux: &[Vec<(usize, usize, usize)>]) -> Result<()> {
+    fn prefill_kick(&self, pb: &PrefillBufs, li: usize, main: &[(usize, usize, usize)], aux: &[Vec<(usize, usize, usize)>], slots: Option<&[usize]>) -> Result<()> {
         let kick = |g: &Gpu, ring: &Ring, store: Option<&crate::experts::GpuExperts>, spans: &[(usize, usize, usize)]| -> Result<()> {
             let streamed = spans.iter().map(|s| s.0).filter(|&e| store.and_then(|s| s.slot_ptrs(li, e)).is_none());
-            for (b, e) in streamed.take(ring.len()).enumerate() {
+            let list: Vec<(usize, usize)> = match slots {
+                Some(s) => streamed.filter(|&e| s[e] < ring.len()).map(|e| (s[e], e)).collect(),
+                None => streamed.take(ring.len()).enumerate().collect(),
+            };
+            for (b, e) in list {
                 if self.arena.and_then(|a| a.get(li, e)).is_none() || ring.tag.borrow()[b] == Some((li, e)) {
                     continue;
                 }
@@ -995,7 +1080,7 @@ impl GpuModel<'_> {
     /// Prepare the aux GPUs for this layer's experts: x (shipped by prefill_ship_x), the token rows and weights, a
     /// zeroed sum. Returns one queue per aux GPU with work (`spans[i]`: its resident experts, then the streamed ones it
     /// was given, so the first copies overlap the resident experts' compute).
-    fn prefill_aux_begin<'a>(&'a self, pb: &PrefillBufs, li: usize, n: usize, spans: &[Vec<(usize, usize, usize)>], all_rows: &[i32], all_w: &[f32]) -> Result<Vec<(usize, ExpQueue<'a>, Vec<(usize, usize, usize)>)>> {
+    fn prefill_aux_begin<'a>(&'a self, pb: &PrefillBufs, li: usize, n: usize, spans: &[Vec<(usize, usize, usize)>], all_rows: &[i32], all_w: &[f32], slots: Option<&'a [usize]>) -> Result<Vec<(usize, ExpQueue<'a>, Vec<(usize, usize, usize)>)>> {
         let d = self.m.cfg.dim;
         // the aux GPUs' streams wait for the x copy (an event), not the host and not the rest of GPU0's queue: a full
         // sync here stalled every layer behind the shared expert while no weights were copying, and the host waiting
@@ -1031,7 +1116,7 @@ impl GpuModel<'_> {
             let (mut list, streamed): (Vec<_>, Vec<_>) = spans.iter().partition(|s| s1.slot_ptrs(li, s.0).is_some());
             anyhow::ensure!(streamed.is_empty() || !gp.ring.is_empty(), "streamed experts given to an aux GPU without staging buffers");
             list.extend(streamed);
-            let q = ExpQueue { g: g1, k: &gp.k, gather: "gather_h", x: gp.x16.ptr, rows: gp.rows.ptr, wrow: gp.wrow.ptr, gx16: gp.gx16.ptr, tx16: gp.tx16.ptr, gg: gp.gg.ptr, gu: gp.gu.ptr, h16: gp.h16.ptr, go: gp.go.ptr, w16: gp.w16.ptr, out: gp.out.ptr, store: Some(s1), ring: &gp.ring, nstaged: 0 };
+            let q = ExpQueue { g: g1, k: &gp.k, gather: "gather_h", x: gp.x16.ptr, rows: gp.rows.ptr, wrow: gp.wrow.ptr, gx16: gp.gx16.ptr, tx16: gp.tx16.ptr, gg: gp.gg.ptr, gu: gp.gu.ptr, h16: gp.h16.ptr, go: gp.go.ptr, w16: gp.w16.ptr, out: gp.out.ptr, store: Some(s1), ring: &gp.ring, nstaged: 0, slots };
             qs.push((i, q, list.into_iter().copied().collect()));
         }
         self.g.bind();
@@ -1058,8 +1143,14 @@ impl GpuModel<'_> {
         let (gp, up, dp, gt, dt) = match q.store.and_then(|s| s.slot_ptrs(li, e)) {
             Some(p) => p,
             None => {
-                let b = q.nstaged % q.ring.len();
-                q.nstaged += 1;
+                let b = match q.slots {
+                    Some(s) => s[e] % q.ring.len(),
+                    None => {
+                        let b = q.nstaged % q.ring.len();
+                        q.nstaged += 1;
+                        b
+                    }
+                };
                 staged = Some(b);
                 self.stage_expert(g, q.ring, b, li, e)?
             }
@@ -2063,7 +2154,7 @@ impl GpuModel<'_> {
             let taken = if opt {
                 // every link that streams carries a share of what the CPU leaves (the main GPU's link alone counted twice the time)
                 let step = |gbs: f64| ((gbs / 4.0).round() * 4.0).max(1.0) * 1e9;
-                let agg = link + plan.streamers.iter().map(|&i| step(self.aux[i].pre.as_ref().unwrap().link_gbs)).sum::<f64>();
+                let agg = pre_link_agg(link + plan.streamers.iter().map(|&i| step(self.aux[i].pre.as_ref().unwrap().link_gbs)).sum::<f64>(), n);
                 // an IQ1_S expert whose three matrices the 2-bit shadow covers runs the R2 kernel (the shadow is keyed by the arena's bytes,
                 // which is where the CPU job reads them); any other expert keeps the old curve
                 let shadow = crate::cpu::iq1s_shadow::active().filter(|_| crate::cpu::qdot::iq1s_kernel_is_auto());
@@ -2071,7 +2162,7 @@ impl GpuModel<'_> {
                     matches!(ml.experts[e].gate.ty, GType::Iq1S)
                         && shadow.zip(self.arena.and_then(|a| a.get(li, e))).and_then(|(s, [g, u, d])| s.get(g, u, d)).is_some_and(|m| m.iter().all(|x| x.is_some()))
                 };
-                let (us_r2, us) = (if std::env::var_os("DSX_PRE_CPU_US").is_some() { pre_cpu_us() } else { pre_cpu_us_r2() }, pre_cpu_us());
+                let (us_r2, us) = (if std::env::var_os("DSX_PRE_CPU_US").is_some() { pre_cpu_us() } else { pre_cpu_us_r2_n(pre_cpu_us_r2(), n) }, pre_cpu_us());
                 let cost = |e: usize, nt: usize| if covered(e) { pre_cpu_cost_r2(nt) * us_r2 * 1e-6 } else { pre_cpu_cost(nt) * us * 1e-6 };
                 let taken = cpu_share(&cand, agg, &cost, false);
                 if std::env::var_os("DSX_PRE_CPU_LOG").is_some() {
@@ -2088,6 +2179,27 @@ impl GpuModel<'_> {
                 on_cpu[e] = true;
             }
         }
+        // DSX_WAVE17P word `prefetch`: `prefill_prefetch` queued its copies with the split the layer makes when every
+        // non-resident expert has tokens (expert order, `plan.pick`, `link_plan` the same), each expert into the slot of
+        // its position in its link's list. Take the same split and the same slots here instead of calling `plan.pick` and
+        // `nstaged` only for the experts the router gave tokens: an expert with none used to shift every later expert
+        // onto the other link and off the slot queued ahead of the router.
+        let prefetch_cpu_off = !(self.worker.is_some() && prefill_cpu() && n <= prefill_cpu_max_n());
+        let fixed: Option<(Vec<usize>, Vec<usize>)> = (wave17p().prefetch && prefill_prefetch_on() && prefetch_cpu_off).then(|| {
+            let mut lp = self.link_plan(n);
+            let (mut link, mut pos, mut count) =
+                (vec![usize::MAX; c.n_experts], vec![usize::MAX; c.n_experts], vec![0usize; lp.bw.len()]);
+            for e in 0..c.n_experts {
+                if !resident(e) {
+                    let j = lp.pick(self.expert_bytes(li, e));
+                    link[e] = j;
+                    pos[e] = count[j];
+                    count[j] += 1;
+                }
+            }
+            (link, pos)
+        });
+        let fixed_slots: Option<&[usize]> = fixed.as_ref().map(|f| f.1.as_slice());
         let dry = std::env::var_os("DSX_PRE_CPU_DRY").is_some();
         for sp in spans {
             let e = sp.0;
@@ -2100,12 +2212,15 @@ impl GpuModel<'_> {
             } else if let Some(i) = self.aux.iter().position(|a| a.pre.is_some() && !self.skip_experts && a.exp.has(li, e)) {
                 aux_spans[i].push(sp);
             } else {
-                let j = plan.pick(self.expert_bytes(li, e));
+                let j = match &fixed {
+                    Some(f) => f.0[e],
+                    None => plan.pick(self.expert_bytes(li, e)),
+                };
                 if j == 0 { main_spans.push(sp) } else { aux_spans[plan.streamers[j - 1]].push(sp) }
             }
         }
         if opt && !self.skip_experts {
-            self.prefill_kick(pb, li, &main_spans, &aux_spans)?;
+            self.prefill_kick(pb, li, &main_spans, &aux_spans, fixed_slots)?;
         }
         // GPU0's resident experts with few tokens: decode's T16 kernels over all their picks at once (no f16 copy of the
         // weights, ~7 launches per 64 tokens instead of ~10 per expert); the rest keep dequant + GEMM
@@ -2238,11 +2353,11 @@ impl GpuModel<'_> {
             self.prof_mark("prefill moe . resident few-token experts (decode kernels)", tpd)?;
         }
         // the aux GPUs start once x has reached pinned memory (queued ahead of the shared expert, which covers the wait)
-        let mut qs = if use_aux { self.prefill_aux_begin(pb, li, n, &aux_spans, &all_rows, &all_w)? } else { vec![] };
+        let mut qs = if use_aux { self.prefill_aux_begin(pb, li, n, &aux_spans, &all_rows, &all_w, fixed_slots)? } else { vec![] };
         // (a slot is free for the side stream's next copy once the main stream is past its last use, which every use
         // records: no marker is needed at the start of the layer, and none queued behind the shared expert would let the
         // first copies start while it runs)
-        let main = ExpQueue { g: &self.g, k: &self.k, gather: "gather_f16", x, rows: pb.rows.ptr, wrow: pb.wrow.ptr, gx16: pb.gx16.ptr, tx16: pb.tx16.ptr, gg: pb.gg.ptr, gu: pb.gu.ptr, h16: pb.h16.ptr, go: pb.go.ptr, w16: pb.w16.ptr, out: pb.out.ptr, store: self.exp0.as_ref(), ring: &pb.ring, nstaged: 0 };
+        let main = ExpQueue { g: &self.g, k: &self.k, gather: "gather_f16", x, rows: pb.rows.ptr, wrow: pb.wrow.ptr, gx16: pb.gx16.ptr, tx16: pb.tx16.ptr, gg: pb.gg.ptr, gu: pb.gu.ptr, h16: pb.h16.ptr, go: pb.go.ptr, w16: pb.w16.ptr, out: pb.out.ptr, store: self.exp0.as_ref(), ring: &pb.ring, nstaged: 0, slots: fixed_slots };
         qs.insert(0, (usize::MAX, main, spans));
         // enqueue round-robin by progress through each GPU's list: a CUDA stream takes ~1K queued operations before
         // the host blocks, so queueing one GPU's whole layer first would idle the others behind it
@@ -2302,7 +2417,7 @@ impl GpuModel<'_> {
                 if std::env::var_os("DSX_PRE_CPU_CMP").is_some() {
                     let cmp = self.g.alloc(n * d * 4)?;
                     self.g.memset(cmp.ptr, n * d * 4)?;
-                    let mut q = ExpQueue { g: &self.g, k: &self.k, gather: "gather_f16", x, rows: pb.rows.ptr, wrow: pb.wrow.ptr, gx16: pb.gx16.ptr, tx16: pb.tx16.ptr, gg: pb.gg.ptr, gu: pb.gu.ptr, h16: pb.h16.ptr, go: pb.go.ptr, w16: pb.w16.ptr, out: cmp.ptr, store: self.exp0.as_ref(), ring: &pb.ring, nstaged: 0 };
+                    let mut q = ExpQueue { g: &self.g, k: &self.k, gather: "gather_f16", x, rows: pb.rows.ptr, wrow: pb.wrow.ptr, gx16: pb.gx16.ptr, tx16: pb.tx16.ptr, gg: pb.gg.ptr, gu: pb.gu.ptr, h16: pb.h16.ptr, go: pb.go.ptr, w16: pb.w16.ptr, out: cmp.ptr, store: self.exp0.as_ref(), ring: &pb.ring, nstaged: 0, slots: None };
                     for &(e, off, nt) in &cpu_spans {
                         self.queue_expert(&mut q, li, e, off, nt)?;
                     }
@@ -3242,6 +3357,40 @@ mod opt_tests {
             assert_eq!(new, ex.len(), "every expert of at most 32 rows is read once");
             assert!(new * 3 < old * 2, "n {n}: {new} passes against {old} (at least a third fewer)");
         }
+    }
+
+    /// DSX_WAVE17P words: `0` none, unset / `1` / `all` the verified defaults, else the listed ones.
+    #[test]
+    fn wave17p_parse_words() {
+        let none = Wave17p::default();
+        assert_eq!(wave17p_parse(None), WAVE17P_DEFAULT);
+        assert_eq!(wave17p_parse(Some("1")), WAVE17P_DEFAULT);
+        assert_eq!(wave17p_parse(Some("all")), WAVE17P_DEFAULT);
+        assert_eq!(wave17p_parse(Some("0")), none);
+        assert_eq!(wave17p_parse(Some("off")), none);
+        assert_eq!(wave17p_parse(Some("prefetch")), Wave17p { prefetch: true, ..none });
+        assert_eq!(wave17p_parse(Some("bw")), Wave17p { bw: true, ..none });
+        assert_eq!(wave17p_parse(Some("r2n")), Wave17p { r2n: true, ..none });
+        assert_eq!(wave17p_parse(Some("pack")), Wave17p { pack: true, ..none });
+        assert_eq!(wave17p_parse(Some("prefetch,bw,r2n,pack")), Wave17p { prefetch: true, bw: true, r2n: true, pack: true });
+        assert_eq!(wave17p_parse(Some("bw, r2n")), Wave17p { bw: true, r2n: true, ..none });
+        assert_eq!(wave17p_parse(Some("bogus")), none);
+        // the shipped default is the r2n word alone
+        assert_eq!(WAVE17P_DEFAULT, Wave17p { r2n: true, ..none });
+    }
+
+    /// the n-scaled R2 cost and link aggregate: flat below 1024 rows, 200 us / 9.06/11.67 x at 4096, linear between
+    #[test]
+    fn wave17p_row_scaling() {
+        assert_eq!(r2_rows_scale(150.0, 1), 150.0);
+        assert_eq!(r2_rows_scale(150.0, 1024), 150.0);
+        assert_eq!(r2_rows_scale(150.0, 4096), 200.0);
+        assert_eq!(r2_rows_scale(150.0, 8192), 200.0);
+        assert!((r2_rows_scale(150.0, 2560) - 175.0).abs() < 1e-9);
+        assert_eq!(link_agg_rows(24e9, 512), 24e9);
+        assert_eq!(link_agg_rows(24e9, 1024), 24e9);
+        assert!((link_agg_rows(24e9, 4096) - 24e9 * 9.06 / 11.67).abs() < 1.0);
+        assert_eq!(link_agg_rows(24e9, 8192), link_agg_rows(24e9, 4096));
     }
 }
 // host-test-end
