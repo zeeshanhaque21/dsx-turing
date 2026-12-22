@@ -528,6 +528,7 @@ pub const KERNELS: &[&str] = &[
     "fwht_rows_f16", "hc_reduce_finish", "kv_norm_rope_store", "add_noise_rows", "hc_add_post", "hc_pre_norm", "router_publish", "gemv_q8r1", "gemv_bf16_sk1", "gemv_f16_sk1", "gemv_q8r_sk1", "combine_post", "gemv_q8g_bf", "gemv_q8r_gu", "sparse_attn_merge_rf", "gemv_q8r1_rope", "gemv_q8r1_post", "vit_rmsnorm", "vit_bias_add", "vit_rope_split", "vit_softmax", "vit_heads_merge", "vit_swiglu", "vit_unfold3", "vit_gelu_bias", "vit_to_bf16",
     "lora_down", "lora_up", "loop_entry_z", "loop_entry_out", "loop_cd",
     "sparse_attn_tile75", "gemv_q8_imma75", "quant_act_q8_75", "verify_route_mask", "dsp_cut_len",
+    "gemv_q8_imma75_u4", "gemv_q8_imma75_u4cs", "gemv_bf16_sk_r2", "gemv_bf16_sk1_r2", "gemv_bf16_sk_r4", "gemv_bf16_sk_p2", "gemv_bf16_sk1_p2", "gemv_bf16_sk_p4",
     "gemv_q5g4", "gemv_q5g4_1", "gemv_q5s8", "gemv_q5s8_1",
     "gemv_q8r1_col", "gemv_q6g4_1_col", "gemv_q5g4_1_col", "tp2_publish", "tp2_fetch", "add_inplace_vol",
     "hc_add_post_rows", "argmax_f32",
@@ -3130,8 +3131,10 @@ impl<'m> GpuModel<'m> {
                 0,
                 &[Arg::P(x), Arg::I(cols), Arg::I(ldx as i32), Arg::P(xq_ptr), Arg::P(xd_ptr)],
             )?;
+            // Wave 17 `eng`: 128-bit weight and xq loads (bit-identical to gemv_q8_imma75, test gpu_wave17)
+            let kname = if crate::cpu::wave17().eng { "gemv_q8_imma75_u4" } else { "gemv_q8_imma75" };
             return self.g.launch(
-                self.k["gemv_q8_imma75"],
+                self.k[kname],
                 ((n as u32).div_ceil(16), 1, 1),
                 128,
                 0,
@@ -3158,10 +3161,18 @@ impl<'m> GpuModel<'m> {
             k => k,
         };
         let per_block = if sk { 1 } else if matches!(kname, "gemv_q8r4" | "gemv_fp8b32" | "gemv_fp4") { 16 } else { 4 };
+        // Wave 17 `gate`: two rows per 256-thread block (a 128-thread group per row, the same per-row arithmetic and
+        // 4-warp reduction order, so bit-identical to gemv_bf16_sk / gemv_bf16_sk1; the groups share x in L1 on the SM;
+        // test gpu_wave17)
+        let (kname, per_block, threads) = match (crate::cpu::wave17().gate, kname) {
+            (true, "gemv_bf16_sk") => ("gemv_bf16_sk_p2", 2u32, 256u32),
+            (true, "gemv_bf16_sk1") => ("gemv_bf16_sk1_p2", 2u32, 256u32),
+            _ => (kname, per_block, 128u32),
+        };
         self.g.launch(
             self.k[kname],
             ((n as u32).div_ceil(per_block), 1, 1),
-            128,
+            threads,
             0,
             &[Arg::P(wp), Arg::P(x), Arg::P(y), Arg::I(n as i32), Arg::I(cols), Arg::I(t as i32), Arg::I(ldx as i32), Arg::I(ldy as i32), Arg::P(sp)],
         )

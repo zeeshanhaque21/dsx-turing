@@ -508,10 +508,73 @@ fn ab_r2_bench(rng: &mut Rng) {
     iq1s_shadow::set_enabled(true);
 }
 
+/// `cpubench units`: screening of the Wave 17 CPU knob (`DSX_WAVE17=cpu`: the work-unit rounds per worker, `w10_rounds`,
+/// 0 = the fixed RU/RD units) on the pool streaming 64 IQ1_S experts from RAM through the 2-bit shadow (as `ab iq1s-r2`'s
+/// second half), the rounds values interleaved in one process (order reversed on odd rounds), best of CPUB_ROUNDS
+/// (default 4). Rows = T (CPUB_TLIST, default `1,2,4`) x experts per call (CPUB_NE_LIST, default `1,2,3,6,12`), columns =
+/// CPUB_W10_LIST (default `0,4,8,16,32`); ms per call, R2 GB/s (74/50 of the raw bytes) and `vs 8` (the default rounds).
+fn units_bench(rng: &mut Rng) {
+    use dsx::cpu::iq1s_shadow::{self, Iq1sShadow, Src};
+    let ty = GType::Iq1S;
+    let r2_per_raw = 74.0 / 50.0;
+    let rounds: usize = std::env::var("CPUB_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    let nexp: usize = std::env::var("CPUB_NEXP").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let tlist: Vec<usize> = std::env::var("CPUB_TLIST").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_else(|| vec![1, 2, 4]);
+    let w10s: Vec<usize> = std::env::var("CPUB_W10_LIST").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_else(|| vec![0, 4, 8, 16, 32]);
+    let nes: Vec<usize> = std::env::var("CPUB_NE_LIST").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_else(|| vec![1, 2, 3, 6, 12]);
+    iq1s_shadow::set_enabled(true);
+    let exs: &'static [Ex] = Box::leak(make(&[(ty, ty)], nexp, rng).into_boxed_slice());
+    let srcs: Vec<Src> = exs.iter().map(|e| Src { gu: e.gu, dn: e.dn, w: [e.gate.as_slice(), e.up.as_slice(), e.down.as_slice()] }).collect();
+    let sh = iq1s_shadow::install(Iq1sShadow::build(&srcs, usize::MAX).expect("shadow"));
+    println!("units: shadow {} experts, {:.2} GB of R2, best of {rounds} interleaved rounds", sh.experts, sh.bytes as f64 / 1e9);
+    let ew = views(exs);
+    for th in thread_list() {
+        let pool_cpus = cpus(th);
+        dsx::cpu::pool::pin_to(caller_cpu(&pool_cpus));
+        let mut moe = CpuMoe::new(Pool::new(&pool_cpus, Duration::from_millis(5)));
+        println!("--- {th} threads: work-unit rounds (w10_rounds; 0 = fixed RU/RD) by T and experts per call");
+        println!("{:>3} {:>3} {:>6} {:>9} {:>10} {:>8}", "T", "ne", "rounds", "ms/call", "R2 GB/s", "vs 8");
+        for &t in &tlist {
+            let x: Vec<f32> = (0..t * DIM).map(|_| rng.normal()).collect();
+            let mut out = vec![0f32; t * DIM];
+            for &ne in &nes {
+                let groups: Vec<Vec<ExpertW>> = (0..ew.len() / ne).map(|g| ew[g * ne..(g + 1) * ne].to_vec()).collect();
+                let w = vec![1.0f32 / ne as f32; ne * t];
+                let mut best = vec![(0f64, f64::MAX); w10s.len()];
+                for rd in 0..rounds {
+                    let order: Vec<usize> = if rd % 2 == 0 { (0..w10s.len()).collect() } else { (0..w10s.len()).rev().collect() };
+                    for wi in order {
+                        let r = w10s[wi];
+                        moe.w10_rounds = r;
+                        let t0 = Instant::now();
+                        let mut bytes = 0usize;
+                        for g in &groups {
+                            moe.forward(g, DIM, &x, t, &w, &mut out);
+                            bytes += g.iter().map(|e| e.bytes()).sum::<usize>();
+                        }
+                        let dt = t0.elapsed().as_secs_f64();
+                        let k = &mut best[wi];
+                        *k = (k.0.max(bytes as f64 / dt / 1e9 * r2_per_raw), k.1.min(dt / groups.len() as f64 * 1e3));
+                    }
+                }
+                let refi = w10s.iter().position(|&r| r == 8).unwrap_or(0);
+                let refms = best[refi].1;
+                for (wi, &r) in w10s.iter().enumerate() {
+                    println!("{t:>3} {ne:>3} {r:>6} {:>9.3} {:>10.1} {:>7.2}x", best[wi].1, best[wi].0, refms / best[wi].1);
+                }
+            }
+        }
+    }
+}
+
 fn main() {
     all_cpus(); // before anything pins this thread
     if std::env::args().any(|a| a == "ab") {
         ab_bench(&mut Rng(0x2545f4914f6cdd1d));
+        return;
+    }
+    if std::env::args().any(|a| a == "units") {
+        units_bench(&mut Rng(0x2545f4914f6cdd1d));
         return;
     }
     if std::env::args().any(|a| a == "small") {

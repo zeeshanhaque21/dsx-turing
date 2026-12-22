@@ -385,10 +385,94 @@ extern "C" __global__ void __launch_bounds__(128) gemv_q8_imma75(const int8_t *_
     if (tok < T && row < rows) y[(size_t)tok * ldy + row] = red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid];
   }
 }
+// Wave 17 `eng`: gemv_q8_imma75 with 128-bit weight and xq loads. The 256-weight chunk is 4 x 64 weights; each lane loads
+// 16 bytes at 16 * c within the 64 (a uint4 of weights, a uint4 of xq). The 64 weights hold two 32-weight groups: the bytes
+// in lanes c = 0, 1 (bytes 0..31) and in lanes c = 2, 3 (bytes 32..63). Each group is summed by 4 imma8816 with the other
+// lane half of B zeroed (int32 exact), scaled by its own f16 d, and added in the same gj order (0 lo, 0 hi, 1 lo, ...) as
+// gemv_q8_imma75's gi order: bit-identical to gemv_q8_imma75 (test gpu_wave17).
+#define Q8I_U4_BODY(NAME, LDW)                                                                                             \
+  extern "C" __global__ void __launch_bounds__(128) NAME(const int8_t *__restrict__ qs, const int8_t *__restrict__ xq, \
+                                                                           const float *__restrict__ xd, float *__restrict__ y, int rows, int k, \
+                                                                           int T, int ldy, const __half *__restrict__ d) { \
+    __shared__ float red[4][Q8I_RT * 64];                                                                                  \
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, c = lane & 3;                              \
+    const int r0 = blockIdx.x * (Q8I_RT * 8), nch = k >> 8, nb = k >> 5;                                                  \
+    const int8_t *ap[Q8I_RT];                                                                                              \
+    const __half *dp[Q8I_RT];                                                                                              \
+    _Pragma("unroll") for (int rt = 0; rt < Q8I_RT; rt++) {                                                                \
+      const int row = min(r0 + rt * 8 + g, rows - 1);                                                                      \
+      ap[rt] = qs + (size_t)row * k + c * 16;                                                                              \
+      dp[rt] = d + (size_t)row * nb;                                                                                       \
+    }                                                                                                                      \
+    const int8_t *bp = xq + (size_t)min(g, T - 1) * k + c * 16;                                                            \
+    const float *xa = xd + (size_t)min(2 * c, T - 1) * nch, *xb = xd + (size_t)min(2 * c + 1, T - 1) * nch;                \
+    const unsigned mlo = c < 2 ? 0xffffffffu : 0u, mhi = ~mlo;                                                            \
+    float tot[Q8I_RT][2];                                                                                                  \
+    _Pragma("unroll") for (int rt = 0; rt < Q8I_RT; rt++) tot[rt][0] = tot[rt][1] = 0.f;                                  \
+    for (int ch = w; ch < nch; ch += 4) {                                                                                  \
+      const int kb = ch * 256;                                                                                             \
+      uint4 a[Q8I_RT][4], b[4];                                                                                            \
+      _Pragma("unroll") for (int gj = 0; gj < 4; gj++) {                                                                   \
+        b[gj] = __ldg((const uint4 *)(bp + kb + gj * 64));                                                                 \
+        _Pragma("unroll") for (int rt = 0; rt < Q8I_RT; rt++) a[rt][gj] = LDW((const uint4 *)(ap[rt] + kb + gj * 64));    \
+      }                                                                                                                    \
+      uint4 dv[Q8I_RT];                                                                                                    \
+      _Pragma("unroll") for (int rt = 0; rt < Q8I_RT; rt++) dv[rt] = __ldg((const uint4 *)(dp[rt] + ch * 8));              \
+      const float xs0 = xa[ch], xs1 = xb[ch];                                                                              \
+      _Pragma("unroll") for (int rt = 0; rt < Q8I_RT; rt++) {                                                              \
+        const __half2 *dh = (const __half2 *)&dv[rt];                                                                      \
+        float f0 = 0.f, f1 = 0.f;                                                                                          \
+        _Pragma("unroll") for (int gj = 0; gj < 4; gj++) {                                                                 \
+          const uint4 av = a[rt][gj], bv = b[gj];                                                                          \
+          int c0 = 0, c1 = 0;                                                                                              \
+          imma8816(c0, c1, av.x, bv.x & mlo);                                                                              \
+          imma8816(c0, c1, av.y, bv.y & mlo);                                                                              \
+          imma8816(c0, c1, av.z, bv.z & mlo);                                                                              \
+          imma8816(c0, c1, av.w, bv.w & mlo);                                                                              \
+          const float2 sc2 = __half22float2(dh[gj]);                                                                       \
+          f0 += (float)c0 * sc2.x;                                                                                         \
+          f1 += (float)c1 * sc2.x;                                                                                         \
+          c0 = 0, c1 = 0;                                                                                                  \
+          imma8816(c0, c1, av.x, bv.x & mhi);                                                                              \
+          imma8816(c0, c1, av.y, bv.y & mhi);                                                                              \
+          imma8816(c0, c1, av.z, bv.z & mhi);                                                                              \
+          imma8816(c0, c1, av.w, bv.w & mhi);                                                                              \
+          f0 += (float)c0 * sc2.y;                                                                                         \
+          f1 += (float)c1 * sc2.y;                                                                                         \
+        }                                                                                                                  \
+        tot[rt][0] += f0 * xs0;                                                                                            \
+        tot[rt][1] += f1 * xs1;                                                                                            \
+      }                                                                                                                    \
+    }                                                                                                                      \
+    _Pragma("unroll") for (int rt = 0; rt < Q8I_RT; rt++) {                                                                \
+      red[w][rt * 64 + g * 8 + 2 * c] = tot[rt][0];                                                                        \
+      red[w][rt * 64 + g * 8 + 2 * c + 1] = tot[rt][1];                                                                    \
+    }                                                                                                                      \
+    __syncthreads();                                                                                                       \
+    {                                                                                                                      \
+      const int tok = tid & 7, row = r0 + (tid >> 6) * 8 + ((tid >> 3) & 7);                                              \
+      if (tok < T && row < rows) y[(size_t)tok * ldy + row] = red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid];      \
+    }                                                                                                                      \
+  }
+Q8I_U4_BODY(gemv_q8_imma75_u4, __ldg)
+Q8I_U4_BODY(gemv_q8_imma75_u4cs, __ldcs)
+#undef Q8I_U4_BODY
 #else
 extern "C" __global__ void __launch_bounds__(128) gemv_q8_imma75(const int8_t *__restrict__ qs, const int8_t *__restrict__ xq,
                                                                  const float *__restrict__ xd, float *__restrict__ y, int rows, int k,
                                                                  int T, int ldy, const __half *__restrict__ d) {
+  (void)qs; (void)xq; (void)xd; (void)y; (void)rows; (void)k; (void)T; (void)ldy; (void)d;
+  __trap();
+}
+extern "C" __global__ void __launch_bounds__(128) gemv_q8_imma75_u4(const int8_t *__restrict__ qs, const int8_t *__restrict__ xq,
+                                                                    const float *__restrict__ xd, float *__restrict__ y, int rows, int k,
+                                                                    int T, int ldy, const __half *__restrict__ d) {
+  (void)qs; (void)xq; (void)xd; (void)y; (void)rows; (void)k; (void)T; (void)ldy; (void)d;
+  __trap();
+}
+extern "C" __global__ void __launch_bounds__(128) gemv_q8_imma75_u4cs(const int8_t *__restrict__ qs, const int8_t *__restrict__ xq,
+                                                                      const float *__restrict__ xd, float *__restrict__ y, int rows, int k,
+                                                                      int T, int ldy, const __half *__restrict__ d) {
   (void)qs; (void)xq; (void)xd; (void)y; (void)rows; (void)k; (void)T; (void)ldy; (void)d;
   __trap();
 }
