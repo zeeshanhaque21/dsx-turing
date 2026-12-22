@@ -1043,6 +1043,218 @@ ignored, `gpu_turing_custom` 15, `gpu_wave10a_fusion` 2 + 2 ignored, `gpu_wave12
 all passed. Full tables and the root-cause profile are in `logs/wave15b-hw/RESULTS.md` and
 `logs/wave15b-hw/PROFILE.md`.
 
+### Wave 16A: the batched indexer score in one launch (`DSX_WAVE16A`)
+
+The batched decode step ran `indexer_score` once a stream and layer: 64 launches a step at B = 8 (12-26 blocks a
+launch on 68 SMs, 19-38 % fill, 10.8 us a call, 0.694 ms/step of GPU0 time). `indexer_score_batch` (dsx.cu) scores
+every stream of an indexer layer in one launch: grid `(ceil(max_end / 8), streams)`, block 256 (one warp a
+position), and the per-stream descriptors (48 bytes each, up to 32 streams) travel as the kernel argument
+(`Arg::Raw`, no HtoD copy, 1536 B under the sm_75 4 KB parameter limit). Positions past a stream's `end` exit at
+once; the body and sum order are `indexer_score`'s. The host keeps the per-stream pre-work and runs each stream's
+topk on its row after the batch. B = 1, `DSX_BATCH_ATTN=0` or rows that do not fit keep the per-stream
+`indexer_score`.
+
+`DSX_WAVE16A` (default `1` = `idx`; `0` = the d8e921f baseline; words `idx`, `comb`):
+
+- `idx` (default): the batched indexer score above. Bit-identical per position (`gpu_wave16a`: 26 cases at B = 1,
+  4, 8, mixed ends, `n_vis` equal to / below / above / zero against `n`, edge data, IH 16/32/64) and in situ at
+  B = 8 static same-routing (identical s0).
+- `comb` (opt-in): `combine_post_rows16a` (wave10a_kernels.cuh), four elements a thread with `float4` loads/stores
+  and `ld.volatile.global.v4.f32` of the mapped-host exchange slots, the same expressions in the same order; the
+  host gate needs `dim % 4 == 0` and 16-byte alignment (else `combine_post_rows` runs). Bit-identical
+  (`gpu_wave16a`: 282 cases) and neutral in situ (1.804 -> 1.776 ms/step, -1.5 %; the 327 KB mapped-host read is
+  PCIe-bandwidth bound, not request-size bound), not in the default.
+- ptxas sm_75: `indexer_score_batch` 47 registers, 0 spills; `combine_post_rows16a` 64 registers, 0 spills.
+
+nsys (B = 8 static same-routing, 48 steps, last 16 steady): `indexer_score` 64 launches 0.694 ms/step (10.84 us)
+against `indexer_score_batch` 8 launches 0.148 ms/step (18.50 us), -0.546 ms/step; window 38.155 -> 37.495
+ms/step (-1.7 %); GPU0 busy 33.29 -> 32.72, idle 4.86 -> 4.79; GPU0 kernels 1626 -> 1570 a step;
+`combine_post_rows` flat 1.805 -> 1.7985 ms/step; GPU1 busy 5.30 -> 5.28 ms/step; bench within the nsys legs
+211.28 / 211.80 against 214.18 / 215.33 tok/s (+1.5 %).
+
+Counterbalanced A-B-B-A on one binary (`DSX_WAVE16A=0` against default, 60 s cool-downs, tier `be2f34666353`):
+B = 8 static same-routing -0.8 % (196.81 against 195.28 tok/s, noisy 32-step legs; nsys -1.7 %), B = 8 adaptive
+same-routing +1.3 % (193.50 against 196.06), B = 8 divergent adaptive +1.8 % (99.72 against 101.50), B = 1
+static -0.2 % (36.44 against 36.38); identical s0 bits in the static cases. `dsx --lib --features cuda` 214
+passed on that branch; `gpu_wave16a` 5 (parity 26 indexer + 282 combine cases, gate, two isolated cost tests).
+
+### Wave 16B: half-precision attention split partials, the one-wave 32-row split gate and the spill-free tile (`DSX_WAVE16B`)
+
+`DSX_WAVE16B` (default `1`, read once as `(part16, split32, spill)`): `0` none (the d8e921f baseline); `part16`,
+`split32`, `spill` one each; `1` (or unset) all three. Scope: `sparse_attn_tile75_batch`,
+`sparse_attn_merge_rf_batch12c`, `batch_attn_splits`; with `0` the d8e921f kernels' SASS is byte-identical
+(checked against the archived d8e921f SASS).
+
+- `part16` (`batch32_kernels.cuh`): the tile body is `sparse_attn_tile75_batch_body<PART, SPILLFREE>`; PART 1/2
+  (`sparse_attn_tile75_batch16` / `...16b`) store the split numerator normalized by the split's l
+  (`acc * (1 / l)`, l = 0 -> 0) as hd half / bfloat16 values, m and l still f32: a row is hd * 2 + 8 = 1032 bytes
+  against 2056. `sparse_attn_merge_rf_batch12c16` / `...16b` read each dim pair as one half2 / bfloat162 and merge
+  with `w = l_z * expf(m_z - M)`: `L += w; a0 += v.x * w; a1 += v.y * w`, the same z order and epilogue as the 12c
+  merge. Accuracy: partial numerator nrms 2.085e-4 and merged a / L nrms 2.026e-4 against the f32 path (gate <=
+  1e-3); bfloat16 1.669e-3 / 1.618e-3 (over the gate, documented); zero NaN/Inf on edge cases (large logits, zero
+  / negative / +-400 rows, all rows invalid with l = 0, S = 1 and 64, garbage past S). The final `o`'s fake-FP8
+  rounding amplifies the ~2e-4 shift to ~4e-3 nrms of the quantized output (`e4m3` boundary crossings), so the gate
+  is met on the partials and on the merged a / L, not on the fake-FP8-rounded `o`.
+- `split32` (`batch.rs`, `batch_attn_splits_gate`): the 32-row split partition from one wave of the tile kernel's
+  3 blocks per SM (`3 * sms` = 204; Wave 14A asked for two, 408). At B = 8 the 152-token prompt's rows 221..329
+  (grid 224 / 320 blocks) run half the splits (z 14/15/20/21 -> 7/8/10/11); rows 128 stay 16-row (z 8).
+  `DSX_WAVE16B_SPLIT_GATE=0` also halves rows 128: same tile time (3.434 against 3.438 ms), no gain. 32-row
+  against 16-row: merged a / L nrms <= 2.9e-4.
+- `spill`: `sparse_attn_tile75_batch_ns` / `..._16_ns` walk `for (base = z * per; base < min(nrows, z * per +
+  per); base += 16)` in place of keeping the pass count live: ptxas sm_75 80 registers, same smem, 0 B spill / 0 B
+  stack (8 B before, 2 STL + 2 LDL); partials bit-identical (8 shapes, B 1/4/8, f32 and half partials).
+- Combined (`part16+split32+spill`): tile 3.024 + merge 0.490 = 3.514 ms/step against 6.050 ms (-2.54 ms, -42 %);
+  GPU0 kernel time 33.25 -> 30.98 ms/step; partial round trip 1449 -> 383 MB/step.
+
+nsys A-B-B-A (B = 8 static same-routing, 48 steps, last 16 steady; A = `DSX_WAVE16B=0`, B = default, same
+binary): window 39.14 -> 34.77 ms/step (-11.2 %), GPU0 kernel 33.37 -> 31.00, GPU0 idle 5.79 -> 3.77, tile
+4.184 -> 3.026, merge 1.879 -> 0.491, partial round trip 1449 -> 383 MB/step (-73.6 %).
+
+Counterbalanced A-B-B-A end to end (same binary, 90 s cool-downs, tier `be2f34666353`): B = 8 static same-routing
++13.7 % (171.06 / 199.61 against 211.37 / 210.14 tok/s, 43.45 -> 37.95 ms/step, all legs emit the same 32 tokens);
+B = 8 adaptive same-routing +7.3 % (205.63 / 190.05 against 210.47 / 214.03); B = 8 divergent fast-mode +0.4 %
+(99.24 against 99.62; A1 was a CPU slow-mode leg); B = 1 static -0.1 % (neutral, the single-stream path does not
+use the batch attention kernels); long-context 4096-token prompt 70.70 / 72.24 against 62.31 / 64.08 tok/s with
+CPU busy ~98 % of the step under background load from other waves (the isolated 640-row S 20 measurement is 235.2
+-> 195.3 us a layer, -17 %, and all four legs emitted the same 32 tokens). Greedy accuracy on the model: baseline,
+default and part16-only emit the same 32 tokens; on the nsys sequence part16 first differs at token 27 and
+combined at token 17. `gpu_wave16b` 5 parity + 1 ignored timing pass.
+
+### Wave 17: CPU work units, `gemv_bf16_sk` row pairs and `gemv_q8_imma75` 128-bit loads (`DSX_WAVE17`)
+
+`DSX_WAVE17`: `0` = the d8e921f behaviour (the baseline), unset / `1` / `all` = the winning subset (`cpu` +
+`gate`), else a comma list of `cpu`, `gate`, `eng`. All three are bit-identical to the kernels they replace.
+
+- `cpu` (default): the CPU expert pool's finer work units. `unit_rows` cuts each phase to `UNIT_ROUNDS = 8` units
+  per worker; under `cpu` it uses `UNIT_ROUNDS_W17 = 32`, i.e. gate/up 16 rows and down 8 rows at 18..37 workers
+  for 1..12 experts (d8e921f leaves 6-expert layers at 64 / 32 rows on 18 workers and 32 / 16 on 36). `cpubench`
+  on the Xeon (64 experts, 6-expert or ne-expert calls streamed from RAM through the 2-bit shadow, interleaved,
+  best of 6-8): 18 threads, T = 1: ne = 2 38.2 -> 40.9 R2 GB/s (+7 %), ne = 3 39.1 -> 41.6 (+6 %), ne = 6 43.2 ->
+  45.9 (+6 %), ne = 12 49.4 -> 50.1 (+1 %); 36 threads, T = 1: ne = 6 46.0 -> 49.5 (+8 %), ne = 12 47.9 -> 51.5
+  (+8 %). A second run at load 5.4 reproduced the gains (+16 % ne = 2, +9 % ne = 6, +6 % ne = 12). The d8e921f
+  +12-block T0 prefetch on `rows_iq1_s_r2` remains the best mode (46.0 -> 49.2 at 18 threads).
+- `gate` (default): `gemv_bf16_sk` / `gemv_bf16_sk1` -> `gemv_bf16_sk_p2` / `gemv_bf16_sk1_p2`, two rows per
+  256-thread block with a 128-thread group per row; each row keeps `gemv_sk_plain`'s thread partition and 4-warp
+  reduction order (bit-identical) and the two rows share x in L1 on the SM instead of each block re-reading it from
+  L2. On the gate_w shape 384 x 5120, T = 8: 23.07 us/call against 24.78 us (+7 %).
+- `eng` (opt-in, not in the default): `gemv_q8_imma75` -> `gemv_q8_imma75_u4`, 128-bit weight and xq loads, each
+  64 weights 4 imma8816 with half the B lanes masked per 32-weight group and the same f32 accumulation order.
+  Bit-identical, but 2-3 % slower on the rig (486.2 -> 497.1 us/call), so `gemv_q8_imma75` stays.
+
+`gpu_wave17` 2 of 2 pass (parity bit for bit, timings above). In situ B = 8 static same-routing `-n 32` A-B-B-A
+(A = `DSX_WAVE17=0`, B = default, identical s0 `611c6c4073d5`): A 205.41 / 200.30 (mean 202.86 tok/s, 39.4
+ms/step) against B 207.12 / 206.33 (mean 206.73, 38.7 ms/step), +1.9 %. The b8 divergent `-n 64` run was
+confounded by background load from other waves and gave no attribution.
+
+### Wave 17P: prefill round 3 (`DSX_WAVE17P`)
+
+- Scope: `prefill.rs` only. One switch, `DSX_WAVE17P` (read once): `0` / `off` = d8e921f; unset / `1` / `all` = the
+  verified winner `r2n`; else a comma list of `prefetch`, `bw`, `r2n`, `pack`. 9 planner unit tests
+  (`nvidia/tools/prefill_opt_host.sh`); `gpu_packed_prefill` 1 passed (1 ignored); `prefill_opt_parity` with
+  `DSX_PREFILL_CPU=0` bit-exact (0.00e0 / 0.00e0) and default nrms 9.83e-2 against off.
+- `r2n` (default): the R2 per-token cost the CPU-share planner charges rises with the layer's rows: 150 us to
+  1024 rows, linear to 200 us at 4096 (`r2_rows_scale`); below 1024 rows the planner and its output are
+  unchanged. A-B-B-A `prefill_opt_probe` on the final binary (A = `DSX_WAVE17P=0`, B = default, 90 s cool-downs,
+  tier `be2f34666353`; on-leg means of two legs, ms): 32 446.0 / 447.5, 256 1004.0 / 1005.5, 512 1309.0 / 1318.5,
+  1024 1775.0 / 1796.5 (all four with identical logits nrms on A and B: noise), 4096 3473.5 / 3440.0 (-0.96 %,
+  legs A [3497, 3450] against B [3433, 3447]; `wait CPU experts` 136 -> 71 ms in the profiled legs), 8 x 32
+  packed 1243.0 / 1248.5.
+- `prefetch` (opt-in): the router gives a minority of the 384 experts no token (10 of 210 non-resident experts at
+  4096 layer 0; 154 of 271 at 1024 layer 21), so `prefill_prefetch`'s expert-order link picks and running ring
+  slot count shifted later experts onto the other link and off the slot queued ahead. With the word,
+  `prefill_moe` takes the router-independent split and anchors the ring slot to the fixed list position
+  (`ExpQueue.slots`, `slots[e] % ring.len()`; `prefill_kick` and the aux queue use the same). Prefetch hit slots at
+  4096 (CPU share off, 528 prefetched): GPU0 91 -> 325 of 528, aux 4 -> 332 of 528; at 1024: 44 / 9 -> 277 / 282.
+  Wall unchanged and prefetch runs only with the CPU share off (CPU-off is itself ~13 % slower than the default
+  share at 4096), so it stays opt-in.
+- `bw` (opt-in): the aggregate link bandwidth the planner credits scaled by the measured effective-rate ratio at
+  large row counts (24 -> 18.6 GB/s at 4096); same direction as `r2n`, kept out of the default. `pack` skipped:
+  the packed pass's remaining per-sequence projections are under 0.7 ms against ~1245 ms wall at 8 x 32.
+- Live `dsx-server --parallel 8` (`DSX_PACKED_PREFILL=1`), A-B-B-A: 8/8 HTTP 200 and coherent Rust `fn` on every
+  leg; packed prefill 1019 / 1023 / 1026 / 1034 ms (means 1026.5 / 1024.5, -0.2 %), TTFT median 1.409 / 1.414 /
+  1.403 / 1.407 s.
+
+### Rejected (Wave 16C, Wave 16D)
+
+- Wave 16C (`DSX_WAVE16C`, opt-in words `sh`, `qa`, `oa`, `ob`, `qb`, `idxqb`; the default subset is empty): fused
+  Q6 GEMM occupancy and wave variants, all bit-identical or nrms <= 3.14e-7 and opt-in. The pair kernel's grid
+  sweep (B = 8: 112 / 204 / 288 / 408 blocks -> 310 / 387 / 367 / 414 GB/s) shows it tops out near 410 GB/s even
+  at a full 204-block wave (the lm_head's `m8_r32_k512` reaches 513 in situ), so wave quantization alone cannot
+  close the gap; r8 halves bytes in flight per block and loses 13-31 %; split-K ties gate + up (52.7 against
+  52.4 us) and loses q_a + kv (28.0 against 24.8 us); PIPE = 2 doubles bytes in flight but trades 6 -> 5 blocks/SM
+  on o_b and lost +3.2 % in situ (77.90 against 75.47 us/call). `qb` was a tie (+0.1 %). The d8e921f Q6 schedule
+  holds; the null-change A-B-B-A control stayed within +-2 % with identical s0 bits.
+- Wave 16D (`DSX_WAVE16D`, all opt-in, default none; all bit-identical): `hctp` (`hc_part_fin16d_tp2` / `_tp4`,
+  `hc_part_fin14a` over 2/4 tokens a block) is L2-bound and the grid shrinks to 128 / 64 blocks on 68 SMs: 33.5 /
+  56.5 us a call against 25.4 at B = 4 and 37.4 / 57.4 against 32.1 at B = 8, +2.16 ms a step in situ (3.88
+  against 1.72). `mdown` (`moe_down_fast16d`, two 16-row tiles a block) uses 167 registers against 96 and 6 blocks
+  an SM against 7: 47.6 against 43.1 us a call on GPU0 and 66.2 against 61.1 on GPU1, +0.12 ms a step. `mgu`
+  (`moe_gu_fast_iq1s16d` / `moe_down_fast_iq1s16d`, IQ1_S over a pre-extracted 16 KB shared table, 12.6 % fewer
+  SASS instructions in the xb loop, 0 spills) is latency-bound on weight loads and the table cuts 5 -> 4 blocks
+  an SM: 54.4 against 51.4 us for gate / up and 32.7 against 28.1 for down on GPU0, +0.56 ms a step.
+
+### Combined Milestone 16 (main)
+
+Merged as `--no-ff` merges on top of d8e921f (Wave 15B) from the four verified branches
+`feat/wave16a-gpu0-kernel-bw` (f8630a3), `feat/wave16b-sparse-attn` (03430d3), `feat/wave17-cpu-small` (a16db61)
+and `feat/wave17p-prefill-r3` (da29678); the only overlaps (`batch.rs`, `gpumodel.rs`, `dsx.cu`) auto-merged with
+both switches kept. All four switches default on. The rejected branches (Wave 16C aa1609d, Wave 16D 3fdf1d0) are
+not merged.
+
+Clean rebuild of the merged tree (`CUDA_ARCHS=75`, fresh target directory, all sources touched): `dsx` sha256
+`21646c4253ba27f1d84453e07818895caab6609cd55ae33acfc329b931507d2d`, `dsx-server` sha256
+`bb686895c6cf5c3f718f38307e58cbc37d5195b59a7c07e51e137b227fd734c5`; the new symbols `indexer_score_batch`,
+`combine_post_rows16a`, `sparse_attn_tile75_batch_ns`, `sparse_attn_merge_rf_batch12c16`, `gemv_bf16_sk_p2` and
+`gemv_q8_imma75_u4` are present; the IQ1_S repack covers every CPU expert: 10349/10349 (95.1 GB, 100 % 2 MiB
+pages) in `bench-batch` and the server, 10733/10733 (98.7 GB) with the 120 GB probe arena.
+
+Tests on the final merged tree: `dsx --lib --features cuda` 220 passed, 0 failed; `dsx-core` 79 + 1 + 14 + 1
+passed; `prefill_opt_host` 9 passed; GPU: `gpu_wave16a` 5, `gpu_wave16b` 5 + 1 ignored timing (+ the cost test 1),
+`gpu_wave17` 2, `gpu_wave15a` 2, `gpu_wave14a` 3 + 2 ignored, `gpu_wave12c_merge` 2 + 2 ignored,
+`gpu_wave10a_fusion` 2 + 2 ignored, `gpu_batch_sample` 2 + 1 ignored, `gpu_expert_fast` 7, `gpu_pcie_offload` 6,
+`gpu_packed_prefill` 1 + 1 ignored, `gpu_turing_custom` 15, `prefill_opt_parity` with `DSX_PREFILL_CPU=0`
+bit-exact (off/off 0.00e0, on/off 0.00e0) and default nrms 9.83e-2; all passed.
+
+Combined solo counterbalanced A-B-B-A on one binary (A = `DSX_WAVE16A=0 DSX_WAVE16B=0 DSX_WAVE17=0
+DSX_WAVE17P=0`, B = defaults; 90 s cool-downs, DRAM gate 55.2 GB/s and tier `be2f34666353` restored before and
+after every leg):
+
+| case | A (tok/s) | B (tok/s) | change | notes |
+|---|---:|---:|---:|---|
+| B = 8 static same-routing, `-n 32` | 206.66 / 200.71 (203.69) | 212.51 / 219.36 (215.94) | +6.0 % | identical s0 `611c6c4073d5`, CPU picks 9.8 / 9.9 % |
+| B = 8 adaptive same-routing, `-n 32` | 193.30 / 192.97 (193.13) | 211.83 / 209.14 (210.49) | +9.0 % | identical s0 `611c6c4073d5`, CPU picks 10.1/9.5 against 10.1/9.8 % |
+| B = 8 divergent adaptive, `-n 64` | 100.99 / 98.27 (99.63) | 103.54 / 104.01 (103.78) | +4.2 % | identical s0 `006e8908c5ad`, CPU picks 17.2/18.1 against 17.3/17.6 % |
+| B = 4 divergent adaptive, `-n 64` | 72.77 / 72.81 (72.79) | 77.84 / 73.69 (75.77) | +4.1 % | both A and B legs emit `3d334faacc5f` and `d0fb9e1e4fda`; CPU picks 21.5/22.1 against 20.8/21.9 % |
+| B = 1 static, `-n 64` | 36.67 / 36.65 (36.66) | 36.75 / 36.73 (36.74) | +0.2 % | identical s0 `bddc2673fd21`, CPU picks 8.2 % all legs (single-token path untouched) |
+
+Prefill probe (`prefill_opt_probe`, 32/256/512/1024/4096 x 1 seq and 8 x 32 packed; on-leg means of two legs,
+ms, the test's on side; off/on ratio in parentheses): 4096 3382.5 against 3361.5 (-0.6 %; 0.835 against 0.830),
+1024 1748.5 against 1734.5, 512 1325.0 against 1309.5, 256 1035.0 against 1024.0, 32 457.0 against 455.0, 8 x 32
+packed 1295.5 against 1278.5. Below 1024 rows the planner's output is unchanged, so those 0.4-1.2 % spreads are
+run drift; at 4096 the r2n gain is smaller than the branch's -0.96 % but the same sign.
+
+Live `dsx-server --parallel 8` (`DSX_PACKED_PREFILL=1`, 8 concurrent Rust prompts, `max_tokens=128`): 8/8 HTTP
+200 and coherent Rust `fn` on every leg; burst tok/s 89.58 / 89.36 (89.47) against 94.35 / 93.95 (94.15), +5.2 %;
+TTFT median 1.411 / 1.420 against 1.387 / 1.386 s; packed prefill 1019 / 962 against 1016 / 1017 ms (the A legs
+spread 5.6 %).
+
+Final nsys A-B-B-A (B = 8 static same-routing, 48 steps, last 16 steady): window 38.75 / 39.05 against 35.33 /
+35.17 ms/step (mean 38.90 -> 35.25, -9.4 %); GPU0 busy 33.35 / 33.32 against 30.22 / 30.22, idle 5.40 / 5.73
+against 5.12 / 4.95 ms/step; GPU0 kernels 1626 -> 1570 a step (the indexer batch alone removes 56 launches);
+GPU1 busy 5.31 / 5.58 against 5.25 / 5.26 ms/step. Kernels (A -> B, ms/step): `indexer_score` 64 launches 0.692
+-> `indexer_score_batch` 8 launches 0.148 (10.82 -> 18.49 us/call, -0.543 ms); tile 4.178 -> 3.063 (-1.11);
+merge 1.877 -> 0.601 (-1.28); `combine_post_rows` 1.802 -> 1.808 (flat, `comb` is opt-in); gate_w
+`gemv_bf16_sk*` 124 launches 1.055 -> 0.838 (the `_p2` kernels: 0.218 for `sk1_p2`, 0.620 for `sk_p2`);
+`moe_gu` 2.056 -> 2.016; `moe_down` 1.307 -> 1.277; `iq1s` repack 10349/10349 CPU experts (95.1 GB, 100 % 2 MiB
+pages).
+
+No wave regresses in the combined run. The combined throughput gain in the B = 8 static case (+6.0 %) is smaller
+than Wave 16B's own +13.7 % on its branch because the cooled A baseline here is higher (203.69 against 171.06 /
+199.61 on the earlier branch run; the branch's A legs spread 15 %) while both arms move together under the same
+box conditions; the nsys kernel-time drop (-9.4 %, with tile 4.17 -> 3.06, merge 1.88 -> 0.60, indexer 0.69 ->
+0.15 and gate_w 1.05 -> 0.84 ms/step) holds. B = 1 is neutral as expected. Full tables, logs and analysis are in
+`logs/m16-hw/RESULTS.md` and `logs/m16-hw/summary.md`.
+
 ### Zero-VRAM suffix speculation (`DSX_SERVER_SUFFIX_SPEC=1`)
 
 `core/src/suffix/` holds an online suffix automaton, tool-result "shadow" views and a drafter with a source ladder.
