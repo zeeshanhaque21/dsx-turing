@@ -153,6 +153,7 @@ pub struct BatchScratch {
     o: Buf,       // [rows][nh * hd] f32
     r: Buf,       // [rows][o_groups * o_lora] f32
     iq: Buf,      // [rows][idx_heads * idx_dim] f32: the indexer's queries of an indexer layer, every stream's row at once
+    iw: Buf,      // [rows][idx_heads] f32: each stream's scaled idx_proj weights (Wave 16A `idx`'s `indexer_score_batch` argument)
     mix_a: Buf,   // [rows][24] f32
     /// [2][rows][24] f32: layer `li`'s ffn mixes are half `li % 2` (`mix_f(li)`), so the previous layer's, whose post weights
     /// DSX_DEFER's deferred CPU experts need one layer later, are intact in the other half
@@ -359,6 +360,29 @@ struct AttnDesc {
 }
 const _: () = assert!(std::mem::size_of::<AttnDesc>() == 40);
 
+/// One stream's indexer_score arguments for `indexer_score_batch` (Wave 16A `idx`): `IdxDesc` in dsx.cu (same layout, 48 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct IdxDesc {
+    /// the stream's queries [idx_heads][idx_dim] f32 (`scratch.iq` row)
+    q: u64,
+    /// the stream's idx_cache rows [n][idx_dim] bf16
+    k: u64,
+    /// the stream's scaled idx_proj weights [idx_heads] f32 (`scratch.iw` row)
+    w: u64,
+    /// the stream's score row [n] f32 (a slice of `attn_part`)
+    score: u64,
+    /// the stream's visible-row count (in its `tokp` row)
+    n_vis: u64,
+    /// positions (end) of the stream
+    n: i32,
+    pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<IdxDesc>() == 48);
+/// Streams whose descriptors one `indexer_score_batch` launch takes (`IDX_BATCH_PACK` in dsx.cu): every stream a step can hold
+const IDX_PACK: usize = MAX_BATCH;
+const _: () = assert!(IDX_PACK == 32 && std::mem::size_of::<[IdxDesc; IDX_PACK]>() == 1536);
+
 /// Splits of the 16K-long hyper-connection dots: the single-token decode's `hc_mixes` uses 8, and so must every batch row
 /// (a different reduction tree changes the mixes in the last float bit, and the routers amplify that into other experts)
 const HC_SPLITS: usize = 8;
@@ -406,8 +430,8 @@ impl BatchScratch {
     pub fn estimate_bytes(m: &Model, rows: usize) -> usize {
         let c = &m.cfg;
         let eng_per = (c.engram_ngram.saturating_sub(1)) * c.engram_heads * c.engram_dim;
-        // per row, in the field order of `new`: h x a qr q kv o r iq mix_a mix_f pos tokp eng_in eng_kv logits hc_part hc_cnt attn samp
-        let row = c.hc * c.dim + c.dim + c.dim + c.q_lora + 2 * c.n_heads * c.head_dim + c.head_dim + c.o_groups * c.o_lora + (c.idx_heads * c.idx_dim).max(1) + 24 + 2 * 24 + 1 + 256 + eng_per.max(1) + (c.hc + 1) * c.dim + c.vocab + 25 * HC_SPLITS + 1 + c.n_layers * std::mem::size_of::<AttnDesc>() / 4 + SAMP_ROW_BYTES / 4;
+        // per row, in the field order of `new`: h x a qr q kv o r iq iw mix_a mix_f pos tokp eng_in eng_kv logits hc_part hc_cnt attn samp
+        let row = c.hc * c.dim + c.dim + c.dim + c.q_lora + 2 * c.n_heads * c.head_dim + c.head_dim + c.o_groups * c.o_lora + (c.idx_heads * c.idx_dim).max(1) + c.idx_heads + 24 + 2 * 24 + 1 + 256 + eng_per.max(1) + (c.hc + 1) * c.dim + c.vocab + 25 * HC_SPLITS + 1 + c.n_layers * std::mem::size_of::<AttnDesc>() / 4 + SAMP_ROW_BYTES / 4;
         rows * row * 4
     }
 
@@ -431,6 +455,7 @@ impl BatchScratch {
             o: fz(rows * c.n_heads * c.head_dim)?,
             r: fz(rows * c.o_groups * c.o_lora)?,
             iq: fz(rows * (c.idx_heads * c.idx_dim).max(1))?,
+            iw: fz(rows * c.idx_heads)?,
             mix_a: fz(rows * 24)?,
             mix_f: fz(2 * rows * 24)?,
             pos: fz(rows)?,
@@ -453,7 +478,7 @@ impl BatchScratch {
                 (if merge { Some(g.kernel("sparse_attn_merge_rf_batch12c")?) } else { None }, if desc { Some(g.kernel("kv_norm_rope_store_batch12c")?) } else { None })
             },
         };
-        let got: usize = [&s.h, &s.x, &s.a, &s.qr, &s.q, &s.kv, &s.o, &s.r, &s.iq, &s.mix_a, &s.mix_f, &s.pos, &s.tokp, &s.eng_in, &s.eng_kv, &s.logits, &s.hc_part, &s.hc_cnt, &s.attn, &s.samp].iter().map(|b| b.bytes).sum();
+        let got: usize = [&s.h, &s.x, &s.a, &s.qr, &s.q, &s.kv, &s.o, &s.r, &s.iq, &s.iw, &s.mix_a, &s.mix_f, &s.pos, &s.tokp, &s.eng_in, &s.eng_kv, &s.logits, &s.hc_part, &s.hc_cnt, &s.attn, &s.samp].iter().map(|b| b.bytes).sum();
         ensure!(got == Self::estimate_bytes(gm.m, rows), "BatchScratch::estimate_bytes ({}) is out of step with what new allocated ({got})", Self::estimate_bytes(gm.m, rows));
         Ok(s)
     }
@@ -999,6 +1024,15 @@ impl GpuModel<'_> {
             }
             let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
             let (descs, descs_dev) = scratch.attn_stage(li);
+            // Wave 16A `idx`: one `indexer_score_batch` for every stream of this indexer layer in place of a launch a stream
+            // (B = 1 and a layer whose score rows do not fit `attn_part` keep the per-stream launch). The streams' score rows
+            // share `attn_part` (a scratch the attention launches after this loop rewrite) at stride max_end: bisected per
+            // stream like the per-stream launch's [n] row.
+            let idx_max_end = if is_idx_src { active.iter().map(|&si| (slots[si].pos + 1) / ratio).max().unwrap_or(0) } else { 0 };
+            let bidx = batched && b > 1 && is_idx_src && crate::gpumodel::wave16a().idx && b <= IDX_PACK && idx_max_end.saturating_mul(b) <= self.attn_part.bytes / 4;
+            let mut idx_pk = [IdxDesc::default(); IDX_PACK];
+            let mut idx_slots = [0usize; IDX_PACK];
+            let mut idx_rows = 0usize;
             for (bi, &si) in active.iter().enumerate() {
                 let sl = &mut slots[si];
                 let t = sl.pos;
@@ -1045,6 +1079,16 @@ impl GpuModel<'_> {
                     if is_idx_src {
                         if compress_len == 0 {
                             sl.topk_k = 0;
+                        } else if bidx {
+                            // Wave 16A `idx`: this stream's pre-work now (idx_k row, idx_proj weights into its `iw` row, scale);
+                            // the indexer score of every stream runs in one launch and the topk after the loop
+                            let iq_i = scratch.iq.ptr + (bi * c.idx_heads * c.idx_dim * 4) as u64;
+                            let iw_i = scratch.iw.ptr + (bi * c.idx_heads * 4) as u64;
+                            let (kc, nvis, end) = self.indexer_pre_slot(li, sl, t, have_latent, x_i, iw_i, tokp_i)?;
+                            let score = self.attn_part.ptr + (bi * idx_max_end * 4) as u64;
+                            idx_pk[idx_rows] = IdxDesc { q: iq_i, k: kc, w: iw_i, score, n_vis: nvis, n: end as i32, pad: 0 };
+                            idx_slots[idx_rows] = si;
+                            idx_rows += 1;
                         } else {
                             self.indexer_for_slot(li, sl, t, have_latent, x_i, scratch.iq.ptr + (bi * c.idx_heads * c.idx_dim * 4) as u64, tokp_i)?;
                         }
@@ -1057,6 +1101,9 @@ impl GpuModel<'_> {
                         sl.layers[li].n_comp += 1;
                     }
                     n_comp_rows = sl.topk_k;
+                }
+                if bidx {
+                    continue; // Wave 16A `idx`: the stream's topk and attention descriptor follow the batched indexer after this loop
                 }
 
                 let l = &self.layers[li];
@@ -1088,6 +1135,40 @@ impl GpuModel<'_> {
                     0,
                     &[Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(l.sinks.ptr), Arg::P(o_i), Arg::I(nh as i32), Arg::I(hd as i32), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32)],
                 )?;
+            }
+            if bidx && idx_rows > 0 {
+                // Wave 16A `idx`: one indexer_score_batch for every stream of this layer, then each stream's topk on its score row
+                self.g.launch(
+                    self.k["indexer_score_batch"],
+                    ((idx_max_end as u32).div_ceil(8), idx_rows as u32, 1),
+                    256,
+                    0,
+                    &[Arg::Raw(idx_pk.as_ptr() as usize), Arg::I(c.idx_heads as i32), Arg::I(c.idx_dim as i32)],
+                )?;
+                for r in 0..idx_rows {
+                    let si = idx_slots[r];
+                    let dsc = idx_pk[r];
+                    self.indexer_topk_slot(li, &mut slots[si], dsc.score, dsc.n as usize)?;
+                }
+            }
+            if bidx {
+                // every stream's attention descriptor, now that its topk_k is known
+                for (bi, &si) in active.iter().enumerate() {
+                    let sl = &slots[si];
+                    let t = sl.pos;
+                    let n_comp_rows = sl.topk_k;
+                    let comp_ptr = if n_comp_rows > 0 { sl.layers[sl.comp_src].comp_cache.as_ref().unwrap().ptr } else { 0 };
+                    let rows_attn = w + n_comp_rows;
+                    let s16 = self.attn_splits(hd, rows_attn)?;
+                    let s = if wave14a().0 {
+                        let chunk_start = bi / crate::handoff::MAXT * crate::handoff::MAXT;
+                        let n_chunk = crate::handoff::MAXT.min(b - chunk_start);
+                        batch_attn_splits(rows_attn, s16, n_chunk, nh / 16, self.g.sms)
+                    } else {
+                        s16
+                    };
+                    descs[bi] = AttnDesc { win: sl.layers[li].window.ptr, comp: comp_ptr, comp_idx: sl.comp_idx.ptr, k: n_comp_rows as i32, s: s as i32, pos: t as i32, pad: 0 };
+                }
             }
             if batched {
                 let l = &self.layers[li];
@@ -1398,17 +1479,11 @@ impl GpuModel<'_> {
         self.g.launch(self.k["hc_finish_w"], ((b as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(out), Arg::P(fnw.1.ptr), Arg::P(fnw.2.ptr), Arg::F(c.hc_eps), Arg::I(c.sinkhorn_iters as i32), Arg::I(b as i32)])
     }
 
+    /// One stream's indexer query projection weights and (when `have_latent`) its new idx_cache row: the per-stream part
+    /// of `indexer_for_slot`, with the idx_proj output written to `iw_i` (the per-stream launch writes `self.iw`; Wave
+    /// 16A `idx` batches the scores of every stream and gives each its own `scratch.iw` row). Returns `(k, n_vis, end)`.
     #[allow(clippy::too_many_arguments)]
-    fn indexer_for_slot(
-        &self,
-        li: usize,
-        sl: &mut KvSlot,
-        t: usize,
-        have_latent: bool,
-        x_i: u64,
-        iq_i: u64,
-        tokp_i: u64,
-    ) -> Result<()> {
+    fn indexer_pre_slot(&self, li: usize, sl: &mut KvSlot, t: usize, have_latent: bool, x_i: u64, iw_i: u64, tokp_i: u64) -> Result<(u64, u64, usize)> {
         let m = self.m;
         let c = &m.cfg;
         let ratio = m.layers[li].ratio;
@@ -1426,21 +1501,20 @@ impl GpuModel<'_> {
             }
             sl.idxk_src = li;
         }
-        // this stream's queries (projected, roped and rounded for all streams by the layer loop): iq_i
-        self.gemv(l.idx_proj.as_ref().unwrap(), x_i, self.iw.ptr)?;
+        self.gemv(l.idx_proj.as_ref().unwrap(), x_i, iw_i)?;
         let wscale = (id as f32).powf(-0.5) * (nh as f32).powf(-0.5);
-        self.g.launch(self.k["scale_bf16"], (1, 1, 1), 32, 0, &[Arg::P(self.iw.ptr), Arg::I(nh as i32), Arg::F(wscale)])?;
+        self.g.launch(self.k["scale_bf16"], (1, 1, 1), 32, 0, &[Arg::P(iw_i), Arg::I(nh as i32), Arg::F(wscale)])?;
         let end = (t + 1) / ratio;
         let nvis = tokp_i + 4 * (c.window + if ratio == 1 { 0 } else { 1 }) as u64;
         let kc = sl.layers[sl.idxk_src].idx_cache.as_ref().unwrap().ptr;
-        self.g.launch(
-            self.k["indexer_score"],
-            ((end as u32).div_ceil(8), 1, 1),
-            256,
-            0,
-            &[Arg::P(iq_i), Arg::P(kc), Arg::P(self.iw.ptr), Arg::P(self.score.ptr), Arg::P(nvis), Arg::I(end as i32), Arg::I(nh as i32), Arg::I(id as i32)],
-        )?;
-        let rows = crate::topk::Rows { scores: self.score.ptr, lds: end, rows: 1, ns: 0, n_max: end };
+        Ok((kc, nvis, end))
+    }
+
+    /// One stream's topk over its `end` indexer scores at `score_ptr` (the second half of `indexer_for_slot`): the
+    /// candidate-block mask on the candidate layer, the top-k `comp_idx` and `topk_k`.
+    fn indexer_topk_slot(&self, li: usize, sl: &mut KvSlot, score_ptr: u64, end: usize) -> Result<()> {
+        let c = &self.m.cfg;
+        let rows = crate::topk::Rows { scores: score_ptr, lds: end, rows: 1, ns: 0, n_max: end };
         if li == c.cand_layer {
             self.topk.blocks(&self.g, &rows, c.cand_block, c.cand_blocks, sl.keep.ptr, end.div_ceil(c.cand_block), self.topk_scratch.ptr)?;
         }
@@ -1448,6 +1522,30 @@ impl GpuModel<'_> {
         self.topk.topk(&self.g, &rows, c.idx_topk, mask, end.div_ceil(c.cand_block), c.cand_block, sl.comp_idx.ptr, c.idx_topk, self.topk_scratch.ptr)?;
         sl.topk_k = c.idx_topk.min(end);
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn indexer_for_slot(
+        &self,
+        li: usize,
+        sl: &mut KvSlot,
+        t: usize,
+        have_latent: bool,
+        x_i: u64,
+        iq_i: u64,
+        tokp_i: u64,
+    ) -> Result<()> {
+        let (id, nh) = (self.m.cfg.idx_dim, self.m.cfg.idx_heads);
+        let (kc, nvis, end) = self.indexer_pre_slot(li, sl, t, have_latent, x_i, self.iw.ptr, tokp_i)?;
+        // this stream's queries (projected, roped and rounded for all streams by the layer loop): iq_i
+        self.g.launch(
+            self.k["indexer_score"],
+            ((end as u32).div_ceil(8), 1, 1),
+            256,
+            0,
+            &[Arg::P(iq_i), Arg::P(kc), Arg::P(self.iw.ptr), Arg::P(self.score.ptr), Arg::P(nvis), Arg::I(end as i32), Arg::I(nh as i32), Arg::I(id as i32)],
+        )?;
+        self.indexer_topk_slot(li, sl, self.score.ptr, end)
     }
 }
 
