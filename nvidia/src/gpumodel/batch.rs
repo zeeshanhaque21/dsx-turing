@@ -35,7 +35,13 @@
 //! 32-row split partition (`batch_attn_splits`) in place of the single-token path's 16-row one: the split boundaries
 //! and with them the last bits of the online-softmax sums and the merge differ (before the fake-FP8 round ~1e-7
 //! relative), so those rows are not bit-identical to `step` or to a smaller batch; `DSX_WAVE14A=0` restores the
-//! 16-row partition, and `DSX_ATTN_TILE16=0` runs both paths on 32-row splits.
+//! 16-row partition, and `DSX_ATTN_TILE16=0` runs both paths on 32-row splits. With `DSX_WAVE16B` on (default
+//! `WAVE16B_WIN`), the batched attention stores each split's numerator normalized by the split's l as half (`part16`: the
+//! same sums before the 16-bit rounding, nrms ~2e-4 of the partial numerators and of the merged a / L; the fake-FP8
+//! epilogue's coarse rounding then moves a few output values by one e4m3 step), and takes the 32-row split partition from
+//! one wave of the tile kernel (`split32`, 3 blocks per SM in place of Wave 14A's two): the 152-token prompt's rows
+//! 221..329 halve their splits. Neither is bit-identical to `step` or to a smaller batch; `DSX_WAVE16B=0` restores the
+//! d8e921f kernels and partition.
 
 use anyhow::{Result, anyhow, ensure};
 
@@ -185,6 +191,18 @@ pub struct BatchScratch {
     eng_host: HostBuf,
     /// the Wave 12C kernels `DSX_WAVE12C` asks for: (`sparse_attn_merge_rf_batch12c`, `kv_norm_rope_store_batch12c`)
     k12c: (Option<Kernel>, Option<Kernel>),
+    /// the Wave 16B kernels `DSX_WAVE16B` asks for: the 16-bit split-partial tile and merge, and the spill-free tile
+    k16b: Wave16bKernels,
+}
+
+/// Wave 16B kernels (`DSX_WAVE16B`), each present only when its word asked for it: `tile16` + `merge16` (16-bit split
+/// partials) and `tile_ns` / `tile16_ns` (the spill-free pass loop, with the float or the 16-bit partials).
+#[derive(Clone, Copy, Default)]
+struct Wave16bKernels {
+    tile16: Option<Kernel>,
+    merge16: Option<Kernel>,
+    tile_ns: Option<Kernel>,
+    tile16_ns: Option<Kernel>,
 }
 
 /// DSX_BATCH_PROF=1: one line per batched decode step (wall time, CPU worker busy / wait, picks, expert reads)
@@ -246,14 +264,72 @@ fn hc_part_fin14a_for(batch: usize, kernel_on: bool) -> bool {
 /// holds two waves of the tile kernel's 3 blocks per SM, else `s16`. `s16 <= s32` (already 32-row splits, or a shape `attn_splits` gives 32-row
 /// tiles) keeps `s16`, so only the 16-row partitions change.
 fn batch_attn_splits(rows: usize, s16: usize, chunk_streams: usize, head_blocks: usize, sms: usize) -> usize {
+    batch_attn_splits_gate(rows, s16, chunk_streams, head_blocks, 2 * 3 * sms.max(1))
+}
+
+/// `batch_attn_splits` with the tile-grid block threshold explicit (`gate`): the 32-row partition `ceil(rows / 32)` when
+/// the chunk's tile grid (`chunk_streams` x `head_blocks` 16-head blocks x `s32` splits) reaches `gate` blocks, a partition
+/// that is already 32-row (`s16 <= s32`) unchanged. Wave 14A passes two waves of 3 blocks per SM (`408`); Wave 16B's
+/// `split32` passes one (`3 * sms`, 204), or whatever `DSX_WAVE16B_SPLIT_GATE` says.
+fn batch_attn_splits_gate(rows: usize, s16: usize, chunk_streams: usize, head_blocks: usize, gate: usize) -> usize {
     let s32 = rows.div_ceil(32).max(1);
     if s16 <= s32 {
         s16
-    } else if chunk_streams * head_blocks * s32 >= 2 * 3 * sms.max(1) {
+    } else if chunk_streams * head_blocks * s32 >= gate {
         s32
     } else {
         s16
     }
+}
+
+/// DSX_WAVE16B (read once; default `1` = the winning subset, [`WAVE16B_WIN`]): the Wave 16B changes of the batched
+/// attention, as (part16, split32, spill). Words (comma or `+` separated): `0` none (the d8e921f baseline, the A/B switch);
+/// `part16`, `split32`, `spill` one each; `1` or `all` the winning subset.
+/// * `part16`: the tile writes each split's numerator normalized by that split's l as half (`sparse_attn_tile75_batch16`:
+///   a row is hd halfs of acc / l then m, l as f32, hd * 2 + 8 bytes in place of (hd + 2) * 4), and
+///   `sparse_attn_merge_rf_batch12c16` reads it back as half2 and multiplies by l_z * f_z, the same sum before the 16-bit
+///   rounding of acc / l. Halves the attention's partial round trip through DRAM (724.5 MB written + 724.5 MB read a step
+///   at B = 8, 16-row splits on the 152-token prompt).
+/// * `split32`: `batch_attn_splits_gate` takes the 32-row partition from one wave of the tile kernel's 3 blocks per SM
+///   (`wave16b_split_gate`: 3 * sms, 204) in place of Wave 14A's two waves (408): a 152-token B = 8 prompt (rows 221..329)
+///   runs half the splits and writes and reads half the partials. `DSX_WAVE16B_SPLIT_GATE=N` overrides the gate for
+///   screening (`0` = always 32-row when finer splits exist).
+/// * `spill`: `sparse_attn_tile75_batch_ns` (and `sparse_attn_tile75_batch16_ns`) restructure the pass loop so ptxas needs no
+///   stack slot (0 B spill in place of 8 B, same 80 registers and 3 blocks / SM), same arithmetic and same partials.
+fn wave16b() -> (bool, bool, bool) {
+    static ON: std::sync::OnceLock<(bool, bool, bool)> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| wave16b_parse(std::env::var("DSX_WAVE16B").ok().as_deref()))
+}
+
+/// The subset `DSX_WAVE16B=1` (and unset) selects: set from the in-situ screen of the words (`logs/wave16b-hw/RESULTS.md`):
+/// each word won on its own (tile + merge ms/step at B = 8 static same-routing, 40 layers: baseline 4.173 + 1.877 =
+/// 6.050, part16 3.255 + 1.016 = 4.271, split32 3.438 + 1.033 = 4.471, spill 3.945 + 1.884 = 5.829; all three together
+/// 3.024 + 0.490 = 3.514).
+const WAVE16B_WIN: (bool, bool, bool) = (true, true, true);
+
+/// `DSX_WAVE16B` words to (part16, split32, spill).
+fn wave16b_parse(v: Option<&str>) -> (bool, bool, bool) {
+    let Some(s) = v else { return WAVE16B_WIN };
+    let mut w = (false, false, false);
+    for word in s.split(|c| c == ',' || c == '+').map(str::trim).filter(|x| !x.is_empty()) {
+        match word {
+            "0" => return (false, false, false),
+            "1" | "all" => w = (w.0 || WAVE16B_WIN.0, w.1 || WAVE16B_WIN.1, w.2 || WAVE16B_WIN.2),
+            "part16" => w.0 = true,
+            "split32" => w.1 = true,
+            "spill" => w.2 = true,
+            _ => {}
+        }
+    }
+    w
+}
+
+/// `split32`'s block gate for the 32-row split partition: one wave of the tile kernel's 3 blocks per SM (`3 * sms`, 204 at
+/// 68 SMs). `DSX_WAVE16B_SPLIT_GATE=N` overrides it for screening (e.g. `0`: always 32-row when finer splits exist).
+fn wave16b_split_gate(sms: usize) -> usize {
+    static G: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let o = *G.get_or_init(|| std::env::var("DSX_WAVE16B_SPLIT_GATE").ok().and_then(|v| v.trim().parse::<usize>().ok()));
+    o.unwrap_or(3 * sms.max(1))
 }
 
 /// DSX_WAVE12C (read once; default `1`) picks the Wave 12C kernels of the batched attention, as (merge, descriptors): `1` both, `0` neither (the A/B baseline: the
@@ -476,6 +552,21 @@ impl BatchScratch {
             k12c: {
                 let (merge, desc) = wave12c();
                 (if merge { Some(g.kernel("sparse_attn_merge_rf_batch12c")?) } else { None }, if desc { Some(g.kernel("kv_norm_rope_store_batch12c")?) } else { None })
+            },
+            k16b: {
+                let (p16, _, spill) = wave16b();
+                let kk = Wave16bKernels {
+                    tile16: if p16 { Some(g.kernel("sparse_attn_tile75_batch16")?) } else { None },
+                    merge16: if p16 { Some(g.kernel("sparse_attn_merge_rf_batch12c16")?) } else { None },
+                    tile_ns: if spill { Some(g.kernel("sparse_attn_tile75_batch_ns")?) } else { None },
+                    tile16_ns: if p16 && spill { Some(g.kernel("sparse_attn_tile75_batch16_ns")?) } else { None },
+                };
+                // 3 blocks of 17.8 KB static smem per SM need the 64 KB carve-out, as for `sparse_attn_tile75_batch`
+                g.bind();
+                for k in [kk.tile16, kk.tile16_ns, kk.tile_ns].into_iter().flatten() {
+                    let _ = g.set_smem_carveout(k, 100);
+                }
+                kk
             },
         };
         let got: usize = [&s.h, &s.x, &s.a, &s.qr, &s.q, &s.kv, &s.o, &s.r, &s.iq, &s.iw, &s.mix_a, &s.mix_f, &s.pos, &s.tokp, &s.eng_in, &s.eng_kv, &s.logits, &s.hc_part, &s.hc_cnt, &s.attn, &s.samp].iter().map(|b| b.bytes).sum();
@@ -1113,7 +1204,11 @@ impl GpuModel<'_> {
                 let s = if batched && wave14a().0 {
                     let chunk_start = bi / crate::handoff::MAXT * crate::handoff::MAXT;
                     let n_chunk = crate::handoff::MAXT.min(b - chunk_start);
-                    batch_attn_splits(rows_attn, s16, n_chunk, nh / 16, self.g.sms)
+                    if wave16b().1 {
+                        batch_attn_splits_gate(rows_attn, s16, n_chunk, nh / 16, wave16b_split_gate(self.g.sms))
+                    } else {
+                        batch_attn_splits(rows_attn, s16, n_chunk, nh / 16, self.g.sms)
+                    }
                 } else {
                     s16
                 };
@@ -1208,19 +1303,26 @@ impl GpuModel<'_> {
                 // `attn_part` (the 8 `ATTN_SPLITS_MAIN`-split slots it has always had), so the buffer, and with it the
                 // experts' placement, is the same as without batching. Each stream runs its own split count (`attn_splits`),
                 // so a stream's output is the single-stream launch's.
-                let part_ld = ATTN_SPLITS_MAIN * nh * (hd + 2);
+                // Wave 16B picks the tile and merge kernels of the chunk: part16 runs the 16-bit partial layout (part_ld
+                // in bytes, a row of hd halfs of acc / l then m, l) with the 12c16 merge; spill swaps in the spill-free
+                // tile of the same layout. Without them the d8e921f kernels (part_ld in floats).
+                let (tile_k, merge_k, part16) = match (scratch.k16b.tile16, scratch.k16b.merge16) {
+                    (Some(t16), Some(m16)) => (scratch.k16b.tile16_ns.unwrap_or(t16), m16, true),
+                    _ => (scratch.k16b.tile_ns.unwrap_or(self.k["sparse_attn_tile75_batch"]), scratch.k12c.0.unwrap_or(self.k["sparse_attn_merge_rf_batch"]), false),
+                };
+                let part_ld = if part16 { ATTN_SPLITS_MAIN * nh * (hd * 2 + 8) } else { ATTN_SPLITS_MAIN * nh * (hd + 2) };
                 for (c0, n) in crate::handoff::token_tiles(b) {
                     let dc = descs_dev + (c0 * std::mem::size_of::<AttnDesc>()) as u64;
                     let s_max = descs[c0..c0 + n].iter().map(|d| d.s).max().unwrap_or(1).max(1) as u32;
                     self.g.launch(
-                        self.k["sparse_attn_tile75_batch"],
+                        tile_k,
                         (n as u32, (nh / 16) as u32, s_max),
                         256,
                         0,
                         &[Arg::P(scratch.q.ptr + (c0 * nh * hd * 4) as u64), Arg::P(scratch.tokp.ptr + (c0 * 256 * 4) as u64), Arg::I(256), Arg::I(w as i32), Arg::P(self.attn_part.ptr), Arg::I(part_ld as i32), Arg::P(dc), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale)],
                     )?;
                     self.g.launch(
-                        scratch.k12c.0.unwrap_or(self.k["sparse_attn_merge_rf_batch"]),
+                        merge_k,
                         (n as u32, nh as u32, 1),
                         (hd / 2) as u32,
                         0,
@@ -1600,5 +1702,39 @@ mod tests {
         assert_eq!((25 + 8 - 1) / 8, 4);
         assert!(4 * 8 >= 25);
         assert!(3 * 8 < 25);
+    }
+
+    /// `DSX_WAVE16B` words: `0` none, `part16` / `split32` / `spill` one each, `1` and unset the winning subset.
+    #[test]
+    fn wave16b_parse_words() {
+        assert_eq!(wave16b_parse(None), WAVE16B_WIN);
+        assert_eq!(wave16b_parse(Some("1")), WAVE16B_WIN);
+        assert_eq!(wave16b_parse(Some("all")), WAVE16B_WIN);
+        assert_eq!(wave16b_parse(Some("0")), (false, false, false));
+        assert_eq!(wave16b_parse(Some("part16")), (true, false, false));
+        assert_eq!(wave16b_parse(Some("split32")), (false, true, false));
+        assert_eq!(wave16b_parse(Some("spill")), (false, false, true));
+        assert_eq!(wave16b_parse(Some("part16+spill")), (true, false, true));
+        assert_eq!(wave16b_parse(Some("part16,split32,spill")), (true, true, true));
+        assert_eq!(wave16b_parse(Some(" split32 , spill ")), (false, true, true));
+    }
+
+    /// `split32`'s one-wave gate (204 at 68 SMs) takes the 32-row partition where Wave 14A's two-wave gate (408) keeps
+    /// 16-row; a `0` gate always takes it when finer splits exist. The 152-token B = 8 shapes: rows 224 (s16 14, s32 7),
+    /// rows 320 (s16 20, s32 10), rows 128 (s16 8, s32 4), rows 640 (s16 40, s32 20).
+    #[test]
+    fn batch_attn_splits_gate_one_wave_threshold() {
+        let sms = 68;
+        assert_eq!(wave16b_split_gate(sms), 3 * sms);
+        assert_eq!(batch_attn_splits_gate(224, 14, 8, 4, 3 * sms), 7); // 8 x 4 x 7 = 224 >= 204
+        assert_eq!(batch_attn_splits(224, 14, 8, 4, sms), 14); // 224 < 408 -> Wave 14A keeps 16-row
+        assert_eq!(batch_attn_splits_gate(320, 20, 8, 4, 3 * sms), 10); // 8 x 4 x 10 = 320 >= 204
+        assert_eq!(batch_attn_splits(320, 20, 8, 4, sms), 20);
+        assert_eq!(batch_attn_splits_gate(128, 8, 8, 4, 3 * sms), 8); // 8 x 4 x 4 = 128 < 204 -> stays 16-row
+        assert_eq!(batch_attn_splits_gate(128, 8, 8, 4, 0), 4); // gate 0: 32-row anyway
+        assert_eq!(batch_attn_splits_gate(640, 40, 8, 4, 3 * sms), 20); // 8 x 4 x 20 = 640 >= 204 (as Wave 14A)
+        assert_eq!(batch_attn_splits_gate(640, 40, 4, 4, 3 * sms), 20); // B = 4: 4 x 4 x 20 = 320 >= 204
+        assert_eq!(batch_attn_splits(640, 40, 4, 4, sms), 40); // Wave 14A B = 4: 320 < 408
+        assert_eq!(batch_attn_splits_gate(640, 20, 8, 4, 3 * sms), 20); // already 32-row: unchanged
     }
 }
