@@ -1049,6 +1049,53 @@ extern "C" __global__ void indexer_score(const float *q, const __nv_bfloat16 *k,
   if (lane == 0) sc[s] = tot;
 }
 
+// ---------------------------------------------------------------- indexer score, batched across a step's streams (Wave 16A `idx`)
+
+// One stream's indexer_score inputs and outputs (the per-stream launch's arguments, 48 bytes). Mirrored by `IdxDesc` in
+// gpumodel/batch.rs (same layout).
+struct IdxDesc {
+  const float *q;             // [IH][ID] f32 (fake-fp4 queries of this stream)
+  const __nv_bfloat16 *k;     // [n][ID] bf16 (this stream's idx_cache rows)
+  const float *w;             // [IH] f32 (scaled + bf16-rounded idx_proj weights of this stream)
+  float *score;               // [n] f32 out
+  const int *n_vis;           // n_vis[0]: rows visible to this stream's token
+  int n;                      // positions (end) of this stream
+  int pad;
+};
+static_assert(sizeof(IdxDesc) == 48, "IdxDesc is mirrored in gpumodel/batch.rs");
+
+#define IDX_BATCH_PACK 32  // MAX_BATCH (handoff.rs): the descriptors of up to 32 streams
+// The descriptors of a batched launch's streams as a kernel argument (1536 bytes; the parameter limit is 4 KB on sm_75 and
+// 32 KB on Volta and later with CUDA 12.1+). Mirrored by [IdxDesc; IDX_PACK] in gpumodel/batch.rs.
+struct IdxPack {
+  IdxDesc d[IDX_BATCH_PACK];
+};
+static_assert(sizeof(IdxPack) == 1536, "IdxPack is mirrored by [IdxDesc; IDX_PACK] in gpumodel/batch.rs (Arg::Raw passes the host array's bytes)");
+
+// indexer_score of every stream of a step in one launch: block (x, y) scores positions s = 8x .. 8x+7 of stream y. Same
+// warp-per-position body and bit order as indexer_score (whose grid y is always 0: stream y's q, k, w and score are its
+// own pointers), positions past the stream's end exit immediately. Grid (ceil(max_end / 8), streams, 1), block 256.
+extern "C" __global__ void indexer_score_batch(IdxPack pk, int IH, int ID) {
+  const IdxDesc d = pk.d[blockIdx.y];
+  const int s = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  if (s >= d.n) return;
+  if (s >= d.n_vis[0]) {
+    if (lane == 0) d.score[s] = -INFINITY;
+    return;
+  }
+  const __nv_bfloat16 *kr = d.k + (size_t)s * ID + lane * 4;
+  float kv[4];
+  for (int j = 0; j < 4; j++) kv[j] = __bfloat162float(kr[j]);
+  float tot = 0.f;
+  for (int h = 0; h < IH; h++) {
+    const float *qh = d.q + (size_t)h * ID + lane * 4;
+    float dq = qh[0] * kv[0] + qh[1] * kv[1] + qh[2] * kv[2] + qh[3] * kv[3];
+    dq = warp_sum(dq);
+    tot += fmaxf(dq, 0.f) * d.w[h];
+  }
+  if (lane == 0) d.score[s] = tot;
+}
+
 // ---------------------------------------------------------------- compressor (ratio 2 pooling)
 // kv_state/score_state: [ratio][hd] f32; writes pooled latent (bf16-rounded) into out. grid 1, block 512
 extern "C" __global__ void compress_pool(const float *kv_state, const float *score_state, float *out, int ratio, int hd) {

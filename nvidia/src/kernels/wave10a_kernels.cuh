@@ -277,3 +277,63 @@ extern "C" __global__ void combine_post_rows(float *a, const float *out0, const 
   a[g] = av;
   hc_post_elem(hr, i, dim, mixes + r * 24, av);
 }
+
+// Wave 16A `comb`: combine_post_rows with four consecutive elements a thread (float4): coalesced 16-byte loads of every
+// array, the CPU/aux exchange slots in mapped host memory (XCH_Y_CPU, cpu2_off, cpu3_off, XCH_Y_AUX, inj_off) included
+// through `ld.volatile.global.v4.f32` (the scalar kernel's LDG.E.STRONG.SYS visibility, four words a load). Same
+// per-element expressions in the same order as combine_post_rows, so the same bits. dim % 4 == 0 and every array
+// 16-byte aligned: the host checks and runs combine_post_rows otherwise. Grid (ceil(dim / 4 / blockDim.x), T), block 256.
+__device__ __forceinline__ float4 ldv4_f32(const uint8_t *p) {
+  float4 v;
+  asm volatile("ld.volatile.global.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p) : "memory");
+  return v;
+}
+extern "C" __global__ void combine_post_rows16a(float *a, const float *out0, const uint8_t *xch, int dim, int cpu_mask, int n_aux, int cpu2_off, int cpu3_off,
+                                                float *h, int inj_off, const float *post_prev, const float *mixes) {
+  const int i4 = blockIdx.x * blockDim.x + threadIdx.x, n4 = dim >> 2;
+  if (i4 >= n4) return;
+  const int i = i4 << 2;
+  const size_t r = blockIdx.y, g = r * dim + i;
+  const float4 va = *(const float4 *)(a + g), vo = *(const float4 *)(out0 + g);
+  float vx = va.x + vo.x, vy = va.y + vo.y, vz = va.z + vo.z, vw = va.w + vo.w;
+  if (cpu_mask & 1) {
+    const float4 y = ldv4_f32(xch + XCH_Y_CPU(dim) + g * 4);
+    vx += y.x; vy += y.y; vz += y.z; vw += y.w;
+  }
+  if (cpu_mask & 2) {
+    const float4 y = ldv4_f32(xch + (size_t)cpu2_off + g * 4);
+    vx += y.x; vy += y.y; vz += y.z; vw += y.w;
+  }
+  if (cpu_mask & 4) {
+    const float4 y = ldv4_f32(xch + (size_t)cpu3_off + g * 4);
+    vx += y.x; vy += y.y; vz += y.z; vw += y.w;
+  }
+  for (int j = 0; j < n_aux; j++) {
+    const float4 y = ldv4_f32(xch + XCH_Y_AUX(j, dim) + g * 4);
+    vx += y.x; vy += y.y; vz += y.z; vw += y.w;
+  }
+  float *hr = h + r * 4 * dim;
+  float4 r0 = *(const float4 *)(hr + i), r1 = *(const float4 *)(hr + dim + i), r2 = *(const float4 *)(hr + 2 * dim + i), r3 = *(const float4 *)(hr + 3 * dim + i);
+  if (inj_off >= 0) {
+    const float4 y = *(const float4 *)(xch + (size_t)inj_off + g * 4);
+    const float *pr = post_prev + r * 24;
+    r0.x = bf16r(r0.x + pr[0] * y.x); r0.y = bf16r(r0.y + pr[0] * y.y); r0.z = bf16r(r0.z + pr[0] * y.z); r0.w = bf16r(r0.w + pr[0] * y.w);
+    r1.x = bf16r(r1.x + pr[1] * y.x); r1.y = bf16r(r1.y + pr[1] * y.y); r1.z = bf16r(r1.z + pr[1] * y.z); r1.w = bf16r(r1.w + pr[1] * y.w);
+    r2.x = bf16r(r2.x + pr[2] * y.x); r2.y = bf16r(r2.y + pr[2] * y.y); r2.z = bf16r(r2.z + pr[2] * y.z); r2.w = bf16r(r2.w + pr[2] * y.w);
+    r3.x = bf16r(r3.x + pr[3] * y.x); r3.y = bf16r(r3.y + pr[3] * y.y); r3.z = bf16r(r3.z + pr[3] * y.z); r3.w = bf16r(r3.w + pr[3] * y.w);
+  }
+  const float ax = bf16r(vx), ay = bf16r(vy), az = bf16r(vz), aw = bf16r(vw);
+  *(float4 *)(a + g) = make_float4(ax, ay, az, aw);
+  // the closing hc_post: hc_post_elem's expression for each of the four elements
+  const float *m = mixes + r * 24;
+#pragma unroll
+  for (int k = 0; k < 4; k++) {
+    const float m4 = m[4 + k], m8 = m[8 + k], m12 = m[12 + k], m16 = m[16 + k], m20 = m[20 + k];
+    float4 o;
+    o.x = bf16r(m4 * ax + m8 * r0.x + m12 * r1.x + m16 * r2.x + m20 * r3.x);
+    o.y = bf16r(m4 * ay + m8 * r0.y + m12 * r1.y + m16 * r2.y + m20 * r3.y);
+    o.z = bf16r(m4 * az + m8 * r0.z + m12 * r1.z + m16 * r2.z + m20 * r3.z);
+    o.w = bf16r(m4 * aw + m8 * r0.w + m12 * r1.w + m16 * r2.w + m20 * r3.w);
+    *(float4 *)(hr + k * dim + i) = o;
+  }
+}

@@ -523,7 +523,7 @@ pub struct Placement {
 
 pub const KERNELS: &[&str] = &[
     "gemv_q8_0", "gemv_f16", "gemv_f32", "rmsnorm", "round_bf16", "rope", "fake_fp8", "fake_fp4", "hc_mixes", "hc_pre",
-    "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "indexer_score", "compress_pool", "router_topk", "swiglu", "add_inplace",
+    "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "indexer_score", "indexer_score_batch", "compress_pool", "router_topk", "swiglu", "add_inplace",
     "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_fp8b32_o", "gemv_fp4", "dsp_argmax_add", "gemv_fp4_sel", "dsp_moe_sum", "dsp_gather_bf16", "dsp_count", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "dequant_f16", "dequant_f16_iq8", "dequant_t16_f16", "t16_pre", "t16_post", "to_f16", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "hc_dots", "hc_dots_t", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "dequant_q6p_f16", "gemv_q5p", "dequant_q5p_f16", "gemv_q6g4", "gemv_q6g8", "gemv_q6s8", "gemv_q5p4",
     "fwht_rows_f16", "hc_reduce_finish", "kv_norm_rope_store", "add_noise_rows", "hc_add_post", "hc_pre_norm", "router_publish", "gemv_q8r1", "gemv_bf16_sk1", "gemv_f16_sk1", "gemv_q8r_sk1", "combine_post", "gemv_q8g_bf", "gemv_q8r_gu", "sparse_attn_merge_rf", "gemv_q8r1_rope", "gemv_q8r1_post", "vit_rmsnorm", "vit_bias_add", "vit_rope_split", "vit_softmax", "vit_heads_merge", "vit_swiglu", "vit_unfold3", "vit_gelu_bias", "vit_to_bf16",
     "lora_down", "lora_up", "loop_entry_z", "loop_entry_out", "loop_cd",
@@ -537,7 +537,7 @@ pub const KERNELS: &[&str] = &[
     "q6k_gemm_hmma75_m8_r16_pair_k512", "q6k_gemm_hmma75_m8_r32_k512t", "q6k_gemm_hmma75_m8_r16_k512t",
     "kv_norm_rope_store_batch", "sparse_attn_tile75_batch", "sparse_attn_merge_rf_batch", "hc_pre_norm_rows",
     "sample_f32_batch",
-    "hc_part_fin", "hc_part_fin14a", "hc_pre_norm_act_rows", "rms_act_f16", "round_act_f16", "swiglu_act_f16", "combine_post_rows",
+    "hc_part_fin", "hc_part_fin14a", "hc_pre_norm_act_rows", "rms_act_f16", "round_act_f16", "swiglu_act_f16", "combine_post_rows", "combine_post_rows16a",
 ];
 
 /// DSX_WAVE10_FUSE=0 (read once): the batched step's launches of Wave 10A stay apart, as before: hc_part + hc_reduce + hc_finish_w, the f16 conversion of an
@@ -598,6 +598,73 @@ fn wave15a_parse(v: Option<&str>) -> Wave15a {
         }
     }
 }
+
+/// DSX_WAVE16A (read once; default `1` = the measured winning subset, below): the Wave 16A bandwidth changes of the
+/// batched decode step, as named words (comma separated): `0` none (the d8e921f baseline); `1`/`all` (unset) the
+/// default below; `idx` and `comb` one each:
+/// * `idx`: `indexer_score_batch` (dsx.cu) runs the indexer scores of all streams of an indexer layer in one launch
+///   (grid (ceil(max_end / 8), streams), the per-stream descriptors passed by value, 0 HtoD copies), in place of one
+///   `indexer_score` launch a stream. B = 1, a layer without indexer rows and a step whose score rows do not fit the
+///   shared scratch (`attn_part`) keep the per-stream launch. Same arithmetic, bit-identical.
+/// * `comb`: `combine_post_rows16a` (wave10a_kernels.cuh), combine_post_rows with four elements a thread, float4 loads
+///   of every array and `ld.volatile.global.v4.f32` of the mapped-host exchange slots. dim % 4 == 0 and 16-byte aligned
+///   arrays only (combine_post_rows runs otherwise). Same arithmetic, bit-identical.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Wave16a {
+    pub idx: bool,
+    pub comb: bool,
+}
+
+/// the measured winning subset of `DSX_WAVE16A=1`: `idx` (`indexer_score` 64 launches, 0.694 ms of GPU0 time a step at
+/// B = 8 -> `indexer_score_batch` 8 launches, 0.148 ms). `comb` (`combine_post_rows16a`) was neutral in situ
+/// (1.804 -> 1.776 ms/step) and stays an opt-in word.
+pub(crate) const WAVE16A_DEFAULT: Wave16a = Wave16a { idx: true, comb: false };
+
+pub(crate) fn wave16a() -> Wave16a {
+    static ON: std::sync::OnceLock<Wave16a> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| wave16a_parse(std::env::var("DSX_WAVE16A").ok().as_deref()))
+}
+
+/// `DSX_WAVE16A` word to its switches: `0` none, unset or `1`/`all` = the defaults, else the listed words (`idx`, `comb`).
+fn wave16a_parse(v: Option<&str>) -> Wave16a {
+    match v {
+        None => WAVE16A_DEFAULT,
+        Some(w) if matches!(w.trim(), "0" | "off" | "false") => Wave16a::default(),
+        Some(w) if matches!(w.trim(), "1" | "all" | "on" | "true") => WAVE16A_DEFAULT,
+        Some(w) => {
+            let mut r = Wave16a::default();
+            for part in w.split(',') {
+                match part.trim() {
+                    "1" | "all" | "on" | "true" => return WAVE16A_DEFAULT,
+                    "idx" => r.idx = true,
+                    "comb" => r.comb = true,
+                    _ => {}
+                }
+            }
+            r
+        }
+    }
+}
+
+/// `combine_post_rows16a` loads 16-byte `float4`s from every array and every exchange slot: `dim % 4 == 0` and all
+/// 16-byte aligned. Otherwise (or without the `comb` word) `combine_post_rows` runs.
+pub fn combine_post_rows16a_fits(dim: usize, a: u64, out0: u64, xch: u64, h: u64, n_aux: usize, c2: usize, c3: usize, inj_off: i32) -> bool {
+    let al = |p: u64| p % 16 == 0;
+    if dim % 4 != 0 || !al(a) || !al(out0) || !al(h) || !al(xch) {
+        return false;
+    }
+    let mut ok = al(xch + crate::handoff::y_cpu_off(dim) as u64) && al(xch + c2 as u64) && al(xch + c3 as u64);
+    for j in 0..n_aux {
+        ok &= al(xch + crate::handoff::aux_y(j, dim) as u64);
+    }
+    if inj_off >= 0 {
+        ok &= al(xch + inj_off as u64);
+    }
+    ok
+}
+
+/// threads a block of `combine_post_rows16a` runs (4 elements a thread: ceil(dim / 4 / 64) blocks a row)
+const COMBINE16A_BLOCK: u32 = 64;
 
 /// DSX_WAVE15B (read once; default `1` = the verified winners, below): the startup expert-placement balance across the GPU
 /// stores and the batched step's Engram row gather. Same weights, same kernels, same bits: only which GPU a resident
@@ -2097,13 +2164,14 @@ impl<'m> GpuModel<'m> {
             self.post_ffn_done = self.fuse4;
         } else if let (true, Some(r)) = (fuse_rows, rows) {
             // a batched step: combine_experts, the deferred experts' injection and the layer's closing hc_post in one launch (DSX_WAVE10_FUSE)
-            self.g.launch(
-                self.k["combine_post_rows"],
-                ((d as u32).div_ceil(256), t as u32, 1),
-                256,
-                0,
-                &[Arg::P(a), Arg::P(self.out0.ptr), Arg::P(d0), Arg::I(d as i32), Arg::I(cpu_mask), Arg::I(self.aux.len() as i32), Arg::I(crate::handoff::y_cpu2(d) as i32), Arg::I(crate::handoff::y_cpu3(d) as i32), Arg::P(r.h), Arg::I(inj_off), Arg::P(r.prev_mix + 16), Arg::P(r.mix)],
-            )?;
+            let (n_aux, c2, c3) = (self.aux.len(), crate::handoff::y_cpu2(d), crate::handoff::y_cpu3(d));
+            let args = [Arg::P(a), Arg::P(self.out0.ptr), Arg::P(d0), Arg::I(d as i32), Arg::I(cpu_mask), Arg::I(n_aux as i32), Arg::I(c2 as i32), Arg::I(c3 as i32), Arg::P(r.h), Arg::I(inj_off), Arg::P(r.prev_mix + 16), Arg::P(r.mix)];
+            if wave16a().comb && combine_post_rows16a_fits(d, a, self.out0.ptr, d0, r.h, n_aux, c2, c3, inj_off) {
+                // Wave 16A `comb`: four elements a thread, float4 (volatile for the exchange slots) loads of every array
+                self.g.launch(self.k["combine_post_rows16a"], (((d / 4) as u32).div_ceil(COMBINE16A_BLOCK), t as u32, 1), COMBINE16A_BLOCK, 0, &args)?;
+            } else {
+                self.g.launch(self.k["combine_post_rows"], ((d as u32).div_ceil(256), t as u32, 1), 256, 0, &args)?;
+            }
             self.post_ffn_done = true;
         } else {
             self.g.launch(self.k["combine_experts"], (((t * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(a), Arg::P(self.out0.ptr), Arg::P(d0), Arg::I(d as i32), Arg::I(cpu_mask), Arg::I(self.aux.len() as i32), Arg::I(t as i32), Arg::I(crate::handoff::y_cpu2(d) as i32), Arg::I(crate::handoff::y_cpu3(d) as i32)])?;
@@ -4938,6 +5006,41 @@ mod verify_q6k_tests {
         assert_eq!(wave15a_parse(Some("pub,y")), default);
         assert_eq!(wave15a_parse(Some("x,y,pub")), Wave15a { x: true, y: true, publish: true });
         assert_eq!(wave15a_parse(Some("bogus")), none);
+    }
+
+    /// DSX_WAVE16A words: `0` none, unset / `1` / `all` the measured default, `idx` and `comb` one each (and together).
+    #[test]
+    fn wave16a_parse_words() {
+        let none = Wave16a::default();
+        assert_eq!(WAVE16A_DEFAULT, Wave16a { idx: true, comb: false }, "the measured default is `idx` only");
+        assert_eq!(wave16a_parse(None), WAVE16A_DEFAULT);
+        assert_eq!(wave16a_parse(Some("1")), WAVE16A_DEFAULT);
+        assert_eq!(wave16a_parse(Some("all")), WAVE16A_DEFAULT);
+        assert_eq!(wave16a_parse(Some("0")), none);
+        assert_eq!(wave16a_parse(Some("off")), none);
+        assert_eq!(wave16a_parse(Some("idx")), Wave16a { idx: true, comb: false });
+        assert_eq!(wave16a_parse(Some("comb")), Wave16a { idx: false, comb: true });
+        assert_eq!(wave16a_parse(Some("idx,comb")), Wave16a { idx: true, comb: true });
+        assert_eq!(wave16a_parse(Some("bogus")), none);
+    }
+
+    /// `combine_post_rows16a` runs only with dim % 4 == 0 and every array and exchange slot 16-byte aligned
+    #[test]
+    fn combine_post_rows16a_alignment_gate() {
+        let d = 5120;
+        let base = 0x10000u64;
+        let (c2, c3, inj) = (crate::handoff::y_cpu2(d), crate::handoff::y_cpu3(d), crate::handoff::y_cpu2(d) as i32);
+        assert!(combine_post_rows16a_fits(d, base, base + 16, base + 4096, base + 32, 1, c2, c3, inj));
+        assert!(!combine_post_rows16a_fits(d + 2, base, base, base, base, 1, c2, c3, inj), "dim % 4");
+        assert!(!combine_post_rows16a_fits(d, base + 4, base, base, base, 1, c2, c3, inj), "a not 16-byte aligned");
+        assert!(!combine_post_rows16a_fits(d, base, base + 8, base, base, 1, c2, c3, inj), "out0 not 16-byte aligned");
+        assert!(!combine_post_rows16a_fits(d, base, base, base + 4, base, 1, c2, c3, inj), "xch not 16-byte aligned");
+        assert!(!combine_post_rows16a_fits(d, base, base, base, base + 12, 1, c2, c3, inj), "h not 16-byte aligned");
+        assert!(!combine_post_rows16a_fits(d, base, base, base, base, 1, c2, c3, 12), "inj not 16-byte aligned");
+        assert!(combine_post_rows16a_fits(d, base, base, base, base, 1, c2, c3, -1), "no injection");
+        // the exchange slots the CUDA macros index are the handoff offsets
+        assert_eq!(crate::handoff::y_cpu_off(d), 4096 + crate::handoff::slot_bytes(d));
+        assert_eq!(crate::handoff::aux_y(0, d), 4096 + 2 * crate::handoff::slot_bytes(d));
     }
 
     /// DSX_WAVE15B words: `0` none, unset / `1` / `all` the verified defaults, `balance`, `gpu0first`, `interleave`,
