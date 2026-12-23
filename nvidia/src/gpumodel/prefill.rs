@@ -251,6 +251,10 @@ impl Ring {
     }
 }
 
+/// Wave 19C DSX_PROF diagnostics: host seconds in queue_expert's staging (ring copy / waits) and GEMM parts
+static W19C_STAGE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static W19C_GEMM_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// DSX_PREFILL_ASYNC_AUX=0: the aux GPUs' x and sums go through host waits (`event_sync`, `sync`) as before, instead of
 /// stream waits on events and a sum copied back in slabs
 fn async_aux() -> bool {
@@ -633,7 +637,13 @@ fn pre_cpu_us_r2() -> f64 {
 /// The first expert that is refused ends the loop. With a cost that only grows with tokens the rest would be refused too; with a cost that differs by expert
 /// (R2 or not) it can stop early, which leaves the layer no longer than it was, only not as short as it could be.
 fn cpu_share(cand: &[(usize, usize, f64)], link_bps: f64, cost: impl Fn(usize, usize) -> f64, legacy: bool) -> Vec<usize> {
-    let mut link_s: f64 = cand.iter().map(|c| c.2 / link_bps).sum();
+    cpu_share_tail(cand, link_bps, cost, 0.0, legacy)
+}
+
+/// `cpu_share` with `tail` seconds of fixed link-side work (the aux GPU's f32 sum return and add, which the CPU job
+/// overlaps) already on the link side
+fn cpu_share_tail(cand: &[(usize, usize, f64)], link_bps: f64, cost: impl Fn(usize, usize) -> f64, tail: f64, legacy: bool) -> Vec<usize> {
+    let mut link_s: f64 = cand.iter().map(|c| c.2 / link_bps).sum::<f64>() + tail;
     let mut cpu_s = 0.0;
     let mut taken = vec![];
     for &(e, nt, bytes) in cand {
@@ -840,6 +850,78 @@ fn wave18c_parse(v: Option<&str>) -> Wave18c {
 fn wave18c() -> Wave18c {
     static W: std::sync::OnceLock<Wave18c> = std::sync::OnceLock::new();
     *W.get_or_init(|| wave18c_parse(std::env::var("DSX_WAVE18C").ok().as_deref()))
+}
+
+/// DSX_WAVE19C (read once): Wave 19C's prefill switches. `0` / `off` = the pre-19C path; unset / `1` / `all` = the verified
+/// winners (`WAVE19C_DEFAULT`); else a comma-separated list of words:
+/// - `auxilv`: the aux GPU's expert list interleaves its streamed experts evenly among its resident experts (the
+///   resident-first order left the 4-slot staging ring full and the aux link idle while the resident experts ran).
+/// - `linkfix`: the link planner charges the streaming aux GPU only the f16 x it receives ahead of its experts, not the
+///   f32 sum it sends back after them (the return runs in the tail beside the main GPU's inbound copy).
+/// - `calib`: the CPU-share planner is calibrated to measured costs: links at the 20 GB/s aggregate two links sustain
+///   together (not the 24 GB/s of the two solo startups), the CPU's R2 curve x1.72 and T16 curve x1.36 (actual job
+///   time over the estimates on the rig), and the fixed f32 sum return added to the link side (the CPU job runs
+///   during it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct Wave19c {
+    pub auxilv: bool,
+    pub linkfix: bool,
+    pub calib: bool,
+}
+
+/// the verified winners: all three words (`calib` applies to chunks of 128 rows and up; smaller chunks keep the old
+/// planner, which measured better there)
+const WAVE19C_DEFAULT: Wave19c = Wave19c { auxilv: true, linkfix: true, calib: true };
+
+fn wave19c_parse(v: Option<&str>) -> Wave19c {
+    match v {
+        None | Some("1") | Some("all") => WAVE19C_DEFAULT,
+        Some("0") | Some("off") => Wave19c::default(),
+        Some(s) => {
+            let mut w = Wave19c::default();
+            for it in s.split(',') {
+                match it.trim() {
+                    "auxilv" => w.auxilv = true,
+                    "linkfix" => w.linkfix = true,
+                    "calib" => w.calib = true,
+                    _ => {}
+                }
+            }
+            w
+        }
+    }
+}
+
+fn wave19c() -> Wave19c {
+    static W: std::sync::OnceLock<Wave19c> = std::sync::OnceLock::new();
+    *W.get_or_init(|| wave19c_parse(std::env::var("DSX_WAVE19C").ok().as_deref()))
+}
+
+/// `res` and `streamed` in their own order, with the streamed entries spread evenly among the resident ones (a
+/// resident-first list fills the staging ring once and stalls the aux link until the residents finish); exact same
+/// entries, so the same experts and the same arithmetic in a different stream order.
+fn interleave_aux_spans(res: Vec<(usize, usize, usize)>, streamed: Vec<(usize, usize, usize)>) -> Vec<(usize, usize, usize)> {
+    if res.is_empty() || streamed.is_empty() {
+        let mut v = res;
+        v.extend(streamed);
+        return v;
+    }
+    let (nr, ns) = (res.len(), streamed.len());
+    let (mut out, mut si, mut acc) = (Vec::with_capacity(nr + ns), 0usize, 0usize);
+    for r in res {
+        out.push(r);
+        acc += ns;
+        while si < ns && acc >= nr {
+            out.push(streamed[si]);
+            si += 1;
+            acc -= nr;
+        }
+    }
+    while si < ns {
+        out.push(streamed[si]);
+        si += 1;
+    }
+    out
 }
 
 /// `job.x` for the CPU job: the rows `rows` of `xsrc` (width `d`) copied back to back, in parallel across host threads;
@@ -1178,7 +1260,10 @@ impl GpuModel<'_> {
         let aux_rels: Vec<f64> = streamers.iter().map(|&i| rel(self.aux[i].pre.as_ref().unwrap().link_gbs)).collect();
         let symmetric_aux = !aux_rels.is_empty() && aux_rels.iter().all(|&r| r >= 0.75);
         let bw: Vec<f64> = std::iter::once(stream_main_weight(symmetric_aux)).chain(aux_rels).collect();
-        let queued = bw.iter().enumerate().map(|(j, b)| if j == 0 { 0.0 } else { (n * d * 6) as f64 / b }).collect();
+        // the aux GPU's f16 x receive before its experts (2 bytes per row element), and (pre-19C) its f32 sum
+        // return, which in fact runs in the tail beside the main GPU's inbound copy rather than in this phase
+        let aux_head = if wave19c().linkfix { 2 } else { 6 };
+        let queued = bw.iter().enumerate().map(|(j, b)| if j == 0 { 0.0 } else { (n * d * aux_head) as f64 / b }).collect();
         LinkPlan { bw, queued, streamers }
     }
 
@@ -1218,11 +1303,11 @@ impl GpuModel<'_> {
             g1.htod(gp.rows.ptr, rows_h)?;
             g1.htod(gp.wrow.ptr, w_h)?;
             g1.memset(gp.out.ptr, n * d * 4)?;
-            let (mut list, streamed): (Vec<_>, Vec<_>) = spans.iter().partition(|s| s1.slot_ptrs(li, s.0).is_some());
+            let (list, streamed): (Vec<_>, Vec<_>) = spans.iter().copied().partition(|s| s1.slot_ptrs(li, s.0).is_some());
             anyhow::ensure!(streamed.is_empty() || !gp.ring.is_empty(), "streamed experts given to an aux GPU without staging buffers");
-            list.extend(streamed);
+            let list = if wave19c().auxilv { interleave_aux_spans(list, streamed) } else { let mut l = list; l.extend(streamed); l };
             let q = ExpQueue { g: g1, k: &gp.k, gather: "gather_h", x: gp.x16.ptr, rows: gp.rows.ptr, wrow: gp.wrow.ptr, gx16: gp.gx16.ptr, tx16: gp.tx16.ptr, gg: gp.gg.ptr, gu: gp.gu.ptr, h16: gp.h16.ptr, go: gp.go.ptr, w16: gp.w16.ptr, out: gp.out.ptr, store: Some(s1), ring: &gp.ring, nstaged: 0, slots };
-            qs.push((i, q, list.into_iter().copied().collect()));
+            qs.push((i, q, list));
         }
         self.g.bind();
         Ok(qs)
@@ -1245,6 +1330,7 @@ impl GpuModel<'_> {
         // expert weights on the device: the GPU's store, else copied on its side stream into one of the staging
         // buffers while the main stream computes the previous experts
         let mut staged = None;
+        let t_stage = std::time::Instant::now();
         let (gp, up, dp, gt, dt) = match q.store.and_then(|s| s.slot_ptrs(li, e)) {
             Some(p) => p,
             None => {
@@ -1260,6 +1346,8 @@ impl GpuModel<'_> {
                 self.stage_expert(g, q.ring, b, li, e)?
             }
         };
+        W19C_STAGE_NS.fetch_add(t_stage.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let t_gemm = std::time::Instant::now();
         let fused_post = is_t16(gt) && t16_fused_post_gu();
         for (wp, yp) in [(gp, q.gg), (up, q.gu)] {
             if is_t16(gt) {
@@ -1284,6 +1372,7 @@ impl GpuModel<'_> {
         } else {
             q.gemm(dt, dp, q.h16, q.go, nt, inter, d)?;
         }
+        W19C_GEMM_NS.fetch_add(t_gemm.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if let Some(rel) = noise_rel(li) {
             g.launch(q.k["add_noise_rows"], (nt as u32, 1, 1), 256, 0, &[Arg::P(q.go), Arg::I(d as i32), Arg::F(rel), Arg::I((li * 1000 + e + 1) as i32)])?;
         }
@@ -2178,6 +2267,7 @@ impl GpuModel<'_> {
             return self.moe_fast_t(li, x, a, n);
         }
         let tp0 = std::time::Instant::now();
+        let mut tr = tp0;
         let l = &self.layers[li];
         let o2 = pb.o2();
         // Wave 14P: start the CPU job's f32 x download now on the par stream (x is complete on the main stream), into
@@ -2216,6 +2306,10 @@ impl GpuModel<'_> {
         }
         let sel: Vec<i32> = self.g.download(sel_buf, n * c.top_k)?;
         let wts: Vec<f32> = self.g.download(wts_buf, n * c.top_k)?;
+        if let Some(p) = self.prof.as_mut() {
+            *p.entry("prefill moe . router host dl").or_default() += tr.elapsed().as_secs_f64();
+        }
+        tr = std::time::Instant::now();
         if o2.is_some() {
             if !self.skip_experts {
                 // queue the aux x shipment (if an aux GPU could take any of this layer's experts: one of them resident
@@ -2233,6 +2327,10 @@ impl GpuModel<'_> {
             }
             self.prefill_shared_expert(pb, li, x, n)?;
         }
+        if let Some(p) = self.prof.as_mut() {
+            *p.entry("prefill moe . router host ship+shared").or_default() += tr.elapsed().as_secs_f64();
+        }
+        tr = std::time::Instant::now();
         // routed experts grouped by expert
         let mut by: Vec<Vec<(i32, f32)>> = vec![vec![]; c.n_experts];
         for t in 0..n {
@@ -2260,6 +2358,10 @@ impl GpuModel<'_> {
             self.g.htod_sync(pb.rows.ptr, &all_rows)?;
             self.g.htod_sync(pb.wrow.ptr, &all_w)?;
         }
+        if let Some(p) = self.prof.as_mut() {
+            *p.entry("prefill moe . router host by+up").or_default() += tr.elapsed().as_secs_f64();
+        }
+        tr = std::time::Instant::now();
         // each aux GPU takes its resident experts; the experts on no GPU stream in over the main GPU's link and the
         // streaming aux GPUs' links, each to the GPU whose link frees up first (bytes / relative link speed, an aux
         // GPU starting with the f16 x it receives and the f32 sum it sends back). Link speeds count in quarters of the
@@ -2291,7 +2393,11 @@ impl GpuModel<'_> {
             let taken = if opt {
                 // every link that streams carries a share of what the CPU leaves (the main GPU's link alone counted twice the time)
                 let step = |gbs: f64| ((gbs / 4.0).round() * 4.0).max(1.0) * 1e9;
-                let agg = pre_link_agg(link + plan.streamers.iter().map(|&i| step(self.aux[i].pre.as_ref().unwrap().link_gbs)).sum::<f64>(), n);
+                let w19c = wave19c();
+                // tiny chunks (n < 128) measured neutral-to-worse with the calibrated curve: keep the old planner there
+                let cal = w19c.calib && n >= 128;
+                let agg0 = pre_link_agg(link + plan.streamers.iter().map(|&i| step(self.aux[i].pre.as_ref().unwrap().link_gbs)).sum::<f64>(), n);
+                let agg = if cal { agg0 * (20.0 / 24.0) } else { agg0 };
                 // an IQ1_S expert whose three matrices the 2-bit shadow covers runs the R2 kernel (the shadow is keyed by the arena's bytes,
                 // which is where the CPU job reads them); any other expert keeps the old curve
                 let shadow = crate::cpu::iq1s_shadow::active().filter(|_| crate::cpu::qdot::iq1s_kernel_is_auto());
@@ -2300,8 +2406,16 @@ impl GpuModel<'_> {
                         && shadow.zip(self.arena.and_then(|a| a.get(li, e))).and_then(|(s, [g, u, d])| s.get(g, u, d)).is_some_and(|m| m.iter().all(|x| x.is_some()))
                 };
                 let (us_r2, us) = (if std::env::var_os("DSX_PRE_CPU_US").is_some() { pre_cpu_us() } else { pre_cpu_us_r2_n(pre_cpu_us_r2(), n) }, pre_cpu_us());
-                let cost = |e: usize, nt: usize| if covered(e) { pre_cpu_cost_r2(nt) * us_r2 * 1e-6 } else { pre_cpu_cost(nt) * us * 1e-6 };
-                let taken = cpu_share(&cand, agg, &cost, false);
+                let (f_r2, f_t16, tail) = if cal {
+                    // measured on the rig: the CPU job runs 1.72x the R2 curve and 1.36x the T16 curve, and the f32 sum
+                    // return (4 bytes a row element) comes back over the link at ~8.4 GB/s while the CPU job runs
+                    let has_aux = self.aux.iter().any(|a| a.pre.is_some());
+                    (1.72, 1.36, if has_aux { (4 * n * d) as f64 / 8.4e9 } else { 0.0 })
+                } else {
+                    (1.0, 1.0, 0.0)
+                };
+                let cost = |e: usize, nt: usize| if covered(e) { pre_cpu_cost_r2(nt) * us_r2 * 1e-6 * f_r2 } else { pre_cpu_cost(nt) * us * 1e-6 * f_t16 };
+                let taken = cpu_share_tail(&cand, agg, &cost, tail, false);
                 if std::env::var_os("DSX_PRE_CPU_LOG").is_some() {
                     let cpu_s: f64 = cand.iter().filter(|c| taken.contains(&c.0)).map(|c| cost(c.0, c.1)).sum();
                     let link_s: f64 = cand.iter().filter(|c| !taken.contains(&c.0)).map(|c| c.2 / agg).sum();
@@ -2359,6 +2473,10 @@ impl GpuModel<'_> {
         if opt && !self.skip_experts {
             self.prefill_kick(pb, li, &main_spans, &aux_spans, fixed_slots)?;
         }
+        if let Some(p) = self.prof.as_mut() {
+            *p.entry("prefill moe . router host plan+kick").or_default() += tr.elapsed().as_secs_f64();
+        }
+        tr = std::time::Instant::now();
         // GPU0's resident experts with few tokens: decode's T16 kernels over all their picks at once (no f16 copy of the
         // weights, ~7 launches per 64 tokens instead of ~10 per expert); the rest keep dequant + GEMM
         let ntd = pre_dev_nt();
@@ -2481,6 +2599,9 @@ impl GpuModel<'_> {
             self.prefill_ship_x(pb, x, n)?;
         }
         let tp1 = std::time::Instant::now();
+        if let Some(p) = self.prof.as_mut() {
+            *p.entry("prefill moe . router host pack").or_default() += tr.elapsed().as_secs_f64();
+        }
         // shared expert over all rows -> out (already queued with opt2)
         if o2.is_none() {
             self.prefill_shared_expert(pb, li, x, n)?;
@@ -2490,6 +2611,13 @@ impl GpuModel<'_> {
             let a = pb.a.ptr + (r0 * d * 4) as u64;
             self.g.dtod(a, pb.out.ptr, n * d * 4)?;
             return Ok(());
+        }
+        if self.prof.is_some() && !self.prof_host {
+            let t_sw = std::time::Instant::now();
+            self.g.sync()?;
+            if let Some(p) = self.prof.as_mut() {
+                *p.entry("prefill moe . router shared gpu wait").or_default() += t_sw.elapsed().as_secs_f64();
+            }
         }
         self.prof_mark("prefill moe . router+shared+aux ship", tp0)?;
         if !dev_spans.is_empty() {
@@ -2513,7 +2641,9 @@ impl GpuModel<'_> {
             self.prof_mark("prefill moe . resident few-token experts (decode kernels)", tpd)?;
         }
         // the aux GPUs start once x has reached pinned memory (queued ahead of the shared expert, which covers the wait)
+        let t_ab = std::time::Instant::now();
         let mut qs = if use_aux { self.prefill_aux_begin(pb, li, n, &aux_spans, &all_rows, &all_w, fixed_slots)? } else { vec![] };
+        let aux_begin_s = t_ab.elapsed().as_secs_f64();
         // (a slot is free for the side stream's next copy once the main stream is past its last use, which every use
         // records: no marker is needed at the start of the layer, and none queued behind the shared expert would let the
         // first copies start while it runs)
@@ -2522,11 +2652,17 @@ impl GpuModel<'_> {
         // enqueue round-robin by progress through each GPU's list: a CUDA stream takes ~1K queued operations before
         // the host blocks, so queueing one GPU's whole layer first would idle the others behind it
         let mut next = vec![0usize; qs.len()];
+        let (mut q_main, mut q_aux) = (0f64, 0f64);
+        let t_qloop = std::time::Instant::now();
         while let Some(j) = (0..qs.len()).filter(|&j| next[j] < qs[j].2.len()).min_by(|&a, &b| (next[a] as f64 / qs[a].2.len() as f64).total_cmp(&(next[b] as f64 / qs[b].2.len() as f64))) {
             let (e, off, nt) = qs[j].2[next[j]];
             next[j] += 1;
+            let t_one = std::time::Instant::now();
             self.queue_expert(&mut qs[j].1, li, e, off, nt)?;
+            if j == 0 { q_main += t_one.elapsed().as_secs_f64(); } else { q_aux += t_one.elapsed().as_secs_f64(); }
         }
+        let qloop_s = t_qloop.elapsed().as_secs_f64();
+        let t_dtoh = std::time::Instant::now();
         for (i, q, _) in qs.iter().skip(1) {
             let gp = self.aux[*i].pre.as_ref().unwrap();
             let oh = unsafe { std::slice::from_raw_parts_mut(gp.out_host.host_ptr() as *mut f32, n * d) };
@@ -2541,8 +2677,27 @@ impl GpuModel<'_> {
                 q.g.dtoh(oh, q.out)?;
             }
         }
+        let dtoh_s = t_dtoh.elapsed().as_secs_f64();
         drop(qs);
         self.g.bind();
+        if let Some(p) = self.prof.as_mut() {
+            *p.entry("prefill moe . expert host aux begin").or_default() += aux_begin_s;
+            *p.entry("prefill moe . expert host qloop").or_default() += qloop_s;
+            *p.entry("prefill moe . expert host qmain").or_default() += q_main;
+            *p.entry("prefill moe . expert host qaux").or_default() += q_aux;
+            *p.entry("prefill moe . expert host aux dtoh").or_default() += dtoh_s;
+            let st = W19C_STAGE_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
+            let gm = W19C_GEMM_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
+            *p.entry("prefill moe . expert host stage").or_default() += st as f64 * 1e-9;
+            *p.entry("prefill moe . expert host gemm").or_default() += gm as f64 * 1e-9;
+        }
+        if self.prof.is_some() && !self.prof_host {
+            let t_gw = std::time::Instant::now();
+            self.g.sync()?;
+            if let Some(p) = self.prof.as_mut() {
+                *p.entry("prefill moe . expert gpu0 wait").or_default() += t_gw.elapsed().as_secs_f64();
+            }
+        }
         self.prof_mark("prefill moe . expert loops", tp1)?;
         let tp2 = std::time::Instant::now();
         for (a, sp) in self.aux.iter().zip(&aux_spans) {
@@ -3616,6 +3771,52 @@ mod opt_tests {
         assert_eq!(wave18c_parse(Some(" ship , pack_prof ")), Wave18c { ship: true, pack_prof: true, ..none });
         assert_eq!(wave18c_parse(Some("bogus")), none);
         assert!(WAVE18C_DEFAULT.ship && !WAVE18C_DEFAULT.pack && WAVE18C_DEFAULT.pack_prof);
+    }
+
+    /// DSX_WAVE19C words: `0` none, unset / `1` / `all` the verified defaults, else the listed ones
+    #[test]
+    fn wave19c_parse_words() {
+        let none = Wave19c::default();
+        assert_eq!(wave19c_parse(None), WAVE19C_DEFAULT);
+        assert_eq!(wave19c_parse(Some("1")), WAVE19C_DEFAULT);
+        assert_eq!(wave19c_parse(Some("all")), WAVE19C_DEFAULT);
+        assert_eq!(wave19c_parse(Some("0")), none);
+        assert_eq!(wave19c_parse(Some("off")), none);
+        assert_eq!(wave19c_parse(Some("auxilv")), Wave19c { auxilv: true, ..none });
+        assert_eq!(wave19c_parse(Some("linkfix")), Wave19c { linkfix: true, ..none });
+        assert_eq!(wave19c_parse(Some("calib")), Wave19c { calib: true, ..none });
+        assert_eq!(wave19c_parse(Some("auxilv,linkfix,calib")), Wave19c { auxilv: true, linkfix: true, calib: true });
+        assert_eq!(wave19c_parse(Some(" calib , auxilv ")), Wave19c { auxilv: true, calib: true, ..none });
+        assert_eq!(wave19c_parse(Some("bogus")), none);
+        assert!(WAVE19C_DEFAULT.auxilv && WAVE19C_DEFAULT.linkfix && WAVE19C_DEFAULT.calib);
+    }
+
+    /// the aux interleave keeps both lists' order and spreads the streamed entries evenly among the residents
+    #[test]
+    fn interleave_aux_spans_spreads() {
+        let res: Vec<(usize, usize, usize)> = (0..10).map(|i| (i, 0, 1)).collect();
+        let strm: Vec<(usize, usize, usize)> = (100..104).map(|i| (i, 0, 2)).collect();
+        let out = interleave_aux_spans(res.clone(), strm.clone());
+        assert_eq!(out.len(), 14);
+        assert_eq!(out.iter().filter(|x| x.0 < 100).copied().collect::<Vec<_>>(), res);
+        assert_eq!(out.iter().filter(|x| x.0 >= 100).copied().collect::<Vec<_>>(), strm);
+        assert_eq!(out.iter().enumerate().filter(|(_, x)| x.0 >= 100).map(|(i, _)| i).collect::<Vec<_>>(), vec![3, 6, 10, 13]);
+        assert_eq!(interleave_aux_spans(vec![], strm.clone()), strm);
+        assert_eq!(interleave_aux_spans(res.clone(), vec![]), res);
+        assert_eq!(interleave_aux_spans(vec![], vec![]), vec![]);
+        let one = vec![(7usize, 0, 1)];
+        assert_eq!(interleave_aux_spans(one.clone(), strm[..1].to_vec()), vec![one[0], strm[0]]);
+    }
+
+    /// the fixed link-side tail moves the CPU balance toward more CPU experts (and is a no-op at 0)
+    #[test]
+    fn cpu_share_tail_moves_toward_cpu() {
+        let cand: Vec<(usize, usize, f64)> = (0..10).map(|i| (i, i + 1, 10e6)).collect();
+        let cost = |_: usize, nt: usize| nt as f64 * 1e-4;
+        let base = cpu_share(&cand, 20e9, cost, false);
+        assert_eq!(cpu_share_tail(&cand, 20e9, cost, 0.0, false), base);
+        let more = cpu_share_tail(&cand, 20e9, cost, 5e-3, false);
+        assert!(more.len() > base.len(), "tail should let the CPU take more experts: {} vs {}", more.len(), base.len());
     }
 
     /// the parallel CPU-job x copy writes the same rows, in the same order, as the serial copy (repeated rows included)
