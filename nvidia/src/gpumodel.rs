@@ -155,6 +155,12 @@ pub struct GpuModel<'m> {
     /// DSX_PAR_ATTN fork / join (see attention)
     attn_fork: crate::gpu::Event,
     attn_join: crate::gpu::Event,
+    /// Wave 19B `comb`: exchange prefetch on the pf streams: the main stream records pf_fork once the layer's attention
+    /// (and so scratch.o's last reader) is enqueued, the pf lanes wait it and their producer flags, and the main stream
+    /// waits pf_join before combine_post_rows_s. Created on first use (with the pf streams) so the model's VRAM
+    /// placement is the same with the word on or off.
+    pf_fork: Option<crate::gpu::Event>,
+    pf_join: [Option<crate::gpu::Event>; 2],
     par_attn: bool,
     tmp: Buf,
     tmp2: Buf,
@@ -718,6 +724,62 @@ fn wave18b_parse(v: Option<&str>) -> Wave18b {
     }
 }
 
+/// DSX_WAVE19B (read once; default = the measured winning subset, below): Wave 19B's changes of the batched decode step,
+/// as named words (comma separated): `0` none (the d05d3fe baseline); `1`/`all` (unset) the default below; `hc`, `comb`
+/// and `obhc` one each. Every word is bit-identical to the path it replaces:
+/// * `hc`: `hc_part_fin19b` / `hc_part_fin19b_r2` (kernels/wave19b_kernels.cuh) in place of `hc_part_fin14a` for
+///   batched steps of at least 4 rows (R = 4 rows a block over G = 6 dot groups when the batch is a multiple of 4, else
+///   R = 2 over G = 4 groups when it is even; odd batches keep `hc_part_fin14a`). Each block applies its weight rows to
+///   R rows of h at once, so the layer's hc matrix is read T / R times instead of T.
+/// * `comb`: the layer's mapped-host exchange slots (`combine_post_rows`' inputs: y_cpu, the deferred CPU slots, the
+///   deferred injection slot and the aux GPUs' slots) are copied into device memory by the copy engine on two
+///   lowest-priority `pf` streams as each producer's flag is raised (overlapping the layer's shared-expert GEMMs), and
+///   `combine_post_rows_s` combines the device copy in place of `combine_post_rows` reading mapped host memory at the
+///   end of the layer. The host falls back to `combine_post_rows` when the staging buffer (`scratch.o`, dead after the
+///   layer's o_b) cannot hold the layer's slots.
+/// * `obhc` (opt-in): `hc_post` of the attention half fused into `o_b`'s Q6 GEMM epilogue
+///   (`q6k_gemm_hmma75_m8_r16_obhc`) in place of the `hc_post_grid` launch after o_b: bit-identical (6 cases in
+///   gpu_wave19b) but the epilogue's 1.3 MB residual traffic in 32-byte sectors costs more than the removed launch
+///   (nsys: 80.5 us against 75.8 + 3.5 us), so it is not in the default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Wave19b {
+    pub hc: bool,
+    pub comb: bool,
+    pub obhc: bool,
+}
+
+/// the measured winning subset of `DSX_WAVE19B=1` (set from the hardware verification; logs/wave19b-hw/RESULTS.md):
+/// `hc` and `comb` win cleanly and bit-identically; `obhc` is opt-in (bit-identical but ~+0.05 ms/step in situ)
+pub(crate) const WAVE19B_DEFAULT: Wave19b = Wave19b { hc: true, comb: true, obhc: false };
+
+pub(crate) fn wave19b() -> Wave19b {
+    static ON: std::sync::OnceLock<Wave19b> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| wave19b_parse(std::env::var("DSX_WAVE19B").ok().as_deref()))
+}
+
+/// `DSX_WAVE19B` word to its switches: `0` none, unset or `1`/`all`/`on`/`true` = the defaults, else the listed words
+/// (`hc`, `comb`, `obhc`).
+fn wave19b_parse(v: Option<&str>) -> Wave19b {
+    match v {
+        None => WAVE19B_DEFAULT,
+        Some(w) if matches!(w.trim(), "0" | "off" | "false") => Wave19b::default(),
+        Some(w) if matches!(w.trim(), "1" | "all" | "on" | "true") => WAVE19B_DEFAULT,
+        Some(w) => {
+            let mut r = Wave19b::default();
+            for part in w.split(',') {
+                match part.trim() {
+                    "1" | "all" | "on" | "true" => return WAVE19B_DEFAULT,
+                    "hc" => r.hc = true,
+                    "comb" => r.comb = true,
+                    "obhc" => r.obhc = true,
+                    _ => {}
+                }
+            }
+            r
+        }
+    }
+}
+
 /// `combine_post_rows16a` loads 16-byte `float4`s from every array and every exchange slot: `dim % 4 == 0` and all
 /// 16-byte aligned. Otherwise (or without the `comb` word) `combine_post_rows` runs.
 pub fn combine_post_rows16a_fits(dim: usize, a: u64, out0: u64, xch: u64, h: u64, n_aux: usize, c2: usize, c3: usize, inj_off: i32) -> bool {
@@ -1202,6 +1264,8 @@ impl<'m> GpuModel<'m> {
             hc_join: g.event()?,
             attn_fork: g.event()?,
             attn_join: g.event()?,
+            pf_fork: None,
+            pf_join: [None, None],
             // window 34: +0.04 ms/token (36.01 -> 36.05 tok/s teacher-forced), under the 0.1 ms bar: opt-in
             par_attn: std::env::var("DSX_PAR_ATTN").is_ok_and(|v| v == "1"),
             tmp: fz(1 << 18)?,
@@ -1567,6 +1631,16 @@ impl<'m> GpuModel<'m> {
             }
             gm.bonus = Some(gm.g.upload(&b)?);
             eprintln!("route bias {x} toward GPU-resident experts (changes the model's routing)");
+        }
+        // Wave 19B kernels: loaded after expert placement (cuModuleGetFunction allocates code memory that would shift the
+        // placement budget), so DSX_WAVE19B=0, the default and the pre-Wave-19B placement stay identical.
+        gm.g.bind();
+        for n in ["hc_part_fin19b", "hc_part_fin19b_r2", "combine_post_rows_s", "q6k_gemm_hmma75_m8_r16_obhc"] {
+            let kern = gm.g.kernel(n)?;
+            if n == "q6k_gemm_hmma75_m8_r16_obhc" {
+                let _ = gm.g.set_smem_carveout(kern, 100);
+            }
+            gm.k.insert(n, kern);
         }
         if gm.verify_tail {
             // verify_route_mask: one block, t <= 8, k <= 8, E <= 512 (it traps otherwise, so refuse here instead)
@@ -2201,6 +2275,87 @@ impl<'m> GpuModel<'m> {
             }
             self.g.launch(self.k["publish_route"], (1, 1, 1), 1024, 0, &[Arg::P(idx_buf), Arg::P(idx_buf + ROUTE_WTS_OFF), Arg::I(c.top_k as i32), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32), Arg::I(t as i32), Arg::I((!x_pub) as i32)])?;
         }
+        let fuse_rows = rows.is_some() && wave10_fuse();
+        // the CPU's experts: this visit's (or, deferred, the previous visit's; the last visit, and with the loop adapter
+        // the anchor and the end of each pass, wait for their own too: the residual there must be complete)
+        let nv = self.n_visits();
+        let flush = |v: usize| v + 1 == nv || self.lp.as_ref().is_some_and(|g| g.flush(v));
+        let last = flush(vi);
+        let carried = vi > 0 && !flush(vi - 1);
+        // Wave 19B `comb`: the exchange slots this layer's combine reads are staged into device scratch (`scratch.o`,
+        // dead after o_b until the next layer's attention) by the copy engine on the two lowest-priority pf streams, each
+        // as its producer's flag is raised, while the main stream runs its own experts and the shared expert; the
+        // combine then reads device memory (`combine_post_rows_s`) instead of mapped host memory. The slot mask is the
+        // host's: no flag has to be waited on here. Only batched fused combines (rows Some, t > 1) and a buffer that
+        // holds every active slot take it; everything else keeps the main-stream waits and `combine_post_rows`.
+        let mut pf_active = false;
+        let mut cpu_mask = 1;
+        let mut inj_off = -1i32;
+        if wave19b().comb && fuse_rows && t > 1 {
+            // the pf events (and streams, on first use) are created here, after model load has placed the experts
+            let (pf_fork, pf_join) = {
+                let mut f = self.pf_fork;
+                if f.is_none() {
+                    f = Some(self.g.event()?);
+                    self.pf_fork = f;
+                }
+                let mut j = self.pf_join;
+                for e in j.iter_mut() {
+                    if e.is_none() {
+                        *e = Some(self.g.event()?);
+                    }
+                }
+                self.pf_join = j;
+                (f.unwrap(), [j[0].unwrap(), j[1].unwrap()])
+            };
+            if let (Some(xc), Some(r)) = (self.xch.as_ref(), rows) {
+                if deferred {
+                    let slot = |v: usize| if v % 2 == 0 { 2 } else { 4 };
+                    if carried {
+                        let off = if (vi - 1) % 2 == 0 { crate::handoff::y_cpu2(d) } else { crate::handoff::y_cpu3(d) };
+                        inj_off = off as i32;
+                    }
+                    if last {
+                        cpu_mask |= slot(vi);
+                    }
+                }
+                let (n_aux, n) = (self.aux.len(), t * d);
+                let slots = 1 + ((cpu_mask & 2) != 0) as usize + ((cpu_mask & 4) != 0) as usize + (inj_off >= 0) as usize + n_aux;
+                let xch_host = xc.buf.host_ptr() as u64;
+                if r.stage != 0 && xch_host != 0 && r.stage_bytes >= slots * n * 4 {
+                    pf_active = true;
+                    let nb = n * 4;
+                    // the attention kernels (scratch.o's last reader) are ahead of this point on the main stream
+                    self.g.record(pf_fork, false)?;
+                    self.g.pf_wait(0, pf_fork)?;
+                    self.g.pf_wait(1, pf_fork)?;
+                    // lane 0: the deferred CPU slot (previous visit), then the aux GPUs' slots
+                    if inj_off >= 0 {
+                        let off = if (vi - 1) % 2 == 0 { crate::handoff::y_cpu2(d) } else { crate::handoff::y_cpu3(d) };
+                        self.g.wait_value_pf(0, d0 + crate::handoff::CPUD as u64, seq - 1)?;
+                        self.g.copy_htod_pf(0, r.stage + (3 * n * 4) as u64, xch_host + off as u64, nb)?;
+                    }
+                    for j in 0..n_aux {
+                        self.g.wait_value_pf(0, d0 + crate::handoff::aux_flag(j) as u64, seq)?;
+                        self.g.copy_htod_pf(0, r.stage + ((4 + j) * n * 4) as u64, xch_host + crate::handoff::aux_y(j, d) as u64, nb)?;
+                    }
+                    self.g.record_pf(0, pf_join[0])?;
+                    // lane 1: the CPU's immediate slot (bit 0) and, on the last visit, its deferred slot (bit 1 or 2)
+                    self.g.wait_value_pf(1, d0 + crate::handoff::CPU as u64, seq)?;
+                    if last {
+                        self.g.wait_value_pf(1, d0 + crate::handoff::CPUD as u64, seq)?;
+                    }
+                    self.g.copy_htod_pf(1, r.stage, xch_host + crate::handoff::y_cpu_off(d) as u64, nb)?;
+                    if cpu_mask & 2 != 0 {
+                        self.g.copy_htod_pf(1, r.stage + (n * 4) as u64, xch_host + crate::handoff::y_cpu2(d) as u64, nb)?;
+                    }
+                    if cpu_mask & 4 != 0 {
+                        self.g.copy_htod_pf(1, r.stage + (2 * n * 4) as u64, xch_host + crate::handoff::y_cpu3(d) as u64, nb)?;
+                    }
+                    self.g.record_pf(1, pf_join[1])?;
+                }
+            }
+        }
         let timed = if t == 1 && sampled { self.tev0 } else { None };
         if let Some([a, _]) = timed {
             self.g.record(a, false)?;
@@ -2219,7 +2374,6 @@ impl<'m> GpuModel<'m> {
         let l = &self.layers[li];
         // the rows of `hm` (swiglu's output) whose f16 copy `actq` holds when the shared expert's down GEMM can take it (`swiglu_act_f16`)
         let mut hm_act: ActRows = None;
-        let fuse_rows = rows.is_some() && wave10_fuse();
         // Hybrid Dense-TP2 (T=1): GPU0 runs shared expert rows 0..inter0; GPU1 runs inter0..inter into y_aux (zero extra sync!)
         if t == 1 && self.tp2_active() {
             let inter0 = self.tp2.as_ref().unwrap().inter0;
@@ -2277,71 +2431,67 @@ impl<'m> GpuModel<'m> {
         if let Some(w) = &waits {
             self.g.record(w[0], false)?;
         }
-        // the CPU's experts: this visit's (or, deferred, the previous visit's; the last visit, and with the loop adapter
-        // the anchor and the end of each pass, wait for their own too: the residual there must be complete)
-        let nv = self.n_visits();
-        let flush = |v: usize| v + 1 == nv || self.lp.as_ref().is_some_and(|g| g.flush(v));
-        let last = flush(vi);
-        let carried = vi > 0 && !flush(vi - 1);
-        self.flag_wait(d0 + crate::handoff::CPU as u64, seq)?;
-        let mut cpu_mask = 1;
         // one token, deferred: the injection and the 16-byte post-weights copy go into the combine launch (combine_post)
         let fuse = deferred && rows.is_none() && self.combine_fused;
-        let mut inj_off = -1i32;
-        if deferred {
-            // deferred slots: even visits bit 1, odd visits bit 2
-            let slot = |v: usize| if v % 2 == 0 { 2 } else { 4 };
-            // deferred experts enter the residual with their own layer's output weights (adding them to the next layer's
-            // expert output instead mixes them with the wrong weights: KL 0.395 vs 0.383 at DSX_DEFER=3)
-            let inject = true;
-            if inject && rows.is_none() {
-                // this layer's output weights (mix_f, from the par stream), for its own deferred experts next layer. (A
-                // batched step computes its mixes on the main stream and alternates their buffers by layer, so the post
-                // weights of the previous layer are still in `rows.prev_mix`.)
-                self.hc_join_main()?;
-                if !fuse {
-                    self.g.dtod(self.dpost.ptr + ((vi % 2) * 16) as u64, self.mix_f.ptr + 16, 16)?;
+        if !pf_active {
+            self.flag_wait(d0 + crate::handoff::CPU as u64, seq)?;
+            if deferred {
+                // deferred slots: even visits bit 1, odd visits bit 2
+                let slot = |v: usize| if v % 2 == 0 { 2 } else { 4 };
+                // deferred experts enter the residual with their own layer's output weights (adding them to the next layer's
+                // expert output instead mixes them with the wrong weights: KL 0.395 vs 0.383 at DSX_DEFER=3)
+                let inject = true;
+                if inject && rows.is_none() {
+                    // this layer's output weights (mix_f, from the par stream), for its own deferred experts next layer. (A
+                    // batched step computes its mixes on the main stream and alternates their buffers by layer, so the post
+                    // weights of the previous layer are still in `rows.prev_mix`.)
+                    self.hc_join_main()?;
+                    if !fuse {
+                        self.g.dtod(self.dpost.ptr + ((vi % 2) * 16) as u64, self.mix_f.ptr + 16, 16)?;
+                    }
                 }
-            }
-            if carried {
-                self.flag_wait(d0 + crate::handoff::CPUD as u64, seq - 1)?;
-                if inject {
-                    let off = if (vi - 1) % 2 == 0 { crate::handoff::y_cpu2(d) } else { crate::handoff::y_cpu3(d) };
-                    if let Some(r) = rows {
-                        // every row's deferred sum into its own [hc][dim] residual with its own previous-layer post weights
-                        // (mixes are [t][24] f32, post at +4): one launch, grid (ceil(dim / 256), t), per row hc_add_post's
-                        // arithmetic (it was t launches per layer, up to 8 x 40 per step)
-                        debug_assert_eq!(c.hc, 4, "hc_add_post_rows, like hc_add_post, is written for 4 streams");
-                        if fuse_rows {
-                            // `combine_post_rows` below adds it to every row's residual, right before the closing hc_post (DSX_WAVE10_FUSE)
+                if carried {
+                    self.flag_wait(d0 + crate::handoff::CPUD as u64, seq - 1)?;
+                    if inject {
+                        let off = if (vi - 1) % 2 == 0 { crate::handoff::y_cpu2(d) } else { crate::handoff::y_cpu3(d) };
+                        if let Some(r) = rows {
+                            // every row's deferred sum into its own [hc][dim] residual with its own previous-layer post weights
+                            // (mixes are [t][24] f32, post at +4): one launch, grid (ceil(dim / 256), t), per row hc_add_post's
+                            // arithmetic (it was t launches per layer, up to 8 x 40 per step)
+                            debug_assert_eq!(c.hc, 4, "hc_add_post_rows, like hc_add_post, is written for 4 streams");
+                            if fuse_rows {
+                                // `combine_post_rows` below adds it to every row's residual, right before the closing hc_post (DSX_WAVE10_FUSE)
+                                inj_off = off as i32;
+                            } else {
+                                let (y, post) = (d0 + off as u64, r.prev_mix + 16);
+                                self.g.launch(self.k["hc_add_post_rows"], ((d as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(r.h), Arg::P(y), Arg::P(post), Arg::I(d as i32)])?;
+                            }
+                        } else if fuse {
                             inj_off = off as i32;
                         } else {
-                            let (y, post) = (d0 + off as u64, r.prev_mix + 16);
-                            self.g.launch(self.k["hc_add_post_rows"], ((d as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(r.h), Arg::P(y), Arg::P(post), Arg::I(d as i32)])?;
+                            self.hc_join_main()?;
+                            self.g.launch(self.k["hc_add_post"], ((d as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(self.h.ptr), Arg::P(d0 + off as u64), Arg::P(self.dpost.ptr + (((vi - 1) % 2) * 16) as u64), Arg::I(d as i32)])?;
                         }
-                    } else if fuse {
-                        inj_off = off as i32;
                     } else {
-                        self.hc_join_main()?;
-                        self.g.launch(self.k["hc_add_post"], ((d as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(self.h.ptr), Arg::P(d0 + off as u64), Arg::P(self.dpost.ptr + (((vi - 1) % 2) * 16) as u64), Arg::I(d as i32)])?;
+                        cpu_mask |= slot(vi - 1);
                     }
-                } else {
-                    cpu_mask |= slot(vi - 1);
                 }
-            }
-            if last {
-                self.flag_wait(d0 + crate::handoff::CPUD as u64, seq)?;
-                cpu_mask |= slot(vi);
+                if last {
+                    self.flag_wait(d0 + crate::handoff::CPUD as u64, seq)?;
+                    cpu_mask |= slot(vi);
+                }
             }
         }
         self.ev(li, 5)?;
         if let Some(w) = &waits {
             self.g.record(w[1], false)?;
         }
-        for i in 0..self.aux.len() {
-            self.flag_wait(d0 + crate::handoff::aux_flag(i) as u64, seq)?;
-            if let Some(w) = &waits {
-                self.g.record(w[2 + i], false)?;
+        if !pf_active {
+            for i in 0..self.aux.len() {
+                self.flag_wait(d0 + crate::handoff::aux_flag(i) as u64, seq)?;
+                if let Some(w) = &waits {
+                    self.g.record(w[2 + i], false)?;
+                }
             }
         }
         self.ev(li, 6)?;
@@ -2359,12 +2509,25 @@ impl<'m> GpuModel<'m> {
         } else if let (true, Some(r)) = (fuse_rows, rows) {
             // a batched step: combine_experts, the deferred experts' injection and the layer's closing hc_post in one launch (DSX_WAVE10_FUSE)
             let (n_aux, c2, c3) = (self.aux.len(), crate::handoff::y_cpu2(d), crate::handoff::y_cpu3(d));
-            let args = [Arg::P(a), Arg::P(self.out0.ptr), Arg::P(d0), Arg::I(d as i32), Arg::I(cpu_mask), Arg::I(n_aux as i32), Arg::I(c2 as i32), Arg::I(c3 as i32), Arg::P(r.h), Arg::I(inj_off), Arg::P(r.prev_mix + 16), Arg::P(r.mix)];
-            if wave16a().comb && combine_post_rows16a_fits(d, a, self.out0.ptr, d0, r.h, n_aux, c2, c3, inj_off) {
-                // Wave 16A `comb`: four elements a thread, float4 (volatile for the exchange slots) loads of every array
-                self.g.launch(self.k["combine_post_rows16a"], (((d / 4) as u32).div_ceil(COMBINE16A_BLOCK), t as u32, 1), COMBINE16A_BLOCK, 0, &args)?;
+            if pf_active {
+                // Wave 19B `comb`: the staged device slots (pf_join is recorded after both lanes' copies)
+                self.g.wait(self.pf_join[0].expect("pf_join[0] set when pf_active"), false)?;
+                self.g.wait(self.pf_join[1].expect("pf_join[1] set when pf_active"), false)?;
+                self.g.launch(
+                    self.k["combine_post_rows_s"],
+                    ((d as u32).div_ceil(256), t as u32, 1),
+                    256,
+                    0,
+                    &[Arg::P(r.stage), Arg::P(a), Arg::P(self.out0.ptr), Arg::I(d as i32), Arg::I(cpu_mask), Arg::I(n_aux as i32), Arg::I(inj_off), Arg::P(r.h), Arg::P(r.prev_mix + 16), Arg::P(r.mix)],
+                )?;
             } else {
-                self.g.launch(self.k["combine_post_rows"], ((d as u32).div_ceil(256), t as u32, 1), 256, 0, &args)?;
+                let args = [Arg::P(a), Arg::P(self.out0.ptr), Arg::P(d0), Arg::I(d as i32), Arg::I(cpu_mask), Arg::I(n_aux as i32), Arg::I(c2 as i32), Arg::I(c3 as i32), Arg::P(r.h), Arg::I(inj_off), Arg::P(r.prev_mix + 16), Arg::P(r.mix)];
+                if wave16a().comb && combine_post_rows16a_fits(d, a, self.out0.ptr, d0, r.h, n_aux, c2, c3, inj_off) {
+                    // Wave 16A `comb`: four elements a thread, float4 (volatile for the exchange slots) loads of every array
+                    self.g.launch(self.k["combine_post_rows16a"], (((d / 4) as u32).div_ceil(COMBINE16A_BLOCK), t as u32, 1), COMBINE16A_BLOCK, 0, &args)?;
+                } else {
+                    self.g.launch(self.k["combine_post_rows"], ((d as u32).div_ceil(256), t as u32, 1), 256, 0, &args)?;
+                }
             }
             self.post_ffn_done = true;
         } else {
@@ -3084,6 +3247,38 @@ impl<'m> GpuModel<'m> {
             &[
                 Arg::P(lo), Arg::P(x16), Arg::P(x16 + (t * ldx * 2) as u64), Arg::P(y), Arg::I(rows as i32), Arg::I(k as i32), Arg::I(t as i32), Arg::I(ldx as i32), Arg::I(ldy as i32),
                 Arg::P(hi), Arg::P(sc), Arg::P(d), Arg::I(rpg as i32), Arg::I(xgs as i32),
+            ],
+        )?;
+        Ok(true)
+    }
+
+    /// Wave 19B `obhc`: `gemv_q6k_hmma_launch` for the o_b projection with the closing attention `hc_post` in its epilogue
+    /// (`q6k_gemm_hmma75_m8_r16_obhc`, turing_custom.cuh): y stays unwritten and `h` [t][4][hcd] is updated in place from
+    /// the GEMM's output values, exactly hc_post_grid's bits. Only the plain m8_r16 kernel of the automatic plan applies
+    /// (arch 75, rpg = rows = ldy = hcd, no k512 / head replacement, up to 8 tokens); false, having launched nothing,
+    /// otherwise (the caller runs gemv_t_b_act and hc_post_launch).
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_q6k_hmma_obhc(&self, p: &[u64; 4], rows: usize, k: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize, rpg: usize, h: u64, mixes: u64, hcd: usize, reuse_act: bool) -> Result<bool> {
+        if self.g.arch != 75 || rows != hcd || ldy != hcd || rpg != rows {
+            return Ok(false);
+        }
+        let Some((bn, kn)) = self.q6k_hmma_plan(rows, k, ldx, t, rpg, 0) else { return Ok(false) };
+        if bn != 16 || kn != "q6k_gemm_hmma75_m8_r16" {
+            return Ok(false);
+        }
+        let [lo, hi, sc, d] = *p;
+        let x16 = self.actq.ptr; // [t][ldx] f16 rows, then the t f32 inverse scales
+        if !reuse_act {
+            self.q6k_act_launch(x, x16, ldx, t)?;
+        }
+        self.g.launch(
+            self.k["q6k_gemm_hmma75_m8_r16_obhc"],
+            ((rows as u32).div_ceil(16), 1, 1),
+            128,
+            0,
+            &[
+                Arg::P(lo), Arg::P(x16), Arg::P(x16 + (t * ldx * 2) as u64), Arg::P(y), Arg::I(rows as i32), Arg::I(k as i32), Arg::I(t as i32), Arg::I(ldx as i32), Arg::I(ldy as i32),
+                Arg::P(hi), Arg::P(sc), Arg::P(d), Arg::I(rpg as i32), Arg::I(0), Arg::P(h), Arg::P(mixes), Arg::I(hcd as i32),
             ],
         )?;
         Ok(true)
@@ -4575,6 +4770,10 @@ pub(crate) struct RowResidual {
     pub mix: u64,
     /// the rows of `x` whose f16 copy `actq` holds already (the ffn pre-norm launch made it); the shared expert's first GEMM takes it
     pub x_act: ActRows,
+    /// Wave 19B `comb`: device scratch the layer's exchange slots can be staged in (the step's `scratch.o`, dead after
+    /// o_b until the next layer's attention), its bytes, and whether `deferred` holds for this step's rows
+    pub stage: u64,
+    pub stage_bytes: usize,
 }
 
 /// byte offset of a layer's f32 routing weights after its i32 expert ids in the router scratch (`tmp2`): the ids of a full
@@ -5359,6 +5558,23 @@ mod verify_q6k_tests {
         assert_eq!(wave18b_parse(Some("topkb")), Wave18b { grid: false, compb: false, topkb: true });
         assert_eq!(wave18b_parse(Some("grid,compb,topkb")), Wave18b { grid: true, compb: true, topkb: true });
         assert_eq!(wave18b_parse(Some("bogus")), none);
+    }
+
+    /// DSX_WAVE19B words: `0` none, unset / `1` / `all` the measured default, `hc`, `comb`, `obhc` one each (and together together).
+    #[test]
+    fn wave19b_parse_words() {
+        let none = Wave19b::default();
+        assert_eq!(wave19b_parse(None), WAVE19B_DEFAULT);
+        assert_eq!(wave19b_parse(Some("1")), WAVE19B_DEFAULT);
+        assert_eq!(wave19b_parse(Some("all")), WAVE19B_DEFAULT);
+        assert_eq!(wave19b_parse(Some("on")), WAVE19B_DEFAULT);
+        assert_eq!(wave19b_parse(Some("0")), none);
+        assert_eq!(wave19b_parse(Some("off")), none);
+        assert_eq!(wave19b_parse(Some("hc")), Wave19b { hc: true, ..none });
+        assert_eq!(wave19b_parse(Some("comb")), Wave19b { comb: true, ..none });
+        assert_eq!(wave19b_parse(Some("obhc")), Wave19b { obhc: true, ..none });
+        assert_eq!(wave19b_parse(Some("hc,comb,obhc")), Wave19b { hc: true, comb: true, obhc: true });
+        assert_eq!(wave19b_parse(Some("bogus")), none);
     }
 
     /// `combine_post_rows16a` runs only with dim % 4 == 0 and every array and exchange slot 16-byte aligned
