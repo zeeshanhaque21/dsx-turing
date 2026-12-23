@@ -3597,3 +3597,5 @@ extern "C" __global__ void chase(const uint32_t *__restrict__ next, int steps, u
 
 // Wave 10A: fused launches of the batched decode step (hc mixes, activation conversions, the MoE half's end); last, they use helpers defined above
 #include "wave10a_kernels.cuh"
+// Wave 18B: GPU0 small-grid and per-stream kernels of the batched decode step (hc_post_grid, wider activation conversions, rope_pos_grid, the batched comp GEMV and topk_level); last, they use helpers defined above
+#include "wave18b_kernels.cuh"

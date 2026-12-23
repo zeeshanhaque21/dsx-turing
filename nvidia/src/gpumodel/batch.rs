@@ -45,11 +45,16 @@
 
 use anyhow::{Result, anyhow, ensure};
 
-use super::{ATTN_SPLITS_MAIN, ActRows, GpuModel, RowResidual, wave10_fuse};
+use super::{ATTN_SPLITS_MAIN, ActRows, GpuModel, RowResidual, wave10_fuse, wave18b};
 use crate::gguf::GType;
 use crate::gpu::{Arg, Buf, HostBuf, Kernel};
 use crate::handoff::MAX_BATCH;
 use crate::model::Model;
+use crate::topk::{BATCH_PACK, BatchRow};
+
+/// Streams one Wave 18B `compb` `gemv_q8r_sk1_batch` launch holds (`COMP_BATCH_PACK` in kernels/wave18b_kernels.cuh;
+/// the kernel takes the 8 (x, y) pairs as scalar pointer arguments).
+const COMP_BATCH: usize = 8;
 
 /// Per-layer persistent KV state owned by one concurrent sequence slot.
 pub struct SlotLayer {
@@ -1094,7 +1099,7 @@ impl GpuModel<'_> {
                 if fuse {
                     qr_act = act;
                 }
-                self.rope_rows(scratch.q.ptr, nh, hd, compressed, scratch.pos.ptr, b, false)?;
+                self.rope_pos_rows_18b(scratch.q.ptr, nh, hd, compressed, scratch.pos.ptr, b, false)?;
                 if !fuse {
                     self.gemv_t_b(&l.kv, scratch.x.ptr, scratch.kv.ptr, b)?;
                 }
@@ -1110,7 +1115,7 @@ impl GpuModel<'_> {
             if is_idx_src && active.iter().any(|&si| (slots[si].pos + 1) / ratio > 0) {
                 let (id, ih) = (c.idx_dim, c.idx_heads);
                 self.gemv_t_b_act(self.layers[li].idx_q_b.as_ref().unwrap(), scratch.qr.ptr, scratch.iq.ptr, b, qr_act)?;
-                self.rope_rows(scratch.iq.ptr, ih, id, true, scratch.pos.ptr, b, false)?;
+                self.rope_pos_rows_18b(scratch.iq.ptr, ih, id, true, scratch.pos.ptr, b, false)?;
                 self.fake_fp4(scratch.iq.ptr, b * ih * id, 32, false)?;
             }
             let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
@@ -1124,6 +1129,51 @@ impl GpuModel<'_> {
             let mut idx_pk = [IdxDesc::default(); IDX_PACK];
             let mut idx_slots = [0usize; IDX_PACK];
             let mut idx_rows = 0usize;
+            // Wave 18B `compb`: each compressed source layer's comp_kv / comp_gate for every active stream in one
+            // `gemv_q8r_sk1_batch` launch per role and chunk of up to 8 streams (in place of one `gemv_q8r_sk1` a stream:
+            // 56 launches/step -> 7 at B = 8). Only when the one-row `gemv` would pick `gemv_q8r_sk1` for the weights
+            // (`gemv_q8r_sk1_ok`); anything else keeps the per-stream launches. A ratio-1 layer's per-stream latents go to
+            // their own rows of `scratch.r` (free until 3e; only self.lat otherwise), the ratio-2 layers' to their slots.
+            let compb_layer = b > 1
+                && wave18b().compb
+                && compressed
+                && is_src
+                && self.layers[li].comp_kv.as_ref().is_some_and(|w| self.gemv_q8r_sk1_ok(w))
+                && (ratio == 1 || self.layers[li].comp_gate.as_ref().is_some_and(|w| self.gemv_q8r_sk1_ok(w)))
+                && (ratio > 1 || scratch.r.bytes >= b * hd * 4);
+            if compb_layer {
+                let l = &self.layers[li];
+                let wkv = l.comp_kv.as_ref().unwrap();
+                let wg = if ratio > 1 { l.comp_gate.as_ref() } else { None };
+                let mut kv_xy = [(0u64, 0u64); COMP_BATCH];
+                let mut g_xy = [(0u64, 0u64); COMP_BATCH];
+                let mut n = 0usize;
+                for (bi, &si) in active.iter().enumerate() {
+                    let x_i = scratch.x.ptr + (bi * d * 4) as u64;
+                    if ratio == 1 {
+                        kv_xy[n] = (x_i, scratch.r.ptr + (bi * hd * 4) as u64);
+                    } else {
+                        let slot = slots[si].pos % ratio;
+                        let (ks, ss) = slots[si].layers[li].comp_state.as_ref().unwrap();
+                        kv_xy[n] = (x_i, ks.ptr + (slot * hd * 4) as u64);
+                        g_xy[n] = (x_i, ss.ptr + (slot * hd * 4) as u64);
+                    }
+                    n += 1;
+                    if n == COMP_BATCH {
+                        self.gemv_q8r_sk1_batch_launch(wkv, &kv_xy, n)?;
+                        if let Some(gw) = wg {
+                            self.gemv_q8r_sk1_batch_launch(gw, &g_xy, n)?;
+                        }
+                        n = 0;
+                    }
+                }
+                if n > 0 {
+                    self.gemv_q8r_sk1_batch_launch(wkv, &kv_xy, n)?;
+                    if let Some(gw) = wg {
+                        self.gemv_q8r_sk1_batch_launch(gw, &g_xy, n)?;
+                    }
+                }
+            }
             for (bi, &si) in active.iter().enumerate() {
                 let sl = &mut slots[si];
                 let t = sl.pos;
@@ -1132,6 +1182,7 @@ impl GpuModel<'_> {
                 let kv_i = scratch.kv.ptr + (bi * hd * 4) as u64;
                 let o_i = scratch.o.ptr + (bi * nh * hd * 4) as u64;
                 let tokp_i = scratch.tokp.ptr + (bi * 256 * 4) as u64;
+                let lat_i = if compb_layer && ratio == 1 { scratch.r.ptr + (bi * hd * 4) as u64 } else { self.lat.ptr };
 
                 let l = &self.layers[li];
                 let win_ptr = sl.layers[li].window.ptr;
@@ -1151,14 +1202,18 @@ impl GpuModel<'_> {
                     let mut have_latent = false;
                     if is_src {
                         if ratio == 1 {
-                            self.gemv(l.comp_kv.as_ref().unwrap(), x_i, self.lat.ptr)?;
-                            self.rmsnorm(self.lat.ptr, l.comp_norm.as_ref().unwrap(), self.lat.ptr, hd, false)?;
+                            if !compb_layer {
+                                self.gemv(l.comp_kv.as_ref().unwrap(), x_i, self.lat.ptr)?;
+                            }
+                            self.rmsnorm(lat_i, l.comp_norm.as_ref().unwrap(), lat_i, hd, false)?;
                             have_latent = true;
                         } else {
                             let (ks, ss) = sl.layers[li].comp_state.as_ref().unwrap();
                             let slot = t % ratio;
-                            self.gemv(l.comp_kv.as_ref().unwrap(), x_i, ks.ptr + (slot * hd * 4) as u64)?;
-                            self.gemv(l.comp_gate.as_ref().unwrap(), x_i, ss.ptr + (slot * hd * 4) as u64)?;
+                            if !compb_layer {
+                                self.gemv(l.comp_kv.as_ref().unwrap(), x_i, ks.ptr + (slot * hd * 4) as u64)?;
+                                self.gemv(l.comp_gate.as_ref().unwrap(), x_i, ss.ptr + (slot * hd * 4) as u64)?;
+                            }
                             if (t + 1) % ratio == 0 {
                                 self.g.launch(self.k["compress_pool"], (1, 1, 1), 512, 0, &[Arg::P(ks.ptr), Arg::P(ss.ptr), Arg::P(self.lat.ptr), Arg::I(ratio as i32), Arg::I(hd as i32)])?;
                                 self.rmsnorm(self.lat.ptr, l.comp_norm.as_ref().unwrap(), self.lat.ptr, hd, false)?;
@@ -1175,20 +1230,20 @@ impl GpuModel<'_> {
                             // the indexer score of every stream runs in one launch and the topk after the loop
                             let iq_i = scratch.iq.ptr + (bi * c.idx_heads * c.idx_dim * 4) as u64;
                             let iw_i = scratch.iw.ptr + (bi * c.idx_heads * 4) as u64;
-                            let (kc, nvis, end) = self.indexer_pre_slot(li, sl, t, have_latent, x_i, iw_i, tokp_i)?;
+                            let (kc, nvis, end) = self.indexer_pre_slot(li, sl, t, have_latent, x_i, iw_i, tokp_i, lat_i)?;
                             let score = self.attn_part.ptr + (bi * idx_max_end * 4) as u64;
                             idx_pk[idx_rows] = IdxDesc { q: iq_i, k: kc, w: iw_i, score, n_vis: nvis, n: end as i32, pad: 0 };
                             idx_slots[idx_rows] = si;
                             idx_rows += 1;
                         } else {
-                            self.indexer_for_slot(li, sl, t, have_latent, x_i, scratch.iq.ptr + (bi * c.idx_heads * c.idx_dim * 4) as u64, tokp_i)?;
+                            self.indexer_for_slot(li, sl, t, have_latent, x_i, scratch.iq.ptr + (bi * c.idx_heads * c.idx_dim * 4) as u64, tokp_i, lat_i)?;
                         }
                     }
                     if have_latent {
-                        self.rope(self.lat.ptr, 1, hd, true, t + 1 - ratio, false)?;
-                        self.fake_fp4(self.lat.ptr, hd, 16, true)?;
+                        self.rope(lat_i, 1, hd, true, t + 1 - ratio, false)?;
+                        self.fake_fp4(lat_i, hd, 16, true)?;
                         let n = sl.layers[li].n_comp;
-                        self.store_bf16(self.lat.ptr, sl.layers[li].comp_cache.as_ref().unwrap().ptr + (n * hd * 2) as u64, hd)?;
+                        self.store_bf16(lat_i, sl.layers[li].comp_cache.as_ref().unwrap().ptr + (n * hd * 2) as u64, hd)?;
                         sl.layers[li].n_comp += 1;
                     }
                     n_comp_rows = sl.topk_k;
@@ -1240,10 +1295,59 @@ impl GpuModel<'_> {
                     0,
                     &[Arg::Raw(idx_pk.as_ptr() as usize), Arg::I(c.idx_heads as i32), Arg::I(c.idx_dim as i32)],
                 )?;
-                for r in 0..idx_rows {
-                    let si = idx_slots[r];
-                    let dsc = idx_pk[r];
-                    self.indexer_topk_slot(li, &mut slots[si], dsc.score, dsc.n as usize)?;
+                // Wave 18B `topkb`: the single-level topk (and, on the candidate layer, block-max) levels of every stream
+                // of this layer in one `topk_level_batch` launch (72 launches/step -> 9 at B = 8), per-stream descriptors
+                // by value; multi-level rows and the grid-wide block-max path fall back to the per-stream launches.
+                let bs = c.cand_block;
+                let mut done = false;
+                if wave18b().topkb && idx_rows > 1 && idx_rows <= BATCH_PACK {
+                    let mut rows_blk = [BatchRow::default(); BATCH_PACK];
+                    let mut rows_top = [BatchRow::default(); BATCH_PACK];
+                    for r in 0..idx_rows {
+                        let si = idx_slots[r];
+                        let dsc = idx_pk[r];
+                        let end = dsc.n as usize;
+                        let nb = end.div_ceil(bs) as i32;
+                        let sl = &slots[si];
+                        rows_blk[r] = BatchRow {
+                            scores: dsc.score,
+                            keep: sl.keep.ptr,
+                            lds: dsc.n,
+                            ldin: nb,
+                            n: dsc.n,
+                            ldk: nb,
+                            ..Default::default()
+                        };
+                        let mask = if li > c.cand_layer { sl.keep.ptr } else { 0 };
+                        rows_top[r] = BatchRow {
+                            scores: dsc.score,
+                            mask,
+                            pos: sl.comp_idx.ptr,
+                            lds: dsc.n,
+                            ldm: nb,
+                            ldin: dsc.n,
+                            n: dsc.n,
+                            ..Default::default()
+                        };
+                    }
+                    let blk_ok = li != c.cand_layer || crate::topk::batch_ok(&rows_blk[..idx_rows], c.cand_blocks, bs, 1);
+                    if blk_ok && crate::topk::batch_ok(&rows_top[..idx_rows], c.idx_topk, bs, 0) {
+                        if li == c.cand_layer {
+                            self.topk.batch(&self.g, &rows_blk[..idx_rows], c.cand_blocks, bs, 1)?;
+                        }
+                        self.topk.batch(&self.g, &rows_top[..idx_rows], c.idx_topk, bs, 0)?;
+                        for r in 0..idx_rows {
+                            slots[idx_slots[r]].topk_k = c.idx_topk.min(idx_pk[r].n as usize);
+                        }
+                        done = true;
+                    }
+                }
+                if !done {
+                    for r in 0..idx_rows {
+                        let si = idx_slots[r];
+                        let dsc = idx_pk[r];
+                        self.indexer_topk_slot(li, &mut slots[si], dsc.score, dsc.n as usize)?;
+                    }
                 }
             }
             if bidx {
@@ -1374,13 +1478,13 @@ impl GpuModel<'_> {
                 let nr = b * oa_rows;
                 if wave10_fuse() && self.q6k_fusable(&l.o_b, b) && l.o_b.cols == oa_rows && oa_rows % 8 == 0 {
                     // bf16 rounding of o_a's rows and o_b's f16 copy of them in one launch (DSX_WAVE10_FUSE)
-                    self.g.launch(self.k["round_act_f16"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.r.ptr), Arg::P(self.actq.ptr), Arg::I(oa_rows as i32)])?;
+                    self.round_act_launch(scratch.r.ptr, self.actq.ptr, oa_rows, b)?;
                     self.gemv_t_b_act(&l.o_b, scratch.r.ptr, scratch.a.ptr, b, Some((scratch.r.ptr, oa_rows, b)))?;
                 } else {
                     self.g.launch(self.k["round_bf16"], ((nr as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(scratch.r.ptr), Arg::I(nr as i32)])?;
                     self.gemv_t_b(&l.o_b, scratch.r.ptr, scratch.a.ptr, b)?;
                 }
-                self.g.launch(self.k["hc_post"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.a.ptr), Arg::P(scratch.mix_a.ptr), Arg::I(d as i32)])?;
+                self.hc_post_launch(scratch.h.ptr, scratch.a.ptr, scratch.mix_a.ptr, d, b)?;
             }
 
             // 3f. Batched FFN pre-norm, mixes, MoE (GPU0 + GPU1 + Broadwell multi-token CPU!), and hc_post.
@@ -1397,7 +1501,7 @@ impl GpuModel<'_> {
             self.moe_fast_rows(li, scratch.x.ptr, scratch.a.ptr, b, Some(RowResidual { h: scratch.h.ptr, prev_mix: scratch.mix_f(li + 1), mix: scratch.mix_f(li), x_act: ffn_act }))?;
             // DSX_WAVE10_FUSE: the closing hc_post ran inside the combine launch (`combine_post_rows`)
             if !std::mem::take(&mut self.post_ffn_done) {
-                self.g.launch(self.k["hc_post"], (b as u32, 1, 1), 256, 0, &[Arg::P(scratch.h.ptr), Arg::P(scratch.a.ptr), Arg::P(scratch.mix_f(li)), Arg::I(d as i32)])?;
+                self.hc_post_launch(scratch.h.ptr, scratch.a.ptr, scratch.mix_f(li), d, b)?;
             }
             if dump {
                 // same files as the native step (`gpu_p{pos}_l{li}.bin`), tag `bat{row}`: each row's residual after the layer
@@ -1581,11 +1685,66 @@ impl GpuModel<'_> {
         self.g.launch(self.k["hc_finish_w"], ((b as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(out), Arg::P(fnw.1.ptr), Arg::P(fnw.2.ptr), Arg::F(c.hc_eps), Arg::I(c.sinkhorn_iters as i32), Arg::I(b as i32)])
     }
 
+    /// Wave 18B `grid`: `rope_pos_grid` with the (head, pair) loop split over grid.y (`ceil(heads * rd / 2 / 256)` blocks a
+    /// row) in place of `rope_pos` (one block a row); bit-identical (every pair independent), `rope_pos` when the word is off.
+    fn rope_pos_rows_18b(&self, x: u64, heads: usize, hd: usize, compressed: bool, pos: u64, rows: usize, inverse: bool) -> Result<()> {
+        if !wave18b().grid {
+            return self.rope_rows(x, heads, hd, compressed, pos, rows, inverse);
+        }
+        let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
+        let rd = self.m.cfg.rope_dim;
+        let splits = ((heads * rd / 2) as u32).div_ceil(256).max(1);
+        self.g.launch(
+            self.k["rope_pos_grid"],
+            (rows as u32, splits, 1),
+            256,
+            0,
+            &[Arg::P(x), Arg::P(f.ptr), Arg::I(heads as i32), Arg::I(hd as i32), Arg::I(rd as i32), Arg::I((heads * hd) as i32), Arg::P(pos), Arg::I(inverse as i32)],
+        )
+    }
+
+    /// Wave 18B `grid`: `hc_post_grid` (grid (ceil(d / 256), b), block 256) in place of `hc_post` (grid (b, 1)); the same
+    /// `hc_post_elem` per element, so bit-identical. Falls back to `hc_post` with the word off.
+    fn hc_post_launch(&self, h: u64, x: u64, mixes: u64, d: usize, b: usize) -> Result<()> {
+        if wave18b().grid {
+            return self.g.launch(
+                self.k["hc_post_grid"],
+                ((d as u32).div_ceil(256), b as u32, 1),
+                256,
+                0,
+                &[Arg::P(h), Arg::P(x), Arg::P(mixes), Arg::I(d as i32)],
+            );
+        }
+        self.g.launch(self.k["hc_post"], (b as u32, 1, 1), 256, 0, &[Arg::P(h), Arg::P(x), Arg::P(mixes), Arg::I(d as i32)])
+    }
+
+    /// Wave 18B `grid`: `round_act_f16_b512` (block 512, float4 rounding, same row max and conversion) in place of
+    /// `round_act_f16` (block 256) when ldx % 8 == 0 and the rows are 16-byte aligned (both already required by
+    /// `act_f16_row`); bit-identical.
+    fn round_act_launch(&self, x: u64, y: u64, ldx: usize, b: usize) -> Result<()> {
+        let wide = wave18b().grid && ldx % 8 == 0 && x % 16 == 0 && y % 16 == 0;
+        let (kn, block) = if wide { ("round_act_f16_b512", 512u32) } else { ("round_act_f16", 256u32) };
+        self.g.launch(self.k[kn], (b as u32, 1, 1), block, 0, &[Arg::P(x), Arg::P(y), Arg::I(ldx as i32)])
+    }
+
+    /// One Wave 18B `compb` launch: n <= COMP_BATCH streams of `w`'s Q8R GEMV in a single `gemv_q8r_sk1_batch` launch
+    /// (grid (rows, n), block 128; the (x, y) pairs as scalar pointer arguments, 0 HtoD copies). Same per-stream arithmetic
+    /// as `gemv_q8r_sk1` (the one-row `gemv` call it replaces), bit-identical.
+    fn gemv_q8r_sk1_batch_launch(&self, w: &super::DMat, xy: &[(u64, u64); COMP_BATCH], n: usize) -> Result<()> {
+        let (wp, sp, _) = w.ptrs(0);
+        let mut args = vec![Arg::I(n as i32), Arg::P(wp), Arg::I(w.rows as i32), Arg::I(w.cols as i32), Arg::P(sp)];
+        for &(x, y) in xy {
+            args.push(Arg::P(x));
+            args.push(Arg::P(y));
+        }
+        self.g.launch(self.k["gemv_q8r_sk1_batch"], (w.rows as u32, n as u32, 1), 128, 0, &args)
+    }
+
     /// One stream's indexer query projection weights and (when `have_latent`) its new idx_cache row: the per-stream part
     /// of `indexer_for_slot`, with the idx_proj output written to `iw_i` (the per-stream launch writes `self.iw`; Wave
     /// 16A `idx` batches the scores of every stream and gives each its own `scratch.iw` row). Returns `(k, n_vis, end)`.
     #[allow(clippy::too_many_arguments)]
-    fn indexer_pre_slot(&self, li: usize, sl: &mut KvSlot, t: usize, have_latent: bool, x_i: u64, iw_i: u64, tokp_i: u64) -> Result<(u64, u64, usize)> {
+    fn indexer_pre_slot(&self, li: usize, sl: &mut KvSlot, t: usize, have_latent: bool, x_i: u64, iw_i: u64, tokp_i: u64, lat: u64) -> Result<(u64, u64, usize)> {
         let m = self.m;
         let c = &m.cfg;
         let ratio = m.layers[li].ratio;
@@ -1593,7 +1752,7 @@ impl GpuModel<'_> {
         let l = &self.layers[li];
         if c.kv_sources.contains(&li) {
             if have_latent {
-                self.gemv(l.idx_k.as_ref().unwrap(), self.lat.ptr, self.tmp.ptr)?;
+                self.gemv(l.idx_k.as_ref().unwrap(), lat, self.tmp.ptr)?;
                 self.rmsnorm(self.tmp.ptr, l.idx_k_norm.as_ref().unwrap(), self.tmp.ptr, id, false)?;
                 self.rope(self.tmp.ptr, 1, id, true, t + 1 - ratio, false)?;
                 self.fake_fp4(self.tmp.ptr, id, 32, false)?;
@@ -1636,9 +1795,10 @@ impl GpuModel<'_> {
         x_i: u64,
         iq_i: u64,
         tokp_i: u64,
+        lat: u64,
     ) -> Result<()> {
         let (id, nh) = (self.m.cfg.idx_dim, self.m.cfg.idx_heads);
-        let (kc, nvis, end) = self.indexer_pre_slot(li, sl, t, have_latent, x_i, self.iw.ptr, tokp_i)?;
+        let (kc, nvis, end) = self.indexer_pre_slot(li, sl, t, have_latent, x_i, self.iw.ptr, tokp_i, lat)?;
         // this stream's queries (projected, roped and rounded for all streams by the layer loop): iq_i
         self.g.launch(
             self.k["indexer_score"],
