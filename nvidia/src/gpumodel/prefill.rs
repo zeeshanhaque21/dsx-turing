@@ -337,6 +337,11 @@ pub struct PrefillBufs {
     /// x shipped to the aux GPUs (prefill_moe_aux): the copy's event and pinned f16 staging
     ev_x: crate::gpu::Event,
     x_host: crate::gpu::HostBuf,
+    /// Wave 18C `ship`: the layer's f16 x the par stream copies to `x_host`; separate from `act16`, which the shared
+    /// expert's GEMMs overwrite on the main stream
+    ship16: Buf,
+    /// Wave 18C `ship`: recorded on the main stream before the par-stream shipment forks
+    ev_ship: crate::gpu::Event,
     /// pinned staging for small per-layer uploads (positions, index rows), bump-allocated within a pass
     stage: crate::gpu::HostBuf,
     stage_off: std::cell::Cell<usize>,
@@ -790,6 +795,73 @@ fn pre_link_agg(agg: f64, n: usize) -> f64 {
         agg
     }
 }
+
+/// DSX_WAVE18C (read once): Wave 18C's prefill switches. `0` / `off` = the pre-18C path; unset / `1` / `all` = the verified
+/// winners (`WAVE18C_DEFAULT`); else a comma-separated list of words:
+/// - `ship`: `prefill_ship_x` runs its `to_f16` and device->host copy on the par stream (from a dedicated `ship16`
+///   buffer), overlapping the shared expert GEMMs on the main stream instead of serializing the main stream behind the
+///   copy. Copy only: the bytes shipped are unchanged.
+/// - `pack`: the CPU job's `x` rows are copied into `job.x` in parallel across host threads (same bytes, same order).
+///   Opt-in: measured 0.05 s serial against 0.08 s parallel over a 4K pass's 40 layers (the ~1-2 ms/layer copy sits under
+///   the shared expert), so it is not in the default.
+/// - `pack_prof`: with DSX_PROF set, print a packed pass's section times (MoE, attention, Engram, head) once per pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct Wave18c {
+    pub ship: bool,
+    pub pack: bool,
+    pub pack_prof: bool,
+}
+
+/// the verified winner: `ship` (measured on the rig); `pack_prof` is the DSX_PROF packed-pass report
+const WAVE18C_DEFAULT: Wave18c = Wave18c { ship: true, pack: false, pack_prof: true };
+
+fn wave18c_parse(v: Option<&str>) -> Wave18c {
+    match v {
+        None | Some("1") | Some("all") => WAVE18C_DEFAULT,
+        Some("0") | Some("off") => Wave18c::default(),
+        Some(s) => {
+            let mut w = Wave18c::default();
+            for it in s.split(',') {
+                match it.trim() {
+                    "ship" => w.ship = true,
+                    "pack" => w.pack = true,
+                    "pack_prof" => w.pack_prof = true,
+                    _ => {}
+                }
+            }
+            w
+        }
+    }
+}
+
+fn wave18c() -> Wave18c {
+    static W: std::sync::OnceLock<Wave18c> = std::sync::OnceLock::new();
+    *W.get_or_init(|| wave18c_parse(std::env::var("DSX_WAVE18C").ok().as_deref()))
+}
+
+/// `job.x` for the CPU job: the rows `rows` of `xsrc` (width `d`) copied back to back, in parallel across host threads;
+/// same bytes in the same order as the serial copy. A row may repeat (a row in several windows): each entry copies it.
+fn pack_rows_x_par(rows: &[usize], xsrc: &[f32], d: usize) -> Vec<f32> {
+    let total = rows.len();
+    if total == 0 {
+        return vec![];
+    }
+    let mut xs = vec![0f32; total * d];
+    let nt = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 16).min(total);
+    let per = total.div_ceil(nt);
+    std::thread::scope(|sc| {
+        for (t, dst) in xs.chunks_mut(per * d).enumerate() {
+            let g0 = t * per;
+            sc.spawn(move || {
+                for (i, row) in dst.chunks_mut(d).enumerate() {
+                    let r = rows[g0 + i];
+                    row.copy_from_slice(&xsrc[r * d..(r + 1) * d]);
+                }
+            });
+        }
+    });
+    xs
+}
 // host-end
 
 /// tokens per pass of the decode kernels over prefill's few-token resident experts
@@ -905,8 +977,15 @@ impl PrefillBufs {
                 let (slot, slots) = ring_plan(m);
                 Ring::new(g, slot, slots)?
             },
-            ev_x: g.event()?,
+            ev_x: {
+                let e = g.event()?;
+                // recorded once so every stream wait on it (including the main stream's after-layer wait) has a record
+                g.record(e, false)?;
+                e
+            },
             x_host: crate::gpu::HostBuf::new(tmax * c.dim * 2)?,
+            ship16: g.alloc(tmax * c.dim * 2)?,
+            ev_ship: g.event()?,
             stage: crate::gpu::HostBuf::new(if o2.is_some() { 32 << 20 } else { 8 << 20 })?,
             stage_off: std::cell::Cell::new(0),
             out: f(tmax * c.dim)?,
@@ -929,10 +1008,22 @@ impl GpuModel<'_> {
     /// queued here; prefill_moe_aux waits for the copy's event once the main GPU's shared expert is queued behind it.
     fn prefill_ship_x(&self, pb: &PrefillBufs, x: u64, n: usize) -> Result<()> {
         let d = self.m.cfg.dim;
-        self.g.launch(self.k["to_f16"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(x), Arg::P(pb.act16.ptr), Arg::I((n * d) as i32)])?;
         let xh = unsafe { std::slice::from_raw_parts_mut(pb.x_host.host_ptr() as *mut u16, n * d) };
-        self.g.dtoh(xh, pb.act16.ptr)?;
-        self.g.record(pb.ev_x, false)
+        if wave18c().ship {
+            // Wave 18C `ship`: `to_f16` and the copy to pinned host memory run on the par stream (otherwise idle during
+            // prefill), off the main stream the shared expert GEMMs follow on. The source is `ship16`, which the main
+            // stream never writes; each layer's end waits for `ev_x` on the main stream before the next layer's
+            // attention half can overwrite `x` (the aux GPUs still wait on the same `ev_x`).
+            self.g.bind();
+            self.g.par_after_main(pb.ev_ship)?;
+            self.g.launch_par(self.k["to_f16"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(x), Arg::P(pb.ship16.ptr), Arg::I((n * d) as i32)])?;
+            self.g.dtoh_par(xh, pb.ship16.ptr)?;
+            self.g.record_par(pb.ev_x)
+        } else {
+            self.g.launch(self.k["to_f16"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(x), Arg::P(pb.act16.ptr), Arg::I((n * d) as i32)])?;
+            self.g.dtoh(xh, pb.act16.ptr)?;
+            self.g.record(pb.ev_x, false)
+        }
     }
 
     /// expert (li, e)'s raw gate, up and down weights: the arena's copy, else the file's
@@ -1569,6 +1660,12 @@ impl GpuModel<'_> {
                 *self.prof.as_mut().unwrap().entry("prefill moe").or_default() += tq.elapsed().as_secs_f64();
             }
             self.g.launch(self.k["hc_post"], (n as u32, 1, 1), 256, 0, &[Arg::P(hrow(pb.h.ptr, hc * d)), Arg::P(hrow(pb.a.ptr, d)), Arg::P(hrow(pb.mix_f.ptr, 24)), Arg::I(d as i32)])?;
+            if wave18c().ship {
+                // Wave 18C `ship`: the par-stream shipment read this layer's `x`; finish it before the next layer's
+                // attention half (or the final logits' row) overwrites `x`
+                self.g.bind();
+                self.g.wait(pb.ev_x, false)?;
+            }
             if let Some(g) = self.lp.as_ref() {
                 if vi == g.anchor_visit() && last {
                     // the rows the first later pass enters with (later passes use fewer)
@@ -2250,6 +2347,7 @@ impl GpuModel<'_> {
         // windows as hold an expert it is routed to); empty: the job's rows are the chunk's
         let mut cpu_rows: Vec<usize> = vec![];
         if cpu_job {
+            let t_wait = std::time::Instant::now();
             let xpinned: Option<&[f32]> = match o2 {
                 Some(o2) if dl_started => {
                     // the par copy into x32_host must be done before the host reads it (and before a later layer
@@ -2261,6 +2359,10 @@ impl GpuModel<'_> {
                 }
                 _ => None,
             };
+            if self.prof.is_some() {
+                *self.prof.as_mut().unwrap().entry("prefill moe . cpu job x wait").or_default() += t_wait.elapsed().as_secs_f64();
+            }
+            let t_pack = std::time::Instant::now();
             let mut job = crate::handoff::PrefillJob {
                 layer: li,
                 n,
@@ -2270,15 +2372,30 @@ impl GpuModel<'_> {
             };
             let xsrc: &[f32] = xpinned.unwrap_or(&job.x);
             if opt && !dry {
+                let t_win = std::time::Instant::now();
                 let mw = if cpu_spans.iter().any(|&(e, _, _)| crate::t16::k2(ml.experts[e].gate.ty).is_some()) { crate::cpu::moe::PREFILL_WINDOW } else { crate::cpu::moe::MAX_TOKENS };
                 let ex: Vec<(usize, &[i32], &[f32])> = cpu_spans.iter().map(|&(e, off, nt)| (e, &all_rows[off..off + nt], &all_w[off..off + nt])).collect();
-                let mut xs = Vec::with_capacity(n * d);
+                // windows first (the window layout does not depend on x), then the job's x: each window's rows one after
+                // the other (`cpu_rows` is that order); Wave 18C `pack` copies them across host threads, same bytes
                 for win in pack_cpu_windows(&ex, mw) {
                     job.windows.push((cpu_rows.len(), win.rows.len(), win.ids, win.w));
-                    for &r in &win.rows {
+                    cpu_rows.extend(win.rows);
+                }
+                if self.prof.is_some() {
+                    *self.prof.as_mut().unwrap().entry("prefill moe . cpu job windows (host)").or_default() += t_win.elapsed().as_secs_f64();
+                }
+                let t_xs = std::time::Instant::now();
+                let xs = if wave18c().pack {
+                    pack_rows_x_par(&cpu_rows, xsrc, d)
+                } else {
+                    let mut xs = Vec::with_capacity(cpu_rows.len() * d);
+                    for &r in &cpu_rows {
                         xs.extend_from_slice(&xsrc[r * d..(r + 1) * d]);
                     }
-                    cpu_rows.extend(win.rows);
+                    xs
+                };
+                if self.prof.is_some() {
+                    *self.prof.as_mut().unwrap().entry("prefill moe . cpu job xs copy (host)").or_default() += t_xs.elapsed().as_secs_f64();
                 }
                 job.n = cpu_rows.len();
                 job.x = xs;
@@ -2309,6 +2426,9 @@ impl GpuModel<'_> {
                 }
             }
             self.worker.as_ref().unwrap().pre.submit(job);
+            if self.prof.is_some() {
+                *self.prof.as_mut().unwrap().entry("prefill moe . cpu job pack (host)").or_default() += t_pack.elapsed().as_secs_f64();
+            }
         }
         if let (Some(o2), true, false) = (o2, dl_started, dl_waited) {
             // no CPU job took the copy: wait for it before returning, so neither the next layer overwriting x nor its
@@ -2624,6 +2744,8 @@ impl GpuModel<'_> {
     }
 
     fn prefill_packed_pass(&mut self, pb: &PrefillBufs, slots: &mut [KvSlot], seqs: &[PackedSeq<'_>]) -> Result<Vec<Option<Vec<f32>>>> {
+        let t_pass = std::time::Instant::now();
+        let prof0 = if wave18c().pack_prof { self.prof.clone() } else { None };
         self.mark_tp2_kv_dirty();
         if let Some(t) = self.tier {
             t.note_busy();
@@ -2732,9 +2854,13 @@ impl GpuModel<'_> {
         let mut out: Vec<Option<Vec<f32>>> = vec![None; seqs.len()];
         if lay.fin0 == total {
             self.g.sync()?;
+            if wave18c().pack_prof {
+                packed_prof_report(&self.prof, &prof0, ord.len(), total, t_pass.elapsed().as_secs_f64() * 1e3);
+            }
             return Ok(out);
         }
         // the head on the last row of each sequence that ends its prompt: the same ops as a single sequence's pass
+        let t_head = std::time::Instant::now();
         for (k, s) in ord.iter().enumerate() {
             if !s.last {
                 continue;
@@ -2745,6 +2871,10 @@ impl GpuModel<'_> {
             self.rms_rows(off(pb.x.ptr, d), &self.out_norm, off(pb.x.ptr, d), d, 1, false)?;
             self.gemv(&self.head, off(pb.x.ptr, d), pb.logits.ptr)?;
             out[lay.order[k]] = Some(self.g.download(pb.logits.ptr, c.vocab)?);
+        }
+        self.prof_mark("prefill packed head", t_head)?;
+        if wave18c().pack_prof {
+            packed_prof_report(&self.prof, &prof0, ord.len(), total, t_pass.elapsed().as_secs_f64() * 1e3);
         }
         Ok(out)
     }
@@ -2773,17 +2903,24 @@ impl GpuModel<'_> {
             self.cur_pass = pass;
             self.prefill_prefetch(pb, li, n)?;
             if let Some(eidx) = c.engram_layers.iter().position(|&x| x == li) {
+                let t_eng = std::time::Instant::now();
                 self.prefill_engram(pb, li, eidx, total, 0, rx)?;
+                self.prof_mark("prefill packed engram", t_eng)?;
             }
             let hrow = |base: u64, width: usize| base + (r0 * width * 4) as u64;
-            // attention half
+            // attention half (Wave 18C `pack_prof`: DSX_PROF breaks it into hoisted dense projections and the
+            // per-sequence loop that calls `prefill_attention` once per sequence)
+            let t_attn = std::time::Instant::now();
             let l = &self.layers[li];
             self.hc_mixes_rows(&l.hc_attn, hrow(pb.h.ptr, hc * d), hrow(pb.mix_a.ptr, 24), n)?;
             self.g.launch(self.k["hc_pre"], (n as u32, 1, 1), 256, 0, &[Arg::P(hrow(pb.h.ptr, hc * d)), Arg::P(hrow(pb.mix_f.ptr, 24)), Arg::I(0), Arg::P(hrow(pb.x.ptr, d)), Arg::I(d as i32)])?;
             self.rms_rows(hrow(pb.x.ptr, d), &l.attn_norm, hrow(pb.x.ptr, d), d, n, true)?;
             if hoist {
+                let t_proj = std::time::Instant::now();
                 self.attn_hoist_pre(pb, li, r0, n)?;
+                self.prof_mark("prefill packed attention . projections", t_proj)?;
             }
+            let t_seq = std::time::Instant::now();
             for (k, s) in ord.iter().enumerate() {
                 if !enc && !s.last {
                     continue;
@@ -2794,21 +2931,65 @@ impl GpuModel<'_> {
                 self.swap_slot(slot);
                 r?;
             }
+            self.prof_mark("prefill packed attention . per-seq", t_seq)?;
             if hoist {
+                let t_proj = std::time::Instant::now();
                 self.attn_post(pb, li, r0, n, r0)?;
+                self.prof_mark("prefill packed attention . projections", t_proj)?;
             }
             self.g.launch(self.k["hc_post"], (n as u32, 1, 1), 256, 0, &[Arg::P(hrow(pb.h.ptr, hc * d)), Arg::P(hrow(pb.a.ptr, d)), Arg::P(hrow(pb.mix_a.ptr, 24)), Arg::I(d as i32)])?;
+            self.prof_mark("prefill packed attention", t_attn)?;
             // ffn half
             let l = &self.layers[li];
             self.g.launch(self.k["hc_pre"], (n as u32, 1, 1), 256, 0, &[Arg::P(hrow(pb.h.ptr, hc * d)), Arg::P(hrow(pb.mix_a.ptr, 24)), Arg::I(0), Arg::P(hrow(pb.x.ptr, d)), Arg::I(d as i32)])?;
             self.hc_mixes_rows(&l.hc_ffn, hrow(pb.h.ptr, hc * d), hrow(pb.mix_f.ptr, 24), n)?;
             self.rms_rows(hrow(pb.x.ptr, d), &l.ffn_norm, hrow(pb.x.ptr, d), d, n, true)?;
+            let t_moe = std::time::Instant::now();
             self.prefill_moe(pb, li, r0, n)?;
+            self.prof_mark("prefill packed moe", t_moe)?;
             self.g.launch(self.k["hc_post"], (n as u32, 1, 1), 256, 0, &[Arg::P(hrow(pb.h.ptr, hc * d)), Arg::P(hrow(pb.a.ptr, d)), Arg::P(hrow(pb.mix_f.ptr, 24)), Arg::I(d as i32)])?;
+            if wave18c().ship {
+                // Wave 18C `ship`: the par-stream shipment read this layer's `x`; finish it before the next layer's
+                // attention half (or the head's rows) overwrites `x`
+                self.g.bind();
+                self.g.wait(pb.ev_x, false)?;
+            }
         }
         (self.cur_visit, self.cur_pass, self.cur_lora) = (0, 0, None);
         Ok(())
     }
+}
+
+/// Wave 18C `pack_prof` (under DSX_PROF): one packed pass's section times since `before`, in ms. The pass sections
+/// (`prefill packed moe` / `attention` / `engram` / `head`) are `prof_mark` entries; the host CPU-job pack and x wait
+/// are wall-clock entries from `prefill_moe`, and the MoE's inner sections are its own `prof_mark` entries. `other` is
+/// whatever of the pass's wall time the sections do not account for (table/embedding prep, hc/norm scaffolding, side syncs).
+fn packed_prof_report(
+    prof: &Option<std::collections::BTreeMap<&'static str, f64>>,
+    before: &Option<std::collections::BTreeMap<&'static str, f64>>,
+    seqs: usize,
+    rows: usize,
+    total_ms: f64,
+) {
+    let (Some(p), Some(b)) = (prof, before) else { return };
+    let ms = |k: &str| (p.get(k).copied().unwrap_or(0.0) - b.get(k).copied().unwrap_or(0.0)) * 1e3;
+    let (moe, attn, eng, head) = (ms("prefill packed moe"), ms("prefill packed attention"), ms("prefill packed engram"), ms("prefill packed head"));
+    eprintln!(
+        "prefill packed prof: {seqs} seqs, {rows} rows, {total_ms:.0} ms total: moe {moe:.0} ms (router+shared+aux ship {:.0}, expert loops {:.0}, wait aux GPUs + add {:.0}, wait CPU experts {:.0}, cpu job x wait {:.0}, cpu job pack host {:.0} (windows {:.0}, xs copy {:.0})), attention {attn:.0} ms (dense projections {:.0}, per-seq {:.0}; sparse_attn kernel {:.0}, indexer {:.0}), engram {eng:.0} ms, head {head:.0} ms, other/dense {:.0} ms",
+        ms("prefill moe . router+shared+aux ship"),
+        ms("prefill moe . expert loops"),
+        ms("prefill moe . wait aux GPUs + add"),
+        ms("prefill moe . wait CPU experts"),
+        ms("prefill moe . cpu job x wait"),
+        ms("prefill moe . cpu job pack (host)"),
+        ms("prefill moe . cpu job windows (host)"),
+        ms("prefill moe . cpu job xs copy (host)"),
+        ms("prefill packed attention . projections"),
+        ms("prefill packed attention . per-seq"),
+        ms("prefill . sparse_attn kernel"),
+        ms("prefill . indexer"),
+        (total_ms - moe - attn - eng - head).max(0.0),
+    );
 }
 
 /// One Engram layer's rows for the last `tn` tokens of `hist`, in per-token order ([tn][(ngram-1)*heads][dim]).
@@ -3377,6 +3558,36 @@ mod opt_tests {
         assert_eq!(wave17p_parse(Some("bogus")), none);
         // the shipped default is the r2n word alone
         assert_eq!(WAVE17P_DEFAULT, Wave17p { r2n: true, ..none });
+    }
+
+    /// DSX_WAVE18C words: `0` none, unset / `1` / `all` the verified defaults, else the listed ones
+    #[test]
+    fn wave18c_parse_words() {
+        let none = Wave18c::default();
+        assert_eq!(wave18c_parse(None), WAVE18C_DEFAULT);
+        assert_eq!(wave18c_parse(Some("1")), WAVE18C_DEFAULT);
+        assert_eq!(wave18c_parse(Some("all")), WAVE18C_DEFAULT);
+        assert_eq!(wave18c_parse(Some("0")), none);
+        assert_eq!(wave18c_parse(Some("off")), none);
+        assert_eq!(wave18c_parse(Some("ship")), Wave18c { ship: true, ..none });
+        assert_eq!(wave18c_parse(Some("pack")), Wave18c { pack: true, ..none });
+        assert_eq!(wave18c_parse(Some("pack_prof")), Wave18c { pack_prof: true, ..none });
+        assert_eq!(wave18c_parse(Some("ship,pack")), Wave18c { ship: true, pack: true, ..none });
+        assert_eq!(wave18c_parse(Some(" ship , pack_prof ")), Wave18c { ship: true, pack_prof: true, ..none });
+        assert_eq!(wave18c_parse(Some("bogus")), none);
+        assert!(WAVE18C_DEFAULT.ship && !WAVE18C_DEFAULT.pack && WAVE18C_DEFAULT.pack_prof);
+    }
+
+    /// the parallel CPU-job x copy writes the same rows, in the same order, as the serial copy (repeated rows included)
+    #[test]
+    fn packed_rows_x_matches_the_serial_copy() {
+        let d = 37;
+        let xsrc: Vec<f32> = (0..50 * d).map(|i| (i as f64 * 0.25) as f32).collect();
+        let rows = [3usize, 17, 3, 0, 49, 17, 2, 48, 1, 3, 17, 49, 5, 5, 5];
+        let want: Vec<f32> = rows.iter().flat_map(|&r| xsrc[r * d..(r + 1) * d].iter().copied()).collect();
+        assert_eq!(pack_rows_x_par(&rows, &xsrc, d), want);
+        assert_eq!(pack_rows_x_par(&[7usize], &xsrc, d), xsrc[7 * d..8 * d]);
+        assert_eq!(pack_rows_x_par(&[], &xsrc, d), Vec::<f32>::new());
     }
 
     /// the n-scaled R2 cost and link aggregate: flat below 1024 rows, 200 us / 9.06/11.67 x at 4096, linear between
