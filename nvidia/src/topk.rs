@@ -21,10 +21,62 @@ pub struct Rows {
 pub struct TopK {
     level: Kernel,
     bmax: Kernel,
+    /// `topk_level_batch` (kernels/wave18b_kernels.cuh): single-level topk / blocks of up to `BATCH_PACK` rows in one launch
+    batch: Kernel,
 }
 
 /// Candidate blocks per row above which their keys are computed grid-wide first (topk_blockmax).
 const BMAX_SPLIT: usize = 4096;
+
+/// Rows one `topk_level_batch` launch holds (MAX_BATCH); mirrors `TK_BATCH_PACK` in wave18b_kernels.cuh.
+pub const BATCH_PACK: usize = 32;
+
+/// One row of a `topk_level_batch` launch: the per-stream arguments of a single-row `topk_level` call, 64 bytes. Mirrors
+/// `TkDesc` in wave18b_kernels.cuh (the kernel adds no row offset: pointers are the row's own).
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct BatchRow {
+    pub scores: u64,
+    /// per-row mask bytes (0 = none), row stride `ldm` (used by `in_mode` 0)
+    pub mask: u64,
+    /// top-k output positions (`out_mode` 1)
+    pub pos: u64,
+    /// candidate-block keep mask (`out_mode` 2)
+    pub keep: u64,
+    pub lds: i32,
+    pub ldm: i32,
+    pub ldin: i32,
+    /// elements of the row (`n`): scores (`in_mode` 0) or the count `in_mode` 1 takes its blocks from
+    pub n: i32,
+    pub ldk: i32,
+    pub pad0: i32,
+    pub pad1: i32,
+    pub pad2: i32,
+}
+const _: () = assert!(std::mem::size_of::<BatchRow>() == 64);
+
+/// Whether `rows` can all run in one `topk_level_batch` launch of a single level: `in_mode` 0 (scores) or 1 (candidate
+/// blocks), each row's element count (n, or ceil(n / bs) blocks) within one `CHUNK` block, and for blocks within the
+/// grid-wide block-max threshold `BMAX_SPLIT`; 1..=BATCH_PACK rows, valid `kcap` and `bs`, and `ldk` at least the row's
+/// block count in `blocks` mode. False -> the caller runs the per-row launches (`TopK::topk` / `TopK::blocks`).
+pub fn batch_ok(rows: &[BatchRow], kcap: usize, bs: usize, in_mode: i32) -> bool {
+    if rows.is_empty() || rows.len() > BATCH_PACK || !matches!(in_mode, 0 | 1) || kcap == 0 || kcap > CHUNK / 2 || bs == 0 {
+        return false;
+    }
+    rows.iter().all(|r| {
+        let n = r.n;
+        if n <= 0 || n == i32::MAX {
+            return false;
+        }
+        let n = n as usize;
+        let nb = n.div_ceil(bs);
+        if in_mode == 0 {
+            n <= CHUNK && r.lds > 0
+        } else {
+            nb <= CHUNK && nb <= BMAX_SPLIT && r.lds > 0 && r.ldk >= nb as i32
+        }
+    })
+}
 
 /// Pairs per row of one ping-pong level buffer for selecting `kcap` of `m0` elements.
 fn level_pairs(m0: usize, kcap: usize) -> usize {
@@ -33,7 +85,27 @@ fn level_pairs(m0: usize, kcap: usize) -> usize {
 
 impl TopK {
     pub fn new(g: &Gpu) -> Result<TopK> {
-        Ok(TopK { level: g.kernel("topk_level")?, bmax: g.kernel("topk_blockmax")? })
+        Ok(TopK { level: g.kernel("topk_level")?, bmax: g.kernel("topk_blockmax")?, batch: g.kernel("topk_level_batch")? })
+    }
+
+    /// Wave 18B `topkb`: one `topk_level_batch` launch for `rows` single-level rows (`batch_ok` must hold; the caller
+    /// checks it first). `in_mode` 0 with `out_mode` 1 writes each row's top-k positions at `BatchRow::pos` (stride
+    /// `kcap`, padded with -1); `in_mode` 1 with `out_mode` 2 writes each row's keep bytes at `BatchRow::keep`.
+    /// Bit-identical to one `topk_level` launch a row: the same `topk_body` per block.
+    pub fn batch(&self, g: &Gpu, rows: &[BatchRow], kcap: usize, bs: usize, in_mode: i32) -> Result<()> {
+        ensure!(batch_ok(rows, kcap, bs, in_mode), "topk_level_batch: rows outside the single-level pack");
+        ensure!(rows.len() <= BATCH_PACK, "topk_level_batch: {} rows > {BATCH_PACK}", rows.len());
+        let out_mode = if in_mode == 0 { 1 } else { 2 };
+        let mut pack = [BatchRow::default(); BATCH_PACK];
+        pack[..rows.len()].copy_from_slice(rows);
+        let i = |v: usize| Arg::I(v as i32);
+        g.launch(
+            self.batch,
+            (1, rows.len() as u32, 1),
+            1024,
+            0,
+            &[Arg::Raw(pack.as_ptr() as usize), i(rows.len()), i(bs), i(kcap), Arg::I(in_mode), Arg::I(out_mode)],
+        )
     }
 
     /// Scratch bytes for `topk` over `rows` rows of up to `n_max` scores.
@@ -95,5 +167,38 @@ impl TopK {
             // ping-pong between the two level buffers
             (src, dst) = (dst, if dst == scratch { scratch + half as u64 } else { scratch });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(n: i32, ldk: i32) -> BatchRow {
+        let nb = (n as usize).div_ceil(8) as i32;
+        BatchRow { scores: 0x1000, mask: 0, pos: 0, keep: 0, lds: n, ldm: 0, ldin: nb, n, ldk: if ldk == 0 { nb } else { ldk }, ..Default::default() }
+    }
+
+    /// `batch_ok`: the single-level pack limits for topk (in_mode 0) and candidate blocks (in_mode 1).
+    #[test]
+    fn topk_batch_gate() {
+        assert_eq!(std::mem::size_of::<BatchRow>(), 64);
+        assert!(batch_ok(&[row(128, 0)], 512, 8, 0));
+        assert!(batch_ok(&[row(16384, 0)], 512, 8, 0), "CHUNK elements fit one level");
+        assert!(!batch_ok(&[row(16385, 0)], 512, 8, 0), "one past CHUNK needs a second level");
+        assert!(batch_ok(&[row(32768, 0)], 2048, 8, 1), "4096 blocks at the grid-wide threshold");
+        assert!(!batch_ok(&[row(32776, 0)], 2048, 8, 1), "4097 blocks take topk_blockmax");
+        assert!(!batch_ok(&[row(128, 0)], 0, 8, 0));
+        assert!(!batch_ok(&[row(128, 0)], CHUNK / 2 + 1, 8, 0));
+        assert!(!batch_ok(&[row(128, 0)], 8, 0, 0));
+        assert!(!batch_ok(&[row(128, 0)], 8, 8, 2));
+        assert!(!batch_ok(&[row(128, 0)], 8, 8, -1));
+        assert!(!batch_ok(&[], 8, 8, 0));
+        assert!(!batch_ok(&[row(0, 0)], 8, 8, 0), "empty row");
+        assert!(!batch_ok(&[row(128, 15)], 8, 8, 1), "ldk < block count");
+        assert!(!batch_ok(&vec![row(64, 0); BATCH_PACK + 1], 8, 8, 0), "more than BATCH_PACK rows");
+        assert!(batch_ok(&vec![row(64, 0); BATCH_PACK], 8, 8, 0));
+        // mixed rows: one bad row refuses the pack
+        assert!(!batch_ok(&[row(64, 0), row(20000, 0)], 8, 8, 0));
     }
 }

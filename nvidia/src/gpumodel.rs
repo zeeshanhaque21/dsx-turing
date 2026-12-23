@@ -539,6 +539,7 @@ pub const KERNELS: &[&str] = &[
     "kv_norm_rope_store_batch", "sparse_attn_tile75_batch", "sparse_attn_merge_rf_batch", "hc_pre_norm_rows",
     "sample_f32_batch",
     "hc_part_fin", "hc_part_fin14a", "hc_pre_norm_act_rows", "rms_act_f16", "round_act_f16", "swiglu_act_f16", "combine_post_rows", "combine_post_rows16a",
+    "hc_post_grid", "round_act_f16_b512", "swiglu_act_f16_b512", "q6k_act_f16_75_b1024", "rope_pos_grid", "gemv_q8r_sk1_batch",
 ];
 
 /// DSX_WAVE10_FUSE=0 (read once): the batched step's launches of Wave 10A stay apart, as before: hc_part + hc_reduce + hc_finish_w, the f16 conversion of an
@@ -639,6 +640,63 @@ fn wave16a_parse(v: Option<&str>) -> Wave16a {
                     "1" | "all" | "on" | "true" => return WAVE16A_DEFAULT,
                     "idx" => r.idx = true,
                     "comb" => r.comb = true,
+                    _ => {}
+                }
+            }
+            r
+        }
+    }
+}
+
+/// DSX_WAVE18B (read once; default `1` = the measured winning subset, below): the GPU0 small-grid and per-stream launches
+/// of the batched decode step, as named words (comma separated): `0` none (the 200c79c baseline); `1`/`all` (unset) the
+/// default below; `grid`, `compb`, `topkb` one each. All bit-identical to the kernels they replace:
+/// * `grid`: the small-grid launches of the batched step spread over more blocks / threads: `hc_post_grid`
+///   (grid (ceil(d/256), B) in place of (B, 1): 160 blocks at d = 5120, B = 8, same hc_post_elem per element);
+///   `round_act_f16_b512`, `swiglu_act_f16_b512` (block 512 in place of 256, float4 for the rounding/swiglu pass: the
+///   same row max, per-element expressions and conversions), `q6k_act_f16_75_b1024` (block 1024 for ldx >= 16384, the
+///   o_a shape; smaller rows are faster at block 256 and keep it); `rope_pos_grid` (grid (rows, pair split) in place of
+///   (rows, 1): every (head, pair) independent). Each launch keeps the original kernel when its alignment/shape guard
+///   fails.
+/// * `compb`: `gemv_q8r_sk1_batch` runs `comp_kv` and `comp_gate` of every active stream of a compressed source layer in
+///   one launch per role (grid (rows, streams), up to 8 streams a launch, the per-stream (x, y) pairs as scalar pointer
+///   arguments: 0 HtoD copies), in place of one `gemv_q8r_sk1` a stream: at B = 8, 56 launches/step -> 7 (4 compressed
+///   source layers: three ratio-2 with two roles, one ratio-1 with `comp_kv` only, whose per-stream latent rows use
+///   `scratch.r`). The row arithmetic, warp sum and 4-warp sum are gemv_q8r_sk1's.
+/// * `topkb`: `topk_level_batch` runs the single-level topk (and candidate-block) levels of every stream of an indexer
+///   layer in one launch (grid (1, streams), block 1024, per-stream descriptors by value: 0 HtoD copies), in place of
+///   one `topk_level` per stream and level: at B = 8, 72 launches/step -> 9 (8 indexer layers, one with the extra
+///   candidate-block level). Multi-level rows and the grid-wide block-max path keep the per-stream launches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Wave18b {
+    pub grid: bool,
+    pub compb: bool,
+    pub topkb: bool,
+}
+
+/// the measured winning subset of `DSX_WAVE18B=1` (set from the in-situ screen; `logs/wave18b-hw/RESULTS.md`)
+pub(crate) const WAVE18B_DEFAULT: Wave18b = Wave18b { grid: true, compb: true, topkb: true };
+
+pub(crate) fn wave18b() -> Wave18b {
+    static ON: std::sync::OnceLock<Wave18b> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| wave18b_parse(std::env::var("DSX_WAVE18B").ok().as_deref()))
+}
+
+/// `DSX_WAVE18B` word to its switches: `0` none, unset or `1`/`all`/`on`/`true` = the defaults, else the listed words
+/// (`grid`, `compb`, `topkb`).
+fn wave18b_parse(v: Option<&str>) -> Wave18b {
+    match v {
+        None => WAVE18B_DEFAULT,
+        Some(w) if matches!(w.trim(), "0" | "off" | "false") => Wave18b::default(),
+        Some(w) if matches!(w.trim(), "1" | "all" | "on" | "true") => WAVE18B_DEFAULT,
+        Some(w) => {
+            let mut r = Wave18b::default();
+            for part in w.split(',') {
+                match part.trim() {
+                    "1" | "all" | "on" | "true" => return WAVE18B_DEFAULT,
+                    "grid" => r.grid = true,
+                    "compb" => r.compb = true,
+                    "topkb" => r.topkb = true,
                     _ => {}
                 }
             }
@@ -2062,7 +2120,7 @@ impl<'m> GpuModel<'m> {
                         }
                     }
                     if fused10 && self.q6k_fusable(&l.sh_down, t) && l.sh_down.cols == inter && inter % 8 == 0 {
-                        self.g.launch(self.k["swiglu_act_f16"], (t as u32, 1, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(hm), Arg::P(self.actq.ptr), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
+                        self.swiglu_act_launch(g_ptr, u_ptr, inter, hm, self.actq.ptr, t, c.swiglu_limit)?;
                         hm_act = Some((hm, inter, t));
                     } else {
                         self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
@@ -2819,13 +2877,38 @@ impl<'m> GpuModel<'m> {
         w.act_fp8 || (w.ty == GType::Q8_0 && w.q8r)
     }
 
+    /// Wave 18B `grid`: the activation pre-pass of the fused Q6 GEMM, `q6k_act_f16_75_b1024` (block 1024) in place of
+    /// `q6k_act_f16_75` (block 256) when its 16-byte row alignment holds, ldx >= 16384 (the o_a row width; smaller rows
+    /// measured faster at block 256) and `DSX_WAVE18B` `grid` is on. Same arithmetic.
+    fn q6k_act_launch(&self, x: u64, x16: u64, ldx: usize, t: usize) -> Result<()> {
+        let wide = wave18b().grid && ldx >= 16384 && ldx % 8 == 0 && x % 16 == 0 && x16 % 16 == 0;
+        let (kn, block) = if wide { ("q6k_act_f16_75_b1024", 1024u32) } else { ("q6k_act_f16_75", 256u32) };
+        self.g.launch(self.k[kn], (t as u32, 1, 1), block, 0, &[Arg::P(x), Arg::P(x16), Arg::I(ldx as i32)])
+    }
+
+    /// Wave 18B `grid`: the shared expert's swiglu + down's f16 copy, `swiglu_act_f16_b512` (block 512, float4) in place
+    /// of `swiglu_act_f16` (block 256) when its 16-byte row alignment and inter % 8 hold and `DSX_WAVE18B` `grid` is on.
+    /// Same per-element expressions and row max (bit-identical).
+    #[allow(clippy::too_many_arguments)]
+    fn swiglu_act_launch(&self, g: u64, u: u64, inter: usize, h: u64, y: u64, t: usize, lim: f32) -> Result<()> {
+        let wide = wave18b().grid && inter % 8 == 0 && g % 16 == 0 && u % 16 == 0 && h % 16 == 0 && y % 16 == 0;
+        let (kn, block) = if wide { ("swiglu_act_f16_b512", 512u32) } else { ("swiglu_act_f16", 256u32) };
+        self.g.launch(
+            self.k[kn],
+            (t as u32, 1, 1),
+            block,
+            0,
+            &[Arg::P(g), Arg::P(u), Arg::I(inter as i32), Arg::P(h), Arg::P(y), Arg::I(inter as i32), Arg::F(lim)],
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn gemv_q6k_hmma_launch(&self, p: &[u64; 4], rows: usize, k: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize, rpg: usize, xgs: usize, reuse_act: bool) -> Result<bool> {
         let Some((bn, kn)) = self.q6k_hmma_plan(rows, k, ldx, t, rpg, xgs) else { return Ok(false) };
         let [lo, hi, sc, d] = *p;
         let x16 = self.actq.ptr; // [t][ldx] f16 rows, then the t f32 inverse scales
         if !reuse_act {
-            self.g.launch(self.k["q6k_act_f16_75"], (t as u32, 1, 1), 256, 0, &[Arg::P(x), Arg::P(x16), Arg::I(ldx as i32)])?;
+            self.q6k_act_launch(x, x16, ldx, t)?;
         }
         self.g.launch(
             self.k[kn],
@@ -2865,7 +2948,7 @@ impl<'m> GpuModel<'m> {
         let k = w0.cols;
         let x16 = self.actq.ptr; // [t][k] f16 rows, then the t f32 inverse scales
         if act != Some((x, k, t)) {
-            self.g.launch(self.k["q6k_act_f16_75"], (t as u32, 1, 1), 256, 0, &[Arg::P(x), Arg::P(x16), Arg::I(k as i32)])?;
+            self.q6k_act_launch(x, x16, k, t)?;
         }
         let ([lo0, hi0, sc0, d0], [lo1, hi1, sc1, d1]) = (w0.planes(0).0, w1.planes(0).0);
         self.g.launch(
@@ -2903,7 +2986,7 @@ impl<'m> GpuModel<'m> {
                 return Ok(None);
             }
             if fused10 && self.q6k_fusable(down, t) && down.cols == inter && inter % 8 == 0 {
-                self.g.launch(self.k["swiglu_act_f16"], (t as u32, 1, 1), 256, 0, &[Arg::P(g), Arg::P(u), Arg::I(inter as i32), Arg::P(h), Arg::P(self.actq.ptr), Arg::I(inter as i32), Arg::F(lim)])?;
+                self.swiglu_act_launch(g, u, inter, h, self.actq.ptr, t, lim)?;
                 return Ok(Some(Some((h, inter, t))));
             }
             self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g), Arg::P(u), Arg::I(inter as i32), Arg::P(0), Arg::P(h), Arg::I(inter as i32), Arg::F(lim)])?;
@@ -2911,7 +2994,7 @@ impl<'m> GpuModel<'m> {
         }
         let x16 = self.actq.ptr;
         if act != Some((x, k, t)) {
-            self.g.launch(self.k["q6k_act_f16_75"], (t as u32, 1, 1), 256, 0, &[Arg::P(x), Arg::P(x16), Arg::I(k as i32)])?;
+            self.q6k_act_launch(x, x16, k, t)?;
         }
         let ([lo0, hi0, sc0, d0], [lo1, hi1, sc1, d1]) = (gate.planes(0).0, up.planes(0).0);
         self.g.launch(
@@ -2990,6 +3073,21 @@ impl<'m> GpuModel<'m> {
             return self.gemv_rows_q6(w, r0, n, x, y, t);
         }
         self.gemv_rows_ld(w, r0, n, x, w.cols, y, n, t)
+    }
+
+    /// Whether a one-row `gemv(w, x, y)` runs `gemv_q8r_sk1`: Q8_0 repacked weights (`q8r`), fewer than 1024 rows (the sk
+    /// kernels below 2048; the INT8 tensor-core path starts at 1024), not FP8-activated, not an `o_a` group slice, and
+    /// `DSX_SK1` on (`sk1`). Wave 18B `compb` batches exactly this kernel's arithmetic; anything else keeps `gemv`.
+    fn gemv_q8r_sk1_ok(&self, w: &DMat) -> bool {
+        self.sk1
+            && w.ty == GType::Q8_0
+            && w.q8r
+            && !w.act_fp8
+            && w.q6.is_none()
+            && w.rows > 0
+            && w.rows < 1024
+            && w.cols % 32 == 0
+            && self.oa_bufs.binary_search(&w.buf.ptr).is_err()
     }
 
     /// Grow the buffers a batched step of `rows` > MAXT streams needs on top of what `with_placement` allocates for MAXT
@@ -5033,6 +5131,23 @@ mod verify_q6k_tests {
         assert_eq!(wave16a_parse(Some("comb")), Wave16a { idx: false, comb: true });
         assert_eq!(wave16a_parse(Some("idx,comb")), Wave16a { idx: true, comb: true });
         assert_eq!(wave16a_parse(Some("bogus")), none);
+    }
+
+    /// DSX_WAVE18B words: `0` none, unset / `1` / `all` the measured default, `grid`, `compb`, `topkb` one each (and together).
+    #[test]
+    fn wave18b_parse_words() {
+        let none = Wave18b::default();
+        assert_eq!(wave18b_parse(None), WAVE18B_DEFAULT);
+        assert_eq!(wave18b_parse(Some("1")), WAVE18B_DEFAULT);
+        assert_eq!(wave18b_parse(Some("all")), WAVE18B_DEFAULT);
+        assert_eq!(wave18b_parse(Some("on")), WAVE18B_DEFAULT);
+        assert_eq!(wave18b_parse(Some("0")), none);
+        assert_eq!(wave18b_parse(Some("off")), none);
+        assert_eq!(wave18b_parse(Some("grid")), Wave18b { grid: true, compb: false, topkb: false });
+        assert_eq!(wave18b_parse(Some("compb")), Wave18b { grid: false, compb: true, topkb: false });
+        assert_eq!(wave18b_parse(Some("topkb")), Wave18b { grid: false, compb: false, topkb: true });
+        assert_eq!(wave18b_parse(Some("grid,compb,topkb")), Wave18b { grid: true, compb: true, topkb: true });
+        assert_eq!(wave18b_parse(Some("bogus")), none);
     }
 
     /// `combine_post_rows16a` runs only with dim % 4 == 0 and every array and exchange slot 16-byte aligned
