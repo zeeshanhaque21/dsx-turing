@@ -508,9 +508,9 @@ fn ab_r2_bench(rng: &mut Rng) {
     iq1s_shadow::set_enabled(true);
 }
 
-/// `cpubench r2t`: Wave 18A A/B of the `rows_iq1_s_r2` kernels, interleaved in one process (set_r2_variant):
-/// CPUB_VLIST (default `1,2`; 0 = follow DSX_WAVE18A, 1 = the pre-Wave-18A one-row kernel, 2 = the Wave 18A row-pair
-/// kernel), CPUB_TLIST (default 1..8), CPUB_THREADS_LIST, CPUB_ROUNDS (default 4), CPUB_NEXP (default 64),
+/// `cpubench r2t`: Wave 18A / 19A A/B of the `rows_iq1_s_r2` kernels, interleaved in one process (set_r2_variant):
+/// CPUB_VLIST (default `1,2`; 0 = follow DSX_WAVE18A / DSX_WAVE19A, 1 = the pre-Wave-18A one-row kernel, 2 = the row-pair
+/// kernel for every T), CPUB_TLIST (default 1..8), CPUB_THREADS_LIST, CPUB_ROUNDS (default 4), CPUB_NEXP (default 64),
 /// CPUB_SKIP_INCACHE / CPUB_SKIP_STREAM. In-cache 64 rows on CPUB_CPU; streamed 6-expert calls from RAM. GB/s is R2 bytes
 /// (74 per 256 weights); bit-identical outputs are checked across variants before timing.
 fn r2t_bench(rng: &mut Rng) {
