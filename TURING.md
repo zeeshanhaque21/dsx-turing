@@ -1467,6 +1467,203 @@ work is unchanged, so the wait absorbs part of the GPU saving; the CPU stays off
 configuration and the step still ends 1.36 ms sooner. Full tables, logs and analysis are in `logs/m17-hw/RESULTS.md`
 and `logs/m17-hw/summary.md`.
 
+### Wave 19A: row-pair R2 at T = 2..4 and the mid-pass `merge1` flag (`DSX_WAVE19A`)
+
+- Scope: `cpu/mod.rs`, `cpu/moe.rs`, `cpu/qdot.rs`, `handoff.rs`, `bin/cpubench.rs`. `DSX_WAVE19A` (read once,
+  default on = `r2t24,midflag`): `0` / `off` = pre-Wave-19A baseline; words `r2t24`, `midflag`.
+- `r2t24` (bit-identical): the row-pair `rows_iq1_s_r2` kernel now runs at T = 2..4 too (Wave 18A `r2t` covers
+  T = 5..8; T = 1 stays one-row). `cpubench r2t` best of 4 interleaved rounds, one-row against pair: in cache
+  T = 2 1.00-1.05x, T = 3 1.03-1.04x, T = 4 1.09-1.12x; 36-thread pool streaming T = 2 1.04x, T = 3 1.03-1.13x,
+  T = 4 1.10-1.13x. Branch in-situ A-B-B-A: B = 8 static same -0.9 %, B = 8 divergent +1.6 %, B = 4 divergent
+  +0.8 % (`picks/read` 1.01-1.04: T = 2..4 calls are rare at decode).
+- `midflag` (bit-identical): `CpuMoe::forward_sets` runs a split schedule in one pool pass: immediate experts'
+  gate/up, barrier, immediate down units (an AcqRel remaining-unit counter; the last unit raises the `CPU` flag
+  and writes the CPU+8 stamp from the pool worker), late-only gate/up, barrier, late down. One x quantization,
+  cross-set duplicate experts read gate/up once, down per set. `handoff.rs` writes the immediate result straight
+  into `y_cpu`; with a PCIe lane result to join (or no CPU work) it keeps the two-pass path.
+- Branch A-B-B-A (`DSX_WAVE19A=0` against default, same binary): B = 8 static same -0.2 % (s0 `611c6c4073d5`
+  all; Wave 18A `merge1`'s +19.8 % regression is gone), B = 8 divergent +2.9 % (107.48/114.50 -> 112.84/115.58
+  tok/s, ms/step 72.15 -> 70.05, s0 `006e8908c5ad` all), B = 4 divergent 0.0 %, B = 1 static -0.2 % (s0
+  `bddc2673fd21`). Fixed-placement isolation at B = 8 divergent: +1.2 %. Branch nsys: window 33.15 ms/step both,
+  GPU0 busy 28.56 -> 28.52, `sh_down` -> `combine_post_rows` wait 2.636 -> 2.756 ms/step (steady CPU busy
+  9.73 -> 9.97 ms).
+- Tests: `wave19a_parse_words`, `forward_sets_matches_two_forwards` (classic and midflag, duplicate experts,
+  empty immediate set, one raise), `iq1s_r2_kernel_bit_identical_to_reference` at T = 1..8. Report:
+  `logs/wave19a-hw/RESULTS.md`.
+
+### Wave 19B: `combine_post_rows` device staging and shared-row `hc_part_fin19b` (`DSX_WAVE19B`)
+
+- Scope: batched decode (`gpu.rs`, `gpumodel.rs`, `gpumodel/batch.rs`, `kernels/wave19b_kernels.cuh`,
+  `kernels/turing_custom.cuh`). `DSX_WAVE19B` (read once, default on = `hc,comb`): `0` = d05d3fe baseline;
+  words `hc`, `comb`, and opt-in `obhc`.
+- `comb` (default, bit-identical): `combine_post_rows` read its mapped-host exchange slots at 10.94 GB/s
+  (1.797 ms/step at B = 8, 40 calls, 491,520 B a call, at the rig's 11.9-12.0 GB/s host link and 10.66 GB/s
+  mapped-host read ceiling). The slots are now staged into device scratch (`scratch.o`, dead after attention)
+  by the copy engine on two lazy lowest-priority `pf` streams as each producer's flag is raised, overlapping the
+  layer's shared-expert GEMMs; `combine_post_rows_s` combines the device copy (falls back to `combine_post_rows`
+  when the buffer cannot hold the slots). Branch nsys: `combine_post_rows` 1.804 -> `combine_post_rows_s`
+  0.214 ms/step, memcpy 47 -> 167 calls/step, HtoD 1.7 -> 21.3 MB/step.
+- `hc` (default, bit-identical): `hc_part_fin19b` (R = 4 rows a block, G = 6 dot groups, grid (6, B/4, S),
+  64 regs, 0 spills) and `hc_part_fin19b_r2` (R = 2, G = 4) replace `hc_part_fin14a` at B >= 4 (even B; odd B
+  keeps `hc_part_fin14a`), sharing each weight row across R rows: `hc_part_fin14a` 1.729 -> 1.139 ms/step.
+- `obhc` (opt-in, not default): `q6k_gemm_hmma75_m8_r16_obhc` fuses the attention-half `hc_post` into the `o_b`
+  Q6 GEMM epilogue: bit-exact (6 GPU cases) but in situ 3.219 ms against 3.033 + 0.139 = +0.047 ms/step.
+- Parity: `gpu_wave19b` 4 tests (124 hc launches, 150 combine cases, 7 pf-staging mapped-host cases, 6 obhc
+  cases) bit-identical; `gpu_wave18b` 7, `gpu_wave16b` 5, `gpu_wave14a` 3. Placement preserved by lazy pf
+  streams/events and post-placement kernel loading (GPU0 1933 / GPU1 3078; s0 `611c6c4073d5`).
+- Branch A-B-B-A (same binary, 90 s cool-downs): B = 8 static same +4.39 % (230.39 -> 240.52 tok/s), B = 8
+  adaptive same +2.24 % (220.16 -> 225.10), B = 1 static +0.23 % (s0 `bddc2673fd21`). Branch nsys: window
+  33.08 -> 32.37 ms/step (-2.15 %), GPU0 busy 28.58 -> 26.45 ms. Report: `logs/wave19b-hw/RESULTS.md`.
+
+### Wave 19C: prefill MoE expert-loop scheduling (`DSX_WAVE19C`)
+
+- Scope: `gpumodel/prefill.rs`. `DSX_WAVE19C` (read once, default on = `auxilv,linkfix,calib`; `calib` only
+  for chunks n >= 128): `0` = pre-19C baseline.
+- Diagnosis (`nsys` + `DSX_PROF`): the 4096 x 1 expert loops are PCIe-link bound at 20.1 GB/s aggregate across
+  both RTX 2080 Ti links (10.08 + 9.98 GB/s together, not two solo 12 GB/s links), streaming 21.43 GB in 2,935
+  experts; host enqueue is 151 ms of 1,283 ms and HMMA compute is far below copy. The aux expert list put
+  residents first, filling its 4-slot ring in 2.8 ms and idling the aux link ~23.5 ms/layer; `wait aux + add`
+  (315 ms at 4K) is the main GPU's HtoD of the aux f32 sum (2.26 GB) + add. The CPU planner underestimated the
+  R2 curve by 1.72x, the T16 curve by 1.36x, and ignored the f32 return tail.
+- `auxilv` interleaves streamed experts evenly among aux residents; `linkfix` charges the aux link only the
+  f16 x it receives ahead of the experts; `calib` calibrates the CPU-share planner to 20 GB/s aggregate, the
+  1.72x / 1.36x CPU curves and the `4*n*d / 8.4 GB/s` return tail.
+- Branch A-B-B-A (`prefill_opt_probe`, `DSX_WAVE19C=0` against default): 4096 x 1 3352 -> 3211.5 ms (-4.2 %,
+  1222 -> 1276 tok/s), 1024 x 1 -5.7 %, 512 x 1 -2.9 %, 256 x 1 +0.6 % (noise), 8 x 32 packed -0.1 %; 32 x 1
+  454 -> 432 ms (-4.8 %). `DSX_PREFILL_CPU=0` parity 0.00e0 / 0.00e0; default parity 8.84e-2; `gpu_packed_prefill`
+  1 passed / 1 ignored; live server 8/8 HTTP 200, 93.86 tok/s, TTFT 1.382/1.383 s, all coherent `fn`.
+  Report: `logs/wave19c-hw/RESULTS.md`.
+
+### Wave 19S: batched multi-stream speculative verification (`--spec`)
+
+- Ported the parked Wave 5 `batch_spec.rs` (branch `feat/wave19s-batch-spec`, 4f1a764) onto
+  Milestone 17, opt-in through `bench-batch --spec off|suffix|dspark|hybrid --spec-k K [--dspark DIR]
+  --spec-verify-parity` and `DSX_SPEC_DIAG=1`. Plain `--spec off` behavior is unchanged.
+- Exactness fixes: verify rows launch M17's batched attention kernels/partition (`sparse_attn_tile75_batch16[_ns]`
+  + `merge_rf_batch12c16`, Wave 14A/16B split rule) as one-stream descriptors; M17's fused dense/MoE path is
+  ported into `verify_batch`.
+- Latent M17 CPU MoE bug fixed (always on): `split_picks` orders CPU experts by first occurrence across rows,
+  and `CpuMoe::forward`'s down phase added each row's contributions in that shared order, so rows after row 0
+  depended on the rest of the batch. `ExpertSet` now carries the per `[expert][token]` router rank, and
+  `CpuMoe::forward_ranked` (and `forward_sets_ranked` for the Wave 19A merge/midflag path) accumulates each
+  row's experts in its own rank order, bit-identical to a one-token call; PCIe offload drops the rank on row
+  subsets and falls back to the set order. Plain same-routing and B = 1 s0 hashes are unchanged
+  (`611c6c4073d5`, `bddc2673fd21`).
+- Branch parity (`--spec-verify-parity`, Q6K_HMMA=0, DEFER unset, ADAPT=0, TIER=0): B = 4 / B = 8 nothink,
+  code/rust/chat, SAME=1 and DSpark B = 4 all pass with worst spec-versus-plain logit diff 0.000000; B = 1 tokens
+  pass (logits differ up to 1.556 because the multi-row verify uses the approximate IMMA Q8 path; 0.000000 with
+  `DSX_IMMA_Q8=0`).
+- Branch throughput: DSpark B = 1 K = 4 is the one clear winner, 59.28 tok/s against 37.19 plain (+59.4 %, 60 %
+  acceptance, 3.40 tok/step, verify 42.0 ms for 5 rows); DSpark B = 4 loses (48.00 against 86.15); suffix loses
+  at every point (-2.4 % to -30.7 %, mean offered K 0.07-0.34). No design here passes 300 tok/s.
+  Report: `logs/wave19s-hw/RESULTS.md`.
+
+### Combined Milestone 18 (main)
+
+Merged as `--no-ff` merges on top of d05d3fe (Milestone 17) from the four verified branches
+`feat/wave19a-cpu-midpass` (9138ace), `feat/wave19b-gpu0-combine-hc` (78acc67),
+`feat/wave19c-prefill-moe` (852fe7c) and `feat/wave19s-batch-spec` (4f1a764). All three wave switches
+default on (`DSX_WAVE19A` = `r2t24,midflag`; `DSX_WAVE19B` = `hc,comb`; `DSX_WAVE19C` =
+`auxilv,linkfix,calib`); `obhc` stays opt-in; Wave 19S is opt-in `--spec` and its latent CPU MoE
+rank-order fix is always on. A = `DSX_WAVE19A=0 DSX_WAVE19B=0 DSX_WAVE19C=0`, B = defaults, one binary.
+
+Integration on top of the merges:
+- `cpu/moe.rs` and `handoff.rs` overlaps: Wave 19S's per-row router-rank accumulation is kept inside Wave
+  19A's `midflag` `forward_sets` (`CpuMoe::forward_sets_ranked` maps both sets' rank tables onto the union
+  experts and accumulates each token's down sums in its own rank order under the classic and the split
+  schedules); `handoff.rs` passes the ranks on either path and falls back to the set order where a PCIe
+  lane took a subset and cleared them. `batch_spec.rs`'s verify `RowResidual` carries Wave 19B's staging
+  scratch.
+- One integration fix on top of the merges (2cfb503): Wave 19B's `comb` path made pf lane 1 wait for the
+  `CPUD` flag on the last visit unconditionally, but the CPU worker raises `CPUD` only when the pass defers
+  (`DSX_DEFER` set and not a verify pass). With `DSX_DEFER` unset (the speculative parity environment) every
+  batched decode step deadlocked on the last layer; the wait is now gated on `deferred` (unchanged with
+  `DSX_DEFER` set).
+
+Clean rebuild of the merged tree (`CUDA_ARCHS=75`, fresh target, all sources touched): `dsx` sha256
+`fee9ec2b10f6e17f70981970795b4ced6a0192247940c5d35a2ed72009b4e2e5`, `dsx-server` sha256
+`5f166699b683c2be864d95dc03a6a3acaec38b1b1c05118f7afd6b400df5fd40`; kernel symbols `hc_part_fin19b`,
+`hc_part_fin19b_r2`, `combine_post_rows_s` and `q6k_gemm_hmma75_m8_r16_obhc` are present. Placement is
+preserved: GPU0 1933 / GPU1 3078 experts (10349/10349 CPU experts repacked, 95.1 GB) in every B = 8 bench
+and server leg, with identical free-VRAM lines (server 498 / 153 MiB in A and B).
+
+Tests on the final merged tree: `dsx --lib --features cuda` 248 passed, 0 failed (includes
+`forward_sets_ranked_matches_single_token_bits`, `ranked_forward_matches_single_token_bits` and the
+`batch_spec` pure tests); `dsx-core` 79 passed; `prefill_opt_host` 14 passed; GPU: `gpu_wave19b` 4 (+1
+ignored timing), `gpu_wave18b` 7 (+ignored cost 1), `gpu_wave18e` 2, `gpu_wave17` 2, `gpu_wave16a` 5,
+`gpu_wave16b` 5 + 1 ignored (+cost 1), `gpu_wave15a` 2, `gpu_wave14a` 3 + 2 ignored, `gpu_wave12c_merge` 2
++ 2 ignored, `gpu_wave10a_fusion` 2 + 2 ignored, `gpu_batch_sample` 2 + 1 ignored, `gpu_expert_fast` 7,
+`gpu_pcie_offload` 6, `gpu_packed_prefill` 1 + 1 ignored, `gpu_turing_custom` 15; `prefill_opt_parity`:
+`DSX_PREFILL_CPU=0` bit-exact `0.00e0 / 0.00e0` in A and B; default nrms 8.66e-2 (A) and 8.90e-2 (B),
+both <= 9.83e-2.
+
+Speculative verification on the final binary: `DSX_SPEC_DIAG=1 --spec-verify-parity` on nothink, B = 4,
+suffix K = 4 passes with worst spec-vs-plain logit diff 0.000000 on both A and B (the B run exercises
+`midflag` + `comb`; the `CPUD` fix above was found by this smoke). DSpark B = 1 K = 4 smoke
+(code_repetitive, standard flags, `DSX_ADAPT=0 DSX_BENCH_SAME=1`): 49.80 tok/s (against 37.01 plain B = 1,
++34.6 %), 5.0 rows/pass, 41 % acceptance (41/100), 2.64 tok/step, verify 39.2 ms/pass, draft 10.5 ms/pass,
+64 coherent Rust tokens ("... refactor the struct to support two-GPU tensor parallelism ... pub struct
+LayerState ..."); below the Wave 19S branch's 59.28 tok/s because acceptance was 41 % against 60 %.
+
+Combined solo counterbalanced A-B-B-A on one binary (A = `DSX_WAVE19A=0 DSX_WAVE19B=0 DSX_WAVE19C=0`,
+B = defaults; 90 s cool-downs with GPU idle confirmed, DRAM gate 54.2-55.2 GB/s and tier `be2f34666353`
+restored before and after every leg; all 32 legs rc=0, the 28 bench/probe/server legs clean and the four
+nsys legs flag one foreign sample each from the nsys collector itself):
+
+| case | A (tok/s) | B (tok/s) | change | notes |
+|---|---:|---:|---:|---|
+| B = 8 static same-routing, `-n 32` | 228.99 / 228.45 (228.72) | 242.84 / 242.38 (242.61) | +6.1 % | A s0 `611c6c4073d5`, B s0 `2ce059ac01a6`; CPU picks 9.9 % vs 7.7 %; GPU0 1933 / GPU1 3078 all |
+| B = 8 adaptive same-routing, `-n 32` | 220.22 / 220.18 (220.20) | 228.44 / 224.83 (226.64) | +2.9 % | A s0 `611c6c4073d5`, B s0 `2ce059ac01a6`; CPU picks 9.6-9.9 % vs 8.1 % |
+| B = 8 divergent adaptive, `-n 64` | 117.48 / 116.42 (116.95) | 105.41 / 103.66 (104.53) | -10.6 % | A s0 `006e8908c5ad`, B `bf435ca407bb`; CPU picks 14.1-14.3 % vs 16.4-16.7 %, late CPU picks 192-207 vs 218-224; B's token stream is different (see note); same-token 19A+19B leg (`DSX_WAVE19C=0`): 117.61 tok/s, s0 `006e8908c5ad` |
+| B = 4 divergent adaptive, `-n 64` | 86.12 / 87.47 (86.80) | 91.73 / 92.58 (92.16) | +6.2 % | CPU picks 15.1-15.6 % vs 12.7-13.0 %; placement-sensitive s0 (A `3d334faacc5f`/`4d212cac45aa`, B `b92dc8ce557a`/`8f5bf974c47d`); stream-0 text coherent and on-topic in all four legs (A reasoning style, B direct Rust `pub struct LayerState`) |
+| B = 1 static, `-n 64` | 37.28 / 37.24 (37.26) | 37.02 / 37.00 (37.01) | -0.7 % | A s0 `bddc2673fd21`, B s0 `ae33c7e12d14`; CPU picks 8.2 % vs 8.6 % |
+
+s0 note: A legs reproduce the Milestone 17 greedy hashes (`611c6c4073d5`, `006e8908c5ad`,
+`bddc2673fd21`), and 19A+19B with `DSX_WAVE19C=0` reproduce them too (`611c6c4073d5` static same, 236.72
+tok/s; `006e8908c5ad` B = 8 divergent, 117.61 tok/s). Wave 19C's calibrated prefill CPU-share planner
+changes the prefill f32 sums (default prefill parity nrms 8.66e-2 in A against 8.90e-2 in B; 19C-only
+reproduces B's `2ce059ac01a6`), and this code prompt's first post-prefill token is a near-tie, so B
+deterministically decodes a different (equally coherent) token stream from token 1 in every B leg. The
+different stream shifts routing and CPU-pick share (the b8 CPU picks above), which is why B's divergent
+b8 wall time is slower here while the same-token 19A+19B comparison is +0.6 %. Decode kernels, placement
+and free VRAM are identical; only the 19C prefill split differs.
+
+VRAM / repack: GPU0 1933 / GPU1 3078 experts in every B = 8 leg (A and B); 10349/10349 CPU experts
+repacked (95.1 GB, 100 % 2 MiB pages); bench-batch `--streams 8` free 814 / 469 MiB after setup (CUDA view)
+in all st legs; adaptive runs 498-502 / 153-155 MiB; server `--parallel 8`: GPU0 498 MiB / GPU1 153 MiB free
+in all four legs (WARN below 256 MiB, no OOM); nvidia-smi peaks 21,194-21,520 / 21,530-21,846 MiB.
+
+Prefill probe (`prefill_opt_probe`, `DSX_PREFILL_OPT=1`, 32/256/512/1024/4096 x 1 seq and 8 x 32 packed;
+on-leg means of two legs, ms; the test's off/on columns; A -> B): 32 off 501.0 -> 501.0, on 471.5 -> 465.5
+(-1.3 %, -6 ms, noisy); 256 off 1564.0 -> 1570.5, on 1044.0 -> 1054.5 (+1.0 %, +10.5 ms); 512 off 2262.5 ->
+2238.0, on 1325.0 -> 1325.5 (+0.04 %); 1024 off 2423.0 -> 2328.0, on 1749.5 -> 1718.5 (-1.8 %, -31 ms);
+4096 off 4078.0 -> 3867.0, on 3304.5 -> 3234.5 (-2.1 %, -70 ms; both B legs faster than both A legs);
+8 x 32 packed off 1957.5 -> 1953.5, on 1292.0 -> 1321.0 (+2.2 %, +29 ms; all B legs slower than all A legs
+on this day, against Wave 19C's branch measurement of -0.1 %, so the packed case did not reproduce the
+branch's neutral result in this run).
+
+Live `dsx-server --parallel 8` (`DSX_PACKED_PREFILL=1`, 8 concurrent Rust prompts, `max_tokens=128`): 8/8
+HTTP 200 and coherent Rust `fn binary_search(...) -> Option<usize>` on every leg; burst tok/s 91.97 / 96.84
+(94.41) against 95.17 / 100.72 (97.95), +3.8 %; per-stream median 21.12 / 20.98 against 21.17 / 21.00
+tok/s; TTFT median 1.425 / 1.427 against 1.343 / 1.344 s (B ~80 ms lower); packed prefill 1029-1039
+against 963-970 ms (~-6 %).
+
+nsys (B = 8 static same-routing, 48 steps, last 16 steady): A 33.16 / 33.17 against B 34.33 / 34.05 ms/step
+(mean 33.165 -> 34.19, +1.0 ms); GPU0 busy 28.55 / 28.52 against 26.28 / 26.27, idle 4.61 / 4.65 against
+8.05 / 7.78 ms/step; GPU0 kernels 1456 both; GPU1 busy 5.79 against 5.80 ms/step. Kernels (A -> B,
+ms/step): `combine_post_rows` 1.810 -> `combine_post_rows_s` 0.212 (-1.60); `hc_part_fin14a` 1.722 ->
+`hc_part_fin19b` 1.121 (-0.60); `q6k_gemm_hmma75_m8_r16` 4.02 both, tile 3.08 vs 3.07, moe_gu 1.99 vs 1.98,
+moe_down 1.27 vs 1.24, GPU1 aux flat; memcpy GPU0 47 -> 167 calls/step (0.68 -> 2.51 ms/step, HtoD 1.7 ->
+21.3 MB/step). The CPU-flag wait `sh_down` -> combine rises 67.9 -> 124.3 us mean (median 5.8 -> 36.2 us,
+p90 ~152 -> ~491 us; +2.3 ms/step summed), and the nsys step is 1.0 ms longer, because B's different token
+stream runs more CPU picks (167.5 against 155 CPU picks/step, CPU busy 15.0 against 13.1 ms). Same-token
+control with `DSX_WAVE19C=0` (19A+19B on, s0 `dc36660bfa8d` identical to A): window 33.165 -> 32.41
+ms/step (-2.3 %), GPU0 busy 28.535 -> 26.35 (-2.19 ms), idle 4.63 -> 6.06, `combine_post_rows_s` 0.212,
+`hc_part_fin19b` 1.123, CPU busy 13.06 -> 13.69 ms, CPU picks 155 -> 154, `sh_down` -> combine wait
+67.9 -> 95.0 us mean (median 5.8 -> 30.1 us; the pf staging wait now includes the copy): the kernels cut
+2.2 ms of GPU busy, the staging wait absorbs ~1.1 ms of it, and the step ends 0.75 ms sooner. Full tables,
+logs and analysis are in `logs/m18-hw/RESULTS.md` and `logs/m18-hw/summary.md`.
+
 ### Zero-VRAM suffix speculation (`DSX_SERVER_SUFFIX_SPEC=1`)
 
 `core/src/suffix/` holds an online suffix automaton, tool-result "shadow" views and a drafter with a source ladder.
