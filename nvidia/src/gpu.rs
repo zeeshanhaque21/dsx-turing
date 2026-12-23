@@ -176,6 +176,9 @@ pub struct Gpu {
     pub side: cu::CUstream,
     /// third stream for small decode work that runs beside the main stream (the hc mixes), joined by events
     pub par: cu::CUstream,
+    /// lowest-priority stream for background work that must yield to the main stream (Wave 18E: the aux GPU's Engram
+    /// GEMV, which runs in the gaps of the aux expert stream)
+    pub eng: cu::CUstream,
     module: cu::CUmodule,
     blas: Cell<cb::cublasHandle_t>,
     /// grow-only fp16 staging buffers for gemm_bf16 / gemm_bf16_sb on pre-SM80 GPUs (Turing has no bf16 tensor cores)
@@ -242,6 +245,7 @@ impl Gpu {
             let stream = make_stream(greatest)?;
             let side = make_stream(least)?;
             let par = make_stream(greatest)?;
+            let eng = make_stream(least)?;
             let image = {
                 let mut v = vec![0u64; kimage.len().div_ceil(8)];
                 std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, kimage.len()).copy_from_slice(kimage);
@@ -259,6 +263,7 @@ impl Gpu {
                 stream,
                 side,
                 par,
+                eng,
                 module,
                 blas: Cell::new(std::ptr::null_mut()),
                 bf16_x: RefCell::new(None),
@@ -728,6 +733,7 @@ impl Gpu {
 
     /// Stream waits until the u32 at `addr` (device-visible, e.g. mapped host memory) is >= `value`.
     pub fn wait_value(&self, addr: u64, value: u32) -> Result<()> {
+        self.bind();
         unsafe {
             check(
                 cu::cuStreamWaitValue32_v2(self.stream, addr, value, cu::CUstreamWaitValue_flags::CU_STREAM_WAIT_VALUE_GEQ as u32),
@@ -738,7 +744,25 @@ impl Gpu {
 
     /// Stream writes `value` to the u32 at `addr` once prior work on the stream is done.
     pub fn write_value(&self, addr: u64, value: u32) -> Result<()> {
+        self.bind();
         unsafe { check(cu::cuStreamWriteValue32_v2(self.stream, addr, value, 0), "cuStreamWriteValue32") }
+    }
+
+    /// `wait_value` on the lowest-priority eng stream (Wave 18E: the aux GPU's Engram GEMV).
+    pub fn wait_value_eng(&self, addr: u64, value: u32) -> Result<()> {
+        self.bind();
+        unsafe {
+            check(
+                cu::cuStreamWaitValue32_v2(self.eng, addr, value, cu::CUstreamWaitValue_flags::CU_STREAM_WAIT_VALUE_GEQ as u32),
+                "cuStreamWaitValue32(eng)",
+            )
+        }
+    }
+
+    /// `write_value` on the eng stream.
+    pub fn write_value_eng(&self, addr: u64, value: u32) -> Result<()> {
+        self.bind();
+        unsafe { check(cu::cuStreamWriteValue32_v2(self.eng, addr, value, 0), "cuStreamWriteValue32(eng)") }
     }
 
     /// `write_value` on the par stream (Wave 15A: the layer's `x` copy raises `XREADY` there).
@@ -774,6 +798,23 @@ impl Gpu {
     pub fn dtoh_par_ptr(&self, dst: *mut u8, src: u64, bytes: usize) -> Result<()> {
         self.bind();
         unsafe { check(cu::cuMemcpyDtoHAsync_v2(dst as *mut c_void, src, bytes, self.par), "cuMemcpyDtoHAsync") }
+    }
+
+    /// async host->device copy of raw bytes on the eng stream (`src` pinned; Wave 18E: GPU1's Engram rows)
+    pub fn htod_eng_ptr(&self, dst: u64, src: *const u8, bytes: usize) -> Result<()> {
+        self.bind();
+        unsafe { check(cu::cuMemcpyHtoDAsync_v2(dst, src as *const c_void, bytes, self.eng), "cuMemcpyHtoDAsync") }
+    }
+
+    /// async device->host copy of raw bytes on the eng stream (`dst` pinned; Wave 18E: GPU1's Engram result)
+    pub fn dtoh_eng_ptr(&self, dst: *mut u8, src: u64, bytes: usize) -> Result<()> {
+        self.bind();
+        unsafe { check(cu::cuMemcpyDtoHAsync_v2(dst as *mut c_void, src, bytes, self.eng), "cuMemcpyDtoHAsync") }
+    }
+
+    /// launch on the low-priority eng stream
+    pub fn launch_eng(&self, k: Kernel, grid: (u32, u32, u32), block: u32, smem: u32, args: &[Arg]) -> Result<()> {
+        self.launch_on(self.eng, k, grid, block, smem, args)
     }
 
     /// async device->host copy on the par stream (the prefill x download: par is idle during prefill)

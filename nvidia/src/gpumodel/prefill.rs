@@ -1697,13 +1697,39 @@ impl GpuModel<'_> {
             eprintln!("engram L{li}: {} rows, {} distinct, hash {:.0} ms, gather {:.0} ms, waited {:.0} ms", r.n, r.distinct, r.hash_s * 1e3, r.gather_s * 1e3, t_w.elapsed().as_secs_f64() * 1e3);
         }
         let _ = p0;
-        // Tiny GEMVs read their f32 source directly; unlike GEMM they do not pack it
-        // before writing the destination. Keep Engram input separate from shared Q/tmp.
-        let input = if pb.tmp.is_none() && tn <= crate::handoff::MAXT { pb.w16.ptr } else { pb.attn_out() };
-        self.g.htod_sync(input, &ebuf)?;
+        if self.eng_gpu1.as_ref().is_some_and(|eg| eg.has_layer(eidx)) {
+            // Wave 18E: this projection lives on the aux GPU. Up to MAXT rows take the decode GEMV path on its eng
+            // stream; larger chunks stay on the main GPU's cuBLAS path (bit-exact), its f16 weights dequantized from
+            // the pinned raw Q8_0 blocks. Either way the result lands in `pb.tmp_ptr()` in stream order.
+            let sel = self.engram_gemv_sel();
+            let eg = self.eng_gpu1.as_mut().unwrap();
+            let g1 = &self.aux[0].g;
+            if tn <= crate::handoff::MAXT {
+                let src = eg.stage_input(eidx, &ebuf)?;
+                let seq = eg.enqueue_decode(g1, eidx, src, tn, &sel)?;
+                eg.consume_to_gpu0(&self.g, eidx, seq, pb.tmp_ptr(), tn)?;
+            } else {
+                // The main GPU's cuBLAS path (`gemm_raw`): to_f16 of x, the Q8_0 weights dequantized to f16 in
+                // `pb.w16` (from the pinned raw blocks, since the GPU0 copy is not kept), then the same `gemm_f16`
+                // call over the whole matrix. A chunked GEMM on GPU1 changes cuBLAS's reduction order.
+                let input = pb.attn_out();
+                self.g.htod_sync(input, &ebuf)?;
+                let wm = self.m.layers[li].engram_kv.as_ref().unwrap();
+                let nx = tn * wm.cols;
+                self.g.launch(self.k["to_f16"], ((nx as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(input), Arg::P(pb.act16.ptr), Arg::I(nx as i32)])?;
+                eg.dequant_raw_to_f16(&self.g, self.k["dequant_f16"], eidx, pb.w16.ptr, wm.rows, wm.cols)?;
+                self.g.gemm_f16(pb.act16.ptr, pb.w16.ptr, pb.tmp_ptr(), tn, wm.cols, wm.rows, wm.rows)?;
+            }
+        } else {
+            // Tiny GEMVs read their f32 source directly; unlike GEMM they do not pack it
+            // before writing the destination. Keep Engram input separate from shared Q/tmp.
+            let input = if pb.tmp.is_none() && tn <= crate::handoff::MAXT { pb.w16.ptr } else { pb.attn_out() };
+            self.g.htod_sync(input, &ebuf)?;
+            let l = &self.layers[li];
+            let kvw = l.engram_kv.as_ref().unwrap();
+            self.gemm(pb, kvw, input, pb.tmp_ptr(), tn)?;
+        }
         let l = &self.layers[li];
-        let kvw = l.engram_kv.as_ref().unwrap();
-        self.gemm(pb, kvw, input, pb.tmp_ptr(), tn)?;
         self.g.launch(self.k["engram_gate_t"], (c.hc as u32, tn as u32, 1), 1024, 0, &[Arg::P(pb.h.ptr), Arg::P(pb.tmp_ptr()), Arg::P(l.engram_qk.as_ref().unwrap().ptr), Arg::I(c.dim as i32), Arg::F(c.eps)])
     }
 

@@ -1046,10 +1046,23 @@ impl GpuModel<'_> {
                 let t_wait = std::time::Instant::now();
                 g.wait()?;
                 eng_wait += t_wait.elapsed();
-                let rows = &scratch.eng_host.as_slice::<f32>()[eidx * b * eng_row..(eidx + 1) * b * eng_row];
-                self.g.htod(scratch.eng_in.ptr, rows)?;
+                if self.eng_gpu1.as_ref().is_some_and(|eg| eg.has_layer(eidx)) {
+                    // Wave 18E: the GEMV runs on the aux GPU (its low-priority eng stream reads the pinned rows and
+                    // writes the mapped-host slot); the main stream waits the slot's flag and copies it into
+                    // `scratch.eng_kv`
+                    let sel = self.engram_gemv_sel();
+                    let eg = self.eng_gpu1.as_mut().unwrap();
+                    let g1 = &self.aux[0].g;
+                    let src = unsafe { scratch.eng_host.host_ptr().add(eidx * b * eng_row * 4) };
+                    let seq = eg.enqueue_decode(g1, eidx, src, b, &sel)?;
+                    eg.consume_to_gpu0(&self.g, eidx, seq, scratch.eng_kv.ptr, b)?;
+                } else {
+                    let rows = &scratch.eng_host.as_slice::<f32>()[eidx * b * eng_row..(eidx + 1) * b * eng_row];
+                    self.g.htod(scratch.eng_in.ptr, rows)?;
+                    let l = &self.layers[li];
+                    self.gemv_t(l.engram_kv.as_ref().unwrap(), scratch.eng_in.ptr, scratch.eng_kv.ptr, b)?;
+                }
                 let l = &self.layers[li];
-                self.gemv_t(l.engram_kv.as_ref().unwrap(), scratch.eng_in.ptr, scratch.eng_kv.ptr, b)?;
                 self.g.launch(
                     self.k["engram_gate_t"],
                     (hc as u32, b as u32, 1),
