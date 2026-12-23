@@ -211,6 +211,10 @@ pub struct GpuModel<'m> {
     /// adaptive residency (the main GPU's store and fast-linked aux stores): replacements started per token per store
     /// (DSX_ADAPT, default 8; 0 = static placement)
     adapt: usize,
+    /// DSX_WAVE18D: (ramp budget, CPU-pick fraction low, high) for the convergence ramp; 0 = off (plain `adapt` budget and stages)
+    adapt_ramp: (usize, f64, f64),
+    /// [routed picks, CPU picks, distinct CPU expert reads] at the previous adapt_step, for the ramp's CPU-pick fraction
+    adapt_prev: (u64, u64, u64),
     pub adapt_swaps: usize,
     pub adapt_s: f64,
     /// on_cpu flag changes from adapt_step, applied after the token's sync (the CPU worker may still be running the token)
@@ -1125,6 +1129,9 @@ impl<'m> GpuModel<'m> {
         }
         let d = c.dim;
         let fz = |n: usize| g.alloc_zeroed(n * 4);
+        let adapt = std::env::var("DSX_ADAPT").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        // DSX_WAVE18D ramps the swap budget only on batched-decode engines; single-token engines keep `adapt` exactly
+        let adapt_ramp = if adapt > 0 && pl.batch_decode { wave18d() } else { (0, 0.0, 0.0) };
         let gm = GpuModel {
             head: up(&m.head)?,
             out_norm: f32buf(&g, &m.out_norm)?,
@@ -1174,7 +1181,9 @@ impl<'m> GpuModel<'m> {
             xch: None,
             worker: None,
             arena: None,
-            adapt: std::env::var("DSX_ADAPT").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
+            adapt,
+            adapt_ramp,
+            adapt_prev: (0, 0, 0),
             adapt_swaps: 0,
             adapt_s: 0.0,
             adapt_flags: vec![],
@@ -1443,7 +1452,9 @@ impl<'m> GpuModel<'m> {
                 let mut s0 = crate::experts::GpuExperts::new(&gm.g, m, &sets[0])?;
                 // DSX_ADAPT_EARLY: replacements start before a token's sync and commit after the next token's, so a stage is
                 // busy for two tokens and twice the stages are needed
-                s0.enable_swaps(&gm.g, if adapt_early() { 2 } else { 1 } * gm.adapt, max_raw)?;
+                // DSX_WAVE18D stages cover the ramp's higher early budget (DSX_ADAPT=0 still allocates none)
+                let stages = if gm.adapt > 0 { gm.adapt.max(gm.adapt_ramp.0) } else { 0 };
+                s0.enable_swaps(&gm.g, if adapt_early() { 2 } else { 1 } * stages, max_raw)?;
                 // tiering: a fixed set takes run-time moves, one at a time (one staging buffer)
                 let tier_moves = tier_on && gm.adapt == 0 && s0.is_fast();
                 if tier_moves {
@@ -1472,7 +1483,8 @@ impl<'m> GpuModel<'m> {
                 if adaptive {
                     // DSX_ADAPT_AUX: in-flight replacements on aux GPUs (default DSX_ADAPT)
                     let n = std::env::var("DSX_ADAPT_AUX").ok().and_then(|v| v.parse().ok()).unwrap_or(gm.adapt);
-                    exp.enable_swaps(&ga, if adapt_early() { 2 } else { 1 } * n, max_raw)?;
+                    let stages = if n > 0 { n.max(gm.adapt_ramp.0) } else { 0 };
+                    exp.enable_swaps(&ga, if adapt_early() { 2 } else { 1 } * stages, max_raw)?;
                 }
                 let tier_moves = tier_on && !adaptive && exp.is_fast();
                 if tier_moves {
@@ -2271,6 +2283,36 @@ impl<'m> GpuModel<'m> {
         self.g.launch(self.k["sparse_attn_merge"], (t as u32, nh as u32, 1), 256, 0, &[Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(sinks), Arg::P(o), Arg::I(nh as i32), Arg::I(hd as i32)])
     }
 
+    /// DSX_WAVE18D: the replacements `adapt_step` may start now. Between the base `adapt` and the ramp budget, scaled by
+    /// the fraction of picks the CPU answered since the previous call: `high` and above gets the ramp budget (the
+    /// placement is still cold), `low` and below the base budget (steady state); linear in between.
+    fn adapt_budget(&mut self) -> usize {
+        let (top, lo, hi) = self.adapt_ramp;
+        let base = self.adapt;
+        if top <= base {
+            return base;
+        }
+        let Some(w) = self.worker.as_ref() else { return base };
+        let (tp, cp, up) = (
+            w.picks[0].load(std::sync::atomic::Ordering::Relaxed),
+            w.picks[1].load(std::sync::atomic::Ordering::Relaxed),
+            w.unique.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let (pt, pc, pu) = std::mem::replace(&mut self.adapt_prev, (tp, cp, up));
+        if tp <= pt {
+            return base;
+        }
+        let frac = cp.saturating_sub(pc) as f64 / (tp - pt) as f64;
+        // same-routing workloads (every stream on the same tokens): few distinct CPU experts per pick, budget stays base
+        if frac <= lo || cp.saturating_sub(pc) > 4 * up.saturating_sub(pu) {
+            base
+        } else if frac >= hi {
+            top
+        } else {
+            base + ((top - base) as f64 * (frac - lo) / (hi - lo)).round() as usize
+        }
+    }
+
     /// Between tokens, on every adaptive store (the main GPU's, fast-linked aux GPUs'): make finished replacements
     /// resident, then start up to `adapt` more per store: non-resident experts with the highest decayed usage take the
     /// slot of the coldest same-typed resident across the stores with room.
@@ -2281,6 +2323,7 @@ impl<'m> GpuModel<'m> {
     /// go to `adapt_flags` for after the sync. Finished replacements are committed after the sync (`adapt_commit`).
     fn adapt_step(&mut self) -> Result<()> {
         let ne = self.m.cfg.n_experts;
+        let budget = self.adapt_budget();
         let (Some(w), Some(arena)) = (self.worker.as_ref(), self.arena) else { return Ok(()) };
         // replacements in flight on any store, tiering's included
         let pending: std::collections::HashSet<(usize, usize)> =
@@ -2289,8 +2332,8 @@ impl<'m> GpuModel<'m> {
         let flags = &mut self.adapt_flags;
         let mut stores: Vec<(&Gpu, &mut crate::experts::GpuExperts)> =
             self.exp0.as_mut().map(|s| (&self.g, s)).into_iter().chain(self.aux.iter_mut().filter(|a| a.adaptive).map(|a| (&a.g, &mut a.exp))).collect();
-        // at most `adapt` new replacements per token (the stages hold two tokens' worth)
-        let room: usize = stores.iter().map(|(_, s)| s.swap_room()).sum::<usize>().min(self.adapt);
+        // at most `adapt` new replacements per token (the stages hold two tokens' worth; DSX_WAVE18D: the ramp budget)
+        let room: usize = stores.iter().map(|(_, s)| s.swap_room()).sum::<usize>().min(budget);
         if room == 0 {
             return Ok(());
         }
@@ -4299,6 +4342,27 @@ impl<'m> GpuModel<'m> {
 
 fn adapt_early() -> bool {
     std::env::var("DSX_ADAPT_EARLY").is_ok_and(|v| v == "1")
+}
+
+/// DSX_WAVE18D (read once; default `1`): adaptive-placement swap-budget ramp on batched-decode engines. The measured
+/// screen (`logs/wave18d-hw/RESULTS.md`) showed divergent B = 8 with the base budget of 8 replacements a step still
+/// answering 245/1920 picks on the CPU late (step 48-63 mean 61.4 ms), 196 at 16 (+7.7% tok/s) and 187 at 32
+/// (+12.5%): the swap rate, not just the cold placement, bounds how far the CPUs' share can fall. The ramp raises the
+/// per-step budget to `DSX_WAVE18D_RAMP` (default 32) while the CPU answers more than `DSX_WAVE18D_HI` (0.08) of the
+/// picks since the previous call, decays linearly to `adapt` at `DSX_WAVE18D_LO` (0.02), and allocates that many staging
+/// buffers per adaptive store. Same-routing batches (more than 4 picks per distinct CPU expert) keep the base budget.
+/// `0` keeps the base budget and stage count; `DSX_ADAPT=0` still allocates no stages and starts no swaps; single-token
+/// engines (not batched decode) are not affected.
+fn wave18d() -> (usize, f64, f64) {
+    static ON: std::sync::OnceLock<(usize, f64, f64)> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if std::env::var("DSX_WAVE18D").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")) {
+            return (0, 0.0, 0.0);
+        }
+        let num = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (ramp, lo, hi) = (num("DSX_WAVE18D_RAMP", 32.0) as usize, num("DSX_WAVE18D_LO", 0.02), num("DSX_WAVE18D_HI", 0.08));
+        if ramp == 0 || hi <= lo { (0, 0.0, 0.0) } else { (ramp, lo, hi) }
+    })
 }
 
 /// DSX_ADAPT_SELECT=0 (read once): `adapt_step` sorts every eligible candidate and every resident by score, as it did before it kept only the few
