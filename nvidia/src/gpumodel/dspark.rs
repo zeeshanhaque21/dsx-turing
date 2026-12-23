@@ -401,6 +401,14 @@ pub struct DsparkGpu {
     pub dir: std::path::PathBuf,
 }
 
+/// One sequence's DSpark state while another stream is active (`DsparkGpu::new_stream` / `swap_stream`).
+pub struct DsparkStream {
+    rings: Vec<Buf>,
+    hist: Buf,
+    seen: Option<(usize, usize)>,
+    noted: Option<(usize, usize)>,
+}
+
 fn up(g: &Gpu, w: &Mat) -> Result<DMat> {
     let scale = if w.scale_bytes().is_empty() { None } else { Some(g.upload(w.scale_bytes())?) };
     Ok(DMat { buf: g.upload(w.bytes())?, scale, ty: w.ty, rows: w.rows, cols: w.cols, act_fp8: w.act_fp8, q8r: false, q6: None })
@@ -828,6 +836,34 @@ impl DsparkGpu {
             self.side.as_ref().map_or(&gm.g, |s| &s.g).dtod(l.ring.ptr, s.ptr, n)?;
         }
         Ok(())
+    }
+
+    /// Wave 5, batched speculation: one DSpark stack (weights, expert cache, scratch) serves several streams by swapping
+    /// the per-sequence state in and out, as `GpuModel::swap_slot` does for KV: the draft layers' window rings, the main
+    /// model's hc-mean history and the two position runs. About 7 MB a stream (3 rings of window x head_dim bf16, window x 3 x dim f32).
+    pub fn new_stream(&self, gm: &GpuModel) -> Result<DsparkStream> {
+        let _rb = Rebind(&gm.g);
+        let c = &gm.m.cfg;
+        let g = self.side.as_ref().map_or(&gm.g, |s| &s.g);
+        let rings = self.layers.iter().map(|_| g.alloc_zeroed(c.window * c.head_dim * 2)).collect::<Result<Vec<_>>>()?;
+        Ok(DsparkStream { rings, hist: gm.g.alloc_zeroed(c.window * 3 * c.dim * 4)?, seen: None, noted: None })
+    }
+
+    /// Exchange the active per-sequence state with `st` (pointer swaps, no device work). Call it twice, with the same
+    /// `st`, around the observes and drafts of one stream; the stack's counters and expert cache stay shared.
+    pub fn swap_stream(&mut self, st: &mut DsparkStream) {
+        for (l, r) in self.layers.iter_mut().zip(st.rings.iter_mut()) {
+            std::mem::swap(&mut l.ring, r);
+        }
+        std::mem::swap(&mut self.hist, &mut st.hist);
+        std::mem::swap(&mut self.seen, &mut st.seen);
+        std::mem::swap(&mut self.noted, &mut st.noted);
+    }
+
+    /// `observe_rows` for a caller that captured its own residual rows ([target layer][rows_per_layer][hc][dim] f32 at
+    /// `base`): the batched verify keeps up to MAX_BATCH rows a layer where `GpuModel::hid_buf` keeps MAXT.
+    pub fn observe_captured(&mut self, gm: &GpuModel, base: u64, rows_per_layer: usize, items: &[(usize, usize)]) -> Result<()> {
+        self.observe_rows(gm, base, rows_per_layer, items)
     }
 
     /// section timing on/off (it synchronizes per section, so speed runs turn it off)

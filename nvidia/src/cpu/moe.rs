@@ -7,6 +7,7 @@ use super::pool::{Ctx, Pool};
 use super::iq1s_shadow;
 use super::qdot::{QAct, QActRaw, QK, dot_rows, dot_rows_sel, dot_rows_sel_r2, iq1s_kernel_is_auto, iq1s_r2_row_bytes};
 use crate::gguf::GType;
+use crate::handoff::MAX_PICKS;
 use crate::numerics::silu;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
 
@@ -239,6 +240,14 @@ struct Job<'a> {
     toks: &'a [Vec<usize>],
     /// routing weights [expert][token] (0 = not routed there; off the token lists)
     w: &'a [f32],
+    /// router rank of every [expert][token] slot (255 = not routed), indexed by the job's experts (`ex`; for
+    /// `forward_sets` the union's experts, mapped from each set's own rank table): when set, the down phase of a
+    /// `ranked` set adds each token's experts in its own router-rank order, not the shared set order, so a row's sum is
+    /// the same bits whatever other tokens the batch holds
+    rank: Option<&'a [u8]>,
+    /// per output set: accumulate its down sums in router-rank order (`rank`); `forward_ranked` sets `[rank.is_some(),
+    /// false]`, `forward_sets_ranked` one per set from `rank_a` / `rank_b`
+    ranked: [bool; 2],
     t: usize,
     cnt: &'a [AtomicU32],
     next: &'a [Padded; 5],
@@ -305,7 +314,16 @@ impl CpuMoe {
 
     /// x [t][dim]; w [expert][t] routing weights (0 = token not routed there); out [t][dim] +=.
     pub fn forward(&mut self, ex: &[ExpertW], dim: usize, x: &[f32], t: usize, w: &[f32], out: &mut [f32]) {
+        self.forward_ranked(ex, dim, x, t, w, None, out)
+    }
+
+    /// `forward` with `rank` = [expert][token] router rank (255 = not routed; `rank.len() == ex.len() * t`): the down
+    /// phase then adds every token's experts in its own router-rank order, so each row's float sum is independent of the
+    /// other tokens in the call (and equals a one-token call's bits). `None` keeps the shared set order.
+    pub fn forward_ranked(&mut self, ex: &[ExpertW], dim: usize, x: &[f32], t: usize, w: &[f32], rank: Option<&[u8]>, out: &mut [f32]) {
         assert!(t <= MAX_TOKENS && x.len() == t * dim && w.len() == ex.len() * t && out.len() == t * dim);
+        assert!(rank.is_none_or(|r| r.len() == ex.len() * t), "rank shape");
+        assert!(rank.is_none() || rank.unwrap().iter().all(|&r| r == 255 || (r as usize) < MAX_PICKS), "rank value");
         if ex.is_empty() {
             return;
         }
@@ -358,6 +376,8 @@ impl CpuMoe {
             h: self.h.iter_mut().map(|v| v.as_mut_ptr()).collect(),
             toks: &self.toks,
             w,
+            rank,
+            ranked: [rank.is_some(), false],
             t,
             cnt: &self.cnt,
             next: &self.next,
@@ -407,10 +427,39 @@ impl CpuMoe {
         outb: &mut [f32],
         mid: Option<MidSignal>,
     ) -> usize {
+        self.forward_sets_ranked(dim, x, t, exa, ida, wa, None, outa, exb, idb, wb, None, outb, mid)
+    }
+
+    /// Wave 19S `rank` for [`CpuMoe::forward_sets`]: `rank_a` / `rank_b` are each set's `[expert][token]` router ranks
+    /// (255 = not routed, `len == ids.len() * t`, as `handoff::ExpertSet::rank`); the down phase then adds each token's
+    /// experts in its own router-rank order per set, bit-identical to one-token calls. `None` for a set keeps the shared
+    /// set order for it. Both schedules (the Wave 18A classic and the Wave 19A `midflag` split) honor the ranks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_sets_ranked(
+        &mut self,
+        dim: usize,
+        x: &[f32],
+        t: usize,
+        exa: &[ExpertW],
+        ida: &[usize],
+        wa: &[f32],
+        rank_a: Option<&[u8]>,
+        outa: &mut [f32],
+        exb: &[ExpertW],
+        idb: &[usize],
+        wb: &[f32],
+        rank_b: Option<&[u8]>,
+        outb: &mut [f32],
+        mid: Option<MidSignal>,
+    ) -> usize {
         let (na, nbs) = (exa.len(), exb.len());
         assert!(t <= MAX_TOKENS && x.len() == t * dim && outa.len() == t * dim && outb.len() == t * dim);
         assert_eq!((ida.len(), wa.len(), exa.len()), (na, na * t, na), "set a shapes");
         assert_eq!((idb.len(), wb.len(), exb.len()), (nbs, nbs * t, nbs), "set b shapes");
+        assert!(rank_a.is_none_or(|r| r.len() == na * t), "set a rank shape");
+        assert!(rank_b.is_none_or(|r| r.len() == nbs * t), "set b rank shape");
+        assert!(rank_a.is_none_or(|r| r.iter().all(|&v| v == 255 || (v as usize) < MAX_PICKS)), "set a rank value");
+        assert!(rank_b.is_none_or(|r| r.iter().all(|&v| v == 255 || (v as usize) < MAX_PICKS)), "set b rank value");
         if na == 0 && nbs == 0 {
             return 0;
         }
@@ -418,10 +467,10 @@ impl CpuMoe {
         if any_t16 {
             let distinct = ida.len() + idb.iter().filter(|e| !ida.contains(e)).count();
             if !exa.is_empty() {
-                self.forward(exa, dim, x, t, wa, outa);
+                self.forward_ranked(exa, dim, x, t, wa, rank_a, outa);
             }
             if !exb.is_empty() {
-                self.forward(exb, dim, x, t, wb, outb);
+                self.forward_ranked(exb, dim, x, t, wb, rank_b, outb);
             }
             return distinct;
         }
@@ -513,6 +562,22 @@ impl CpuMoe {
         let (ru, rd) = if self.w10_rounds > 0 { unit_rows(nu, inter, dim, self.pool.threads(), self.w10_rounds) } else { (RU, RD) };
         // the immediate down units of a `midflag` pass (each decrements this; the last raises `mid`)
         self.next[4].0.store(dim / rd, Relaxed);
+        // Wave 19S `rank`: each set's ranks mapped onto the union's experts `[u][t]` (255 where a set has none). Every
+        // (union expert, token) belongs to at most one set (fusion needs disjoint token sets), so one table serves both
+        // sets' ranked down accumulation.
+        let mut rank_eff: Option<Vec<u8>> = if rank_a.is_some() || rank_b.is_some() { Some(vec![255u8; nu * t]) } else { None };
+        if let Some(re) = rank_eff.as_mut() {
+            for u in 0..nu {
+                for &(is_b, i) in &srcs[u] {
+                    if let Some(r) = if is_b { rank_b } else { rank_a } {
+                        let tk = if is_b { &tok1[u] } else { &tok0[u] };
+                        for &tok in tk {
+                            re[u * t + tok] = r[i * t + tok];
+                        }
+                    }
+                }
+            }
+        }
         let job = Job {
             ex: &union,
             dim,
@@ -525,6 +590,8 @@ impl CpuMoe {
             h: self.h.iter_mut().map(|v| v.as_mut_ptr()).collect(),
             toks: &self.toks,
             w: &w_eff,
+            rank: rank_eff.as_deref(),
+            ranked: [rank_a.is_some(), rank_b.is_some()],
             t,
             cnt: &self.cnt,
             next: &self.next,
@@ -778,10 +845,33 @@ impl Job<'_> {
         }
     }
 
-    /// Down rows `r0..r0 + rd` of output set `s`: all its tasks in order, into `out` (s 0) / `out2` (s 1).
-    fn down_set_rows(&self, r0: usize, s: usize, ha: &[QAct], y: &mut [f32], all: &[usize; MAX_TOKENS]) {
+    /// Down rows `r0..r0 + rd` of output set `s`: all its tasks in order, into `out` (s 0) / `out2` (s 1). With
+    /// `self.ranked[s]` (Wave 19S), each token's task sums are collected per router rank (`self.rank`, indexed by the
+    /// job's experts) and added in rank order, so every row's bits are those of a one-token call whatever other tokens
+    /// the batch holds; `part` (t * MAX_PICKS * rd) and `have` (MAX_TOKENS * MAX_PICKS) are the worker's scratch.
+    #[allow(clippy::too_many_arguments)]
+    fn down_set_rows(&self, r0: usize, s: usize, ha: &[QAct], y: &mut [f32], all: &[usize; MAX_TOKENS], part: &mut [f32], have: &mut [u8]) {
         let (dim, inter, rd) = (self.dim, self.inter, self.rd);
         let out = if s == 0 { self.out } else { self.out2 };
+        if !self.ranked[s] {
+            for &(e, first, n) in self.sets[s] {
+                if n == 0 {
+                    continue;
+                }
+                let ex = &self.ex[e];
+                let rb = ex.dn.row_bytes(inter);
+                dot_rows_or_r2(ex.dn, &ex.down[r0 * rb..(r0 + rd) * rb], self.sh[e][2], r0, rd, inter, &ha[e], &all[first..first + n], y, rd);
+                let tk = &self.toks[e][first..first + n];
+                for (j, &tok) in tk.iter().enumerate() {
+                    for k in 0..rd {
+                        unsafe { *out.add(tok * dim + r0 + k) += y[j * rd + k] };
+                    }
+                }
+            }
+            return;
+        }
+        let (t, rk) = (self.t, self.rank.expect("ranked down set without router ranks"));
+        have[..t * MAX_PICKS].fill(0);
         for &(e, first, n) in self.sets[s] {
             if n == 0 {
                 continue;
@@ -791,9 +881,28 @@ impl Job<'_> {
             dot_rows_or_r2(ex.dn, &ex.down[r0 * rb..(r0 + rd) * rb], self.sh[e][2], r0, rd, inter, &ha[e], &all[first..first + n], y, rd);
             let tk = &self.toks[e][first..first + n];
             for (j, &tok) in tk.iter().enumerate() {
-                for k in 0..rd {
-                    unsafe { *out.add(tok * dim + r0 + k) += y[j * rd + k] };
+                let rank = rk[e * t + tok] as usize;
+                debug_assert!(rank < MAX_PICKS, "ranked CPU MoE row without a router rank");
+                if rank < MAX_PICKS {
+                    let dst = (tok * MAX_PICKS + rank) * rd;
+                    part[dst..dst + rd].copy_from_slice(&y[j * rd..(j + 1) * rd]);
+                    have[tok * MAX_PICKS + rank] = 1;
                 }
+            }
+        }
+        for tok in 0..t {
+            let base = tok * MAX_PICKS;
+            if !have[base..base + MAX_PICKS].iter().any(|&x| x != 0) {
+                continue;
+            }
+            for k in 0..rd {
+                let mut v = unsafe { *out.add(tok * dim + r0 + k) };
+                for r in 0..MAX_PICKS {
+                    if have[base + r] != 0 {
+                        v += part[(base + r) * rd + k];
+                    }
+                }
+                unsafe { *out.add(tok * dim + r0 + k) = v };
             }
         }
     }
@@ -820,6 +929,9 @@ impl Job<'_> {
         c.barrier();
         let xa = unsafe { &*self.xa };
         let all: [usize; MAX_TOKENS] = std::array::from_fn(|j| j);
+        // Wave 19S scratch for router-rank-ordered down sums (only when a set of this call is ranked)
+        let mut part: Vec<f32> = if self.ranked[0] || self.ranked[1] { vec![0f32; self.t * MAX_PICKS * rd] } else { Vec::new() };
+        let mut have = [0u8; MAX_TOKENS * MAX_PICKS];
         if self.split {
             // Wave 19A `midflag`: immediate experts' gate/up, barrier, immediate down units (each done unit decrements
             // `next[4]`; the last raises `mid`), then the late-only experts' gate/up (workers continue straight from
@@ -838,7 +950,7 @@ impl Job<'_> {
                     if i >= nd {
                         break;
                     }
-                    self.down_set_rows(i * rd, 0, ha, y, &all);
+                    self.down_set_rows(i * rd, 0, ha, y, &all, &mut part, &mut have);
                     if let Some(mid) = &self.mid {
                         if self.next[4].0.fetch_sub(1, AcqRel) == 1 {
                             mid.raise();
@@ -859,7 +971,7 @@ impl Job<'_> {
                     if i >= nd {
                         break;
                     }
-                    self.down_set_rows(i * rd, 1, ha, y, &all);
+                    self.down_set_rows(i * rd, 1, ha, y, &all, &mut part, &mut have);
                 }
             }
             return;
@@ -875,7 +987,7 @@ impl Job<'_> {
             }
             let r0 = i * rd;
             for s in 0..self.nsets {
-                self.down_set_rows(r0, s, ha, y, &all);
+                self.down_set_rows(r0, s, ha, y, &all, &mut part, &mut have);
             }
         }
     }
@@ -1130,6 +1242,112 @@ mod tests {
                 moe.forward(&ew, DIM, &x, t, &w, &mut got);
                 let err = rel(&got, &want);
                 assert!(err < 1e-5, "T {t}: pooled vs single {err}");
+            }
+        }
+    }
+
+    /// `forward_ranked`: each row's down sum is in its own router-rank order, bit-identical to one-token calls even when
+    /// the shared expert set order (first occurrence over rows) disagrees with a row's rank order.
+    #[test]
+    fn ranked_forward_matches_single_token_bits() {
+        let mut rng = Rng(0x19_5a17_c0de);
+        let all = experts(&mut rng);
+        let exs = &all[..3];
+        let mut moe = CpuMoe::new(Pool::new(&[0, 1], Duration::from_millis(1)));
+        let t = 4usize;
+        let x: Vec<f32> = (0..t * DIM).map(|_| rng.normal()).collect();
+        // token 0 ranks [0, 1, 2]; token 1 ranks [2, 1, 0] (its rank order is not the shared set's [0, 1, 2]);
+        // tokens 2 and 3 route to subsets in their own orders
+        let sel: Vec<i32> = vec![0, 1, 2, 2, 1, 0, 1, 2, 0, 2, 0, 1];
+        let wts: Vec<f32> = (0..t * 3).map(|i| 0.1 + 0.03 * i as f32).collect();
+        let (set, _) = crate::handoff::split_picks(&sel, &wts, t, 3, 3, None, |_| true);
+        assert_eq!(set.ids, vec![0, 1, 2], "first-occurrence set order");
+        let mut want = vec![0f32; t * DIM];
+        for tok in 0..t {
+            let mut row: Vec<(u8, usize)> = (0..set.ids.len()).filter_map(|i| {
+                let r = set.rank[i * t + tok];
+                (r != 255).then_some((r, i))
+            }).collect();
+            row.sort();
+            let order: Vec<usize> = row.iter().map(|&(_, i)| i).collect();
+            let ex_t: Vec<ExpertW> = order.iter().map(|&i| exs[set.ids[i]].w()).collect();
+            let w_t: Vec<f32> = order.iter().map(|&i| set.w[i * t + tok]).collect();
+            moe.forward(&ex_t, DIM, &x[tok * DIM..(tok + 1) * DIM], 1, &w_t, &mut want[tok * DIM..(tok + 1) * DIM]);
+        }
+        let ew: Vec<ExpertW> = set.ids.iter().map(|&e| exs[e].w()).collect();
+        let mut got = vec![0f32; t * DIM];
+        moe.forward_ranked(&ew, DIM, &x, t, &set.w, Some(&set.rank), &mut got);
+        for tok in 0..t {
+            let r = tok * DIM..(tok + 1) * DIM;
+            assert!(got[r.clone()].iter().zip(&want[r]).all(|(a, b)| a.to_bits() == b.to_bits()), "token {tok}: ranked sum differs from its one-token call");
+        }
+    }
+
+    /// Wave 19S `rank` through Wave 19A's `forward_sets`: each row's down sums follow its own router-rank order in both
+    /// sets (including an expert both sets share on disjoint tokens), bit-identical to one-token `forward` calls, with
+    /// the classic schedule and with the `midflag` split schedule.
+    #[test]
+    fn forward_sets_ranked_matches_single_token_bits() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static MID_CALLS: AtomicU32 = AtomicU32::new(0);
+        fn mid_now() -> u64 {
+            MID_CALLS.fetch_add(1, Relaxed);
+            0x19a5_0002
+        }
+        let mut rng = Rng(0x19_5e75_4a11);
+        let exs = experts(&mut rng);
+        let mut moe = CpuMoe::new(Pool::new(&[0, 1], Duration::from_millis(1)));
+        let t = 4usize;
+        let x: Vec<f32> = (0..t * DIM).map(|_| rng.normal()).collect();
+        // set a ids [0, 1, 2]; set b ids [2, 3] (expert 2 is in both sets: set a's tokens 0,1, set b's tokens 2,3)
+        let (ida, idb) = (vec![0usize, 1, 2], vec![2usize, 3]);
+        let mut ra = vec![255u8; ida.len() * t];
+        let mut wa = vec![0f32; ida.len() * t];
+        // token 0: rank order [2, 0, 1]; token 1: [1, 2, 0]; token 2: [0, 1]; token 3: none in set a
+        for (tok, row) in [(0usize, &[2usize, 0, 1][..]), (1, &[1, 2, 0][..]), (2, &[0, 1][..])] {
+            for (rank, &i) in row.iter().enumerate() {
+                ra[i * t + tok] = rank as u8;
+                wa[i * t + tok] = 0.1 + 0.02 * (i * 4 + tok) as f32;
+            }
+        }
+        let mut rb = vec![255u8; idb.len() * t];
+        let mut wb = vec![0f32; idb.len() * t];
+        // token 0: none in set b; token 1: only expert 3; token 2: [3, 2] (expert 2 at rank 1); token 3: [2, 3]
+        for (tok, row) in [(1usize, &[1usize][..]), (2, &[1, 0][..]), (3, &[0, 1][..])] {
+            for (rank, &i) in row.iter().enumerate() {
+                rb[i * t + tok] = rank as u8;
+                wb[i * t + tok] = 0.15 + 0.02 * (i * 4 + tok) as f32;
+            }
+        }
+        let (mut want_a, mut want_b) = (vec![0f32; t * DIM], vec![0f32; t * DIM]);
+        for tok in 0..t {
+            for set in 0..2 {
+                let (ids, w, r, want): (&[usize], &[f32], &[u8], &mut Vec<f32>) =
+                    if set == 0 { (&ida, &wa, &ra, &mut want_a) } else { (&idb, &wb, &rb, &mut want_b) };
+                let mut row: Vec<(u8, usize)> = (0..ids.len()).filter_map(|i| (r[i * t + tok] != 255).then_some((r[i * t + tok], i))).collect();
+                row.sort();
+                let ex_t: Vec<ExpertW> = row.iter().map(|&(_, i)| exs[ids[i]].w()).collect();
+                let w_t: Vec<f32> = row.iter().map(|&(_, i)| w[i * t + tok]).collect();
+                if !ex_t.is_empty() {
+                    moe.forward(&ex_t, DIM, &x[tok * DIM..(tok + 1) * DIM], 1, &w_t, &mut want[tok * DIM..(tok + 1) * DIM]);
+                }
+            }
+        }
+        let exa: Vec<ExpertW> = ida.iter().map(|&e| exs[e].w()).collect();
+        let exb: Vec<ExpertW> = idb.iter().map(|&e| exs[e].w()).collect();
+        for mid_on in [false, true] {
+            let (mut ma, mut mb) = (vec![0f32; t * DIM], vec![0f32; t * DIM]);
+            let flag = AtomicU32::new(0);
+            let mut stamp = 0u64;
+            let sig = MidSignal::new(&flag, &mut stamp as *mut u64, 5, mid_now);
+            let nu = moe.forward_sets_ranked(DIM, &x, t, &exa, &ida, &wa, Some(&ra), &mut ma, &exb, &idb, &wb, Some(&rb), &mut mb, if mid_on { Some(sig) } else { None });
+            assert_eq!(nu, 4, "union: ids 0, 1, 2, 3");
+            if mid_on {
+                assert_eq!((flag.load(Relaxed), stamp), (5, 0x19a5_0002));
+            }
+            for i in 0..t * DIM {
+                assert_eq!(want_a[i].to_bits(), ma[i].to_bits(), "set a mid {mid_on} i {i}: {} vs {}", want_a[i], ma[i]);
+                assert_eq!(want_b[i].to_bits(), mb[i].to_bits(), "set b mid {mid_on} i {i}: {} vs {}", want_b[i], mb[i]);
             }
         }
     }

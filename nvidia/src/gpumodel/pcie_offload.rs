@@ -599,10 +599,11 @@ impl PcieOffload {
                 }
                 let (ids, w) = plan::take_rows(&set.ids, &set.w, nt, rows);
                 lists[g][kd] = ids.clone();
-                pending.owed.push(Owed { lane: g, kind: kd, set: ExpertSet { ids, w } });
+                pending.owed.push(Owed { lane: g, kind: kd, set: ExpertSet { ids, w, rank: Vec::new() } });
             }
             let (ids, w) = plan::take_rows(&set.ids, &set.w, nt, &sp.keep);
             (set.ids, set.w) = (ids, w);
+            set.rank.clear(); // the subset's ranks no longer match; the caller falls back to the set order
         }
         for (g, l) in lists.into_iter().enumerate() {
             if l[0].is_empty() && l[1].is_empty() {
