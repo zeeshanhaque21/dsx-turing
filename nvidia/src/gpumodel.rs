@@ -2343,7 +2343,9 @@ impl<'m> GpuModel<'m> {
                     self.g.record_pf(0, pf_join[0])?;
                     // lane 1: the CPU's immediate slot (bit 0) and, on the last visit, its deferred slot (bit 1 or 2)
                     self.g.wait_value_pf(1, d0 + crate::handoff::CPU as u64, seq)?;
-                    if last {
+                    // the deferred slot's flag is raised only when this step defers (the CPU worker's defer_rank):
+                    // without DSX_DEFER (or on a verify pass) CPUD never reaches seq, so waiting on it would hang the lane
+                    if last && deferred {
                         self.g.wait_value_pf(1, d0 + crate::handoff::CPUD as u64, seq)?;
                     }
                     self.g.copy_htod_pf(1, r.stage, xch_host + crate::handoff::y_cpu_off(d) as u64, nb)?;
