@@ -424,13 +424,14 @@ pub fn set_iq1s_mode(k: Iq1sKernel) {
     let _ = k;
 }
 
-/// Wave 18A A/B of `rows_iq1_s_r2`: 0 follows `DSX_WAVE18A` (`r2t`), else the forced kernel (`set_r2_variant`).
+/// Wave 18A / 19A A/B of `rows_iq1_s_r2`: 0 follows `DSX_WAVE18A` (`r2t`) / `DSX_WAVE19A` (`r2t24`), else the forced
+/// kernel (`set_r2_variant`).
 #[cfg(target_arch = "x86_64")]
 static R2_SCREEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// Force the `rows_iq1_s_r2` kernel for the calls that follow: 1 = the pre-Wave-18A one-row kernel, 2 = the Wave 18A
-/// row-pair kernel, 0 = follow `DSX_WAVE18A` `r2t`. For A/B runs inside one process (`cpubench r2t`). Not for use while
-/// another thread is inside `dot_rows`.
+/// Force the `rows_iq1_s_r2` kernel for the calls that follow: 1 = the pre-Wave-18A one-row kernel, 2 = the row-pair
+/// kernel for every T (the Wave 18A default at T = 5..8 and Wave 19A `r2t24` at T = 2..4), 0 = follow the flags. For A/B
+/// runs inside one process (`cpubench r2t`). Not for use while another thread is inside `dot_rows`.
 pub fn set_r2_variant(v: u8) {
     #[cfg(target_arch = "x86_64")]
     R2_SCREEN.store(v, std::sync::atomic::Ordering::Relaxed);
@@ -440,14 +441,18 @@ pub fn set_r2_variant(v: u8) {
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn r2_variant() -> u8 {
+fn r2_pair_for(t: usize) -> bool {
     let s = R2_SCREEN.load(std::sync::atomic::Ordering::Relaxed);
-    if s != 0 {
-        s
-    } else if super::wave18a().r2t {
-        2
+    if s == 1 {
+        false
+    } else if s == 2 {
+        true
+    } else if t >= 5 {
+        super::wave18a().r2t
+    } else if t >= 2 {
+        super::wave19a().r2t24
     } else {
-        1
+        false
     }
 }
 
@@ -2340,20 +2345,23 @@ macro_rules! isa_kernels {
             ///    `rows_iq1_s`'s sums, lane i the weights 4 i..4 i + 4 of every sub-block);
             ///  - the shift term is `rows_iq1_s_v2`'s (`iq1s_dsum`, `iq1s_shift`) on a `cd` vector built from the meta bytes.
             ///
-            /// Wave 18A (`DSX_WAVE18A` `r2t`, T = 5..8 only; T <= 4 and `DSX_WAVE18A=0` run `rows_iq1_s_r2_one_row`): the kernel
+            /// Wave 18A (`DSX_WAVE18A` `r2t`, T = 5..8) / Wave 19A (`DSX_WAVE19A` `r2t24`, T = 2..4): the row-pair kernel
+            /// runs where `r2_pair_for(T)` says so, and the unchanged `rows_iq1_s_r2_one_row` otherwise (T = 1 by default,
+            /// `DSX_WAVE18A=0`, `DSX_WAVE19A=0`, or variant 1). The kernel
             /// is compute-bound at T > 4 on Broadwell-class AVX2 (vpmaddubsw and vpmaddwd are port 0 only), and one row x 8
             /// tokens spilled 34 `vmovups` (llvm-mca: 113.5 cycles a block, p0 104 uops). Two rows at a time through the
             /// one-row register plan decode once per row pair and read each token's activations once for both rows; the f32
             /// accumulators are kept in volatile scratch (one load and store each per token and block), so the weight
             /// vectors and activation loads outweigh the register file less (llvm-mca: 82 cycles a block). One thread in L2:
-            /// +20% at T = 7 and 8, +0 to +18% at T = 5 and 6 across runs; the pool streaming from RAM at 36 threads within
-            /// noise on a loaded box. Variant 1 is the pre-Wave-18A kernel (A/B).
+            /// +20% at T = 7 and 8, +0 to +18% at T = 5 and 6 across runs; Wave 19A `r2t24` screening: T = 2..4 +0..18% in
+            /// L2 and +3..13% on the 36-thread pool streaming from RAM (measured on the shared rig). Variant 1 is the
+            /// pre-Wave-18A kernel (A/B).
             #[target_feature(enable = $feat)]
             pub(super) unsafe fn rows_iq1_s_r2<const T: usize>(w: &[u8], nr: usize, cols: usize, tp: &[Tok; MAX_T], out: *mut f32, os: usize) {
-                if r2_variant() == 1 || T <= 4 {
+                if !r2_pair_for(T) {
                     return unsafe { rows_iq1_s_r2_one_row::<T>(w, nr, cols, tp, out, os) };
                 }
-                // T = 5..8: row pairs through the same block, the f32 accumulators in volatile scratch
+                // row pairs through the same block, the f32 accumulators in volatile scratch
                 let (nb, rb) = (cols / QK, iq1s_r2_row_bytes(cols));
                 let (m3, mc, ones) = (_mm256_set1_epi8(3), _mm256_set1_epi8(0x0c), _mm256_set1_epi16(1));
                 let (m0f, sls) = (_mm_set1_epi8(0x0f), _mm_setr_epi8(1, 3, 5, 7, 9, 11, 13, 15, -1, -3, -5, -7, -9, -11, -13, -15));
@@ -2451,8 +2459,8 @@ macro_rules! isa_kernels {
                 }
             }
 
-            /// `rows_iq1_s_r2` for T = 1..4 (and the pre-Wave-18A kernel for every T, `DSX_WAVE18A=0`): one row at a time,
-            /// the per-token i32 block sums and f32 accumulators in registers.
+            /// `rows_iq1_s_r2` for T = 1 (and every T the flags leave on the one-row path: `DSX_WAVE18A=0` above T = 4,
+            /// `DSX_WAVE19A` `r2t24` off): one row at a time, the per-token i32 block sums and f32 accumulators in registers.
             #[target_feature(enable = $feat)]
             pub(super) unsafe fn rows_iq1_s_r2_one_row<const T: usize>(w: &[u8], nr: usize, cols: usize, tp: &[Tok; MAX_T], out: *mut f32, os: usize) {
                 let (nb, rb) = (cols / QK, iq1s_r2_row_bytes(cols));
@@ -3317,7 +3325,8 @@ pub mod tests {
                     let sent = f32::from_bits(0x7fc0_1234);
                     a.iter_mut().for_each(|x| *x = sent);
                     $m::rows_iq1_s::<$n>(rows, nr, cols, &tp, a.as_mut_ptr(), os);
-                    // both R2 kernels: the Wave 18A row-pair one and the pre-Wave-18A one (`DSX_WAVE18A=0`)
+                    // both R2 kernels at every T: the row-pair one (forced by variant 2, Wave 18A T = 5..8 / Wave 19A r2t24
+                    // T = 2..4) and the pre-Wave-18A one-row one (variant 1, the default at T = 1)
                     for v in [1u8, 2u8] {
                         set_r2_variant(v);
                         b.iter_mut().for_each(|x| *x = sent);

@@ -106,7 +106,9 @@ pub struct CpuMoe {
     h: Vec<Vec<f32>>,
     toks: Vec<Vec<usize>>,
     cnt: Vec<AtomicU32>,
-    next: [Padded; 2],
+    /// work counters: `forward` uses `[0]` gate/up and `[1]` down; `forward_sets` uses `[0]` gate/up of the union's now
+    /// experts, `[1]` gate/up of its late-only experts, `[2]` now down units, `[3]` late down units, `[4]` now units left
+    next: [Padded; 5],
     /// the experts of this call are stored in the Hadamard-rotated basis: rotate x and h before quantizing them
     pub rot: bool,
     t16: T16Scratch,
@@ -195,6 +197,35 @@ struct T16Scratch {
 #[derive(Default)]
 struct Padded(AtomicUsize);
 
+/// Wave 19A `midflag`: the immediate set's ready signal, raised by `forward_sets` from the pool worker that finishes the
+/// last immediate down unit, while the workers continue into the deferred set inside the same pool pass. `flag` is
+/// stored with `seq` (Release) after `*stamp` is written with `now()` when not null. Every immediate output store of
+/// every worker happens-before the raise: each unit ends with an AcqRel decrement of the remaining-unit counter and the
+/// last one sees 0. The buffers behind `flag` and `stamp` must outlive the `forward_sets` call.
+#[derive(Clone, Copy)]
+pub struct MidSignal {
+    flag: *const AtomicU32,
+    stamp: *mut u64,
+    seq: u32,
+    now: fn() -> u64,
+}
+
+unsafe impl Send for MidSignal {}
+unsafe impl Sync for MidSignal {}
+
+impl MidSignal {
+    pub fn new(flag: &AtomicU32, stamp: *mut u64, seq: u32, now: fn() -> u64) -> MidSignal {
+        MidSignal { flag, stamp, seq, now }
+    }
+    #[inline]
+    fn raise(&self) {
+        if !self.stamp.is_null() {
+            unsafe { std::ptr::write_volatile(self.stamp, (self.now)()) };
+        }
+        unsafe { (*self.flag).store(self.seq, Release) };
+    }
+}
+
 struct Job<'a> {
     ex: &'a [ExpertW<'a>],
     dim: usize,
@@ -210,7 +241,12 @@ struct Job<'a> {
     w: &'a [f32],
     t: usize,
     cnt: &'a [AtomicU32],
-    next: &'a [Padded; 2],
+    next: &'a [Padded; 5],
+    /// Wave 19A `midflag`: the split schedule and its ready signal (`None` keeps the classic schedule)
+    mid: Option<MidSignal>,
+    /// union experts `0..now_ne` serve the immediate set, `now_ne..` only the deferred set (`now_ne = ex.len()` in `forward`)
+    now_ne: usize,
+    split: bool,
     out: *mut f32,
     /// Wave 18A `merge1`: the second output (the deferred set); `sets[1]` is empty for a single-set call
     out2: *mut f32,
@@ -325,6 +361,9 @@ impl CpuMoe {
             t,
             cnt: &self.cnt,
             next: &self.next,
+            mid: None,
+            now_ne: ne,
+            split: false,
             out: out.as_mut_ptr(),
             out2: std::ptr::null_mut(),
             sets: [&tasks, &[]],
@@ -346,6 +385,12 @@ impl CpuMoe {
     /// Opt-in (`DSX_WAVE18A=merge1`): on the rig it cuts the CPU worker's busy time 7-15% but holds the immediate result
     /// until the deferred set is done too, which removes the overlap with the next GPU layer `DSX_DEFER` is for; measured
     /// A-B-B-A it costs +10 to +20% ms/step (see `cpu::Wave18a`).
+    ///
+    /// With `mid` (Wave 19A `midflag`): split schedule inside this one pool pass: set a's experts' gate/up, barrier, set
+    /// a's down units (each ends with an AcqRel decrement of the remaining-unit counter; the last raises `mid`), then
+    /// the late-only experts' gate/up and the deferred down units. Workers that finish their immediate units move on to
+    /// the late gate/up without waiting for the raise, and no output of `outb` is written before the raise. Without
+    /// `mid` the classic interleaved schedule of Wave 18A runs. Both are bit-identical to two `forward` calls.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_sets(
         &mut self,
@@ -360,6 +405,7 @@ impl CpuMoe {
         idb: &[usize],
         wb: &[f32],
         outb: &mut [f32],
+        mid: Option<MidSignal>,
     ) -> usize {
         let (na, nbs) = (exa.len(), exb.len());
         assert!(t <= MAX_TOKENS && x.len() == t * dim && outa.len() == t * dim && outb.len() == t * dim);
@@ -465,6 +511,8 @@ impl CpuMoe {
             n.0.store(0, Relaxed);
         }
         let (ru, rd) = if self.w10_rounds > 0 { unit_rows(nu, inter, dim, self.pool.threads(), self.w10_rounds) } else { (RU, RD) };
+        // the immediate down units of a `midflag` pass (each decrements this; the last raises `mid`)
+        self.next[4].0.store(dim / rd, Relaxed);
         let job = Job {
             ex: &union,
             dim,
@@ -480,6 +528,9 @@ impl CpuMoe {
             t,
             cnt: &self.cnt,
             next: &self.next,
+            mid,
+            now_ne: na,
+            split: mid.is_some(),
             out: outa.as_mut_ptr(),
             out2: outb.as_mut_ptr(),
             sets: [&tasks_a, &tasks_b],
@@ -684,34 +735,18 @@ impl CpuMoe {
 }
 
 impl Job<'_> {
-    fn work(&self, c: &Ctx) {
-        let (dim, inter, ru, rd) = (self.dim, self.inter, self.ru, self.rd);
-        let upe = inter / ru; // units per expert
-        let ne = self.ex.len();
-        let mut g = [0f32; MAX_TOKENS * RU];
-        let mut u = [0f32; MAX_TOKENS * RU];
-        // x quantized in parallel, block i by worker i % n
-        let xb = dim / QK;
-        let mut rb = [0f32; QK];
-        for i in (c.id..self.t * xb).step_by(c.n) {
-            let blk = &self.x[i * QK..(i + 1) * QK];
-            let src: &[f32] = if self.rot {
-                rb.copy_from_slice(blk);
-                fwht_blocks(&mut rb);
-                &rb
-            } else {
-                blk
-            };
-            unsafe { self.xa_raw.quantize_block(i / xb, i % xb, src) };
-        }
-        c.barrier();
-        let xa = unsafe { &*self.xa };
+    /// Gate/up units of union experts `e0..e1`, taken from `ctr`: the same unit body for `forward` and for both ranges
+    /// of a `midflag` `forward_sets` pass.
+    fn gate_up_range(&self, e0: usize, e1: usize, ctr: &AtomicUsize, xa: &QAct, g: &mut [f32], u: &mut [f32]) {
+        let (dim, inter, ru) = (self.dim, self.inter, self.ru);
+        let upe = inter / ru;
+        let n = (e1 - e0) * upe;
         loop {
-            let i = self.next[0].0.fetch_add(1, Relaxed);
-            if i >= ne * upe {
+            let i = ctr.fetch_add(1, Relaxed);
+            if i >= n {
                 break;
             }
-            let (e, r0) = (i / upe, i % upe * ru);
+            let (e, r0) = (e0 + i / upe, i % upe * ru);
             let (ex, tk) = (&self.ex[e], &self.toks[e]);
             if tk.is_empty() {
                 continue;
@@ -719,8 +754,8 @@ impl Job<'_> {
             let rb = ex.gu.row_bytes(dim);
             let rows = r0 * rb..(r0 + ru) * rb;
             let sh = &self.sh[e];
-            dot_rows_or_r2(ex.gu, &ex.gate[rows.clone()], sh[0], r0, ru, dim, xa, tk, &mut g, ru);
-            dot_rows_or_r2(ex.gu, &ex.up[rows], sh[1], r0, ru, dim, xa, tk, &mut u, ru);
+            dot_rows_or_r2(ex.gu, &ex.gate[rows.clone()], sh[0], r0, ru, dim, xa, tk, g, ru);
+            dot_rows_or_r2(ex.gu, &ex.up[rows], sh[1], r0, ru, dim, xa, tk, u, ru);
             let h = self.h[e];
             for (j, &tok) in tk.iter().enumerate() {
                 let wt = self.w[e * self.t + tok];
@@ -741,10 +776,98 @@ impl Job<'_> {
                 }
             }
         }
+    }
+
+    /// Down rows `r0..r0 + rd` of output set `s`: all its tasks in order, into `out` (s 0) / `out2` (s 1).
+    fn down_set_rows(&self, r0: usize, s: usize, ha: &[QAct], y: &mut [f32], all: &[usize; MAX_TOKENS]) {
+        let (dim, inter, rd) = (self.dim, self.inter, self.rd);
+        let out = if s == 0 { self.out } else { self.out2 };
+        for &(e, first, n) in self.sets[s] {
+            if n == 0 {
+                continue;
+            }
+            let ex = &self.ex[e];
+            let rb = ex.dn.row_bytes(inter);
+            dot_rows_or_r2(ex.dn, &ex.down[r0 * rb..(r0 + rd) * rb], self.sh[e][2], r0, rd, inter, &ha[e], &all[first..first + n], y, rd);
+            let tk = &self.toks[e][first..first + n];
+            for (j, &tok) in tk.iter().enumerate() {
+                for k in 0..rd {
+                    unsafe { *out.add(tok * dim + r0 + k) += y[j * rd + k] };
+                }
+            }
+        }
+    }
+
+    fn work(&self, c: &Ctx) {
+        let (dim, rd) = (self.dim, self.rd);
+        let ne = self.ex.len();
+        let mut g = [0f32; MAX_TOKENS * RU];
+        let mut u = [0f32; MAX_TOKENS * RU];
+        // x quantized in parallel, block i by worker i % n
+        let xb = dim / QK;
+        let mut rb = [0f32; QK];
+        for i in (c.id..self.t * xb).step_by(c.n) {
+            let blk = &self.x[i * QK..(i + 1) * QK];
+            let src: &[f32] = if self.rot {
+                rb.copy_from_slice(blk);
+                fwht_blocks(&mut rb);
+                &rb
+            } else {
+                blk
+            };
+            unsafe { self.xa_raw.quantize_block(i / xb, i % xb, src) };
+        }
+        c.barrier();
+        let xa = unsafe { &*self.xa };
+        let all: [usize; MAX_TOKENS] = std::array::from_fn(|j| j);
+        if self.split {
+            // Wave 19A `midflag`: immediate experts' gate/up, barrier, immediate down units (each done unit decrements
+            // `next[4]`; the last raises `mid`), then the late-only experts' gate/up (workers continue straight from
+            // their immediate units) and the deferred down units. Late down starts only after the late gate/up barrier,
+            // which every worker reaches after its immediate units, so no `out2` write precedes the raise.
+            self.gate_up_range(0, self.now_ne, &self.next[0].0, xa, &mut g, &mut u);
+            c.barrier();
+            {
+                // only the immediate experts' QActs: the late gate/up below may still be writing the others on other
+                // workers while a worker here is still in its immediate down units
+                let ha = unsafe { std::slice::from_raw_parts(self.ha, self.now_ne) };
+                let y = &mut g;
+                let nd = dim / rd;
+                loop {
+                    let i = self.next[2].0.fetch_add(1, Relaxed);
+                    if i >= nd {
+                        break;
+                    }
+                    self.down_set_rows(i * rd, 0, ha, y, &all);
+                    if let Some(mid) = &self.mid {
+                        if self.next[4].0.fetch_sub(1, AcqRel) == 1 {
+                            mid.raise();
+                        }
+                    }
+                }
+            }
+            if self.now_ne < ne {
+                self.gate_up_range(self.now_ne, ne, &self.next[1].0, xa, &mut g, &mut u);
+                c.barrier();
+            }
+            if self.nsets > 1 && self.sets[1].iter().any(|&(_, _, n)| n > 0) {
+                let ha = unsafe { std::slice::from_raw_parts(self.ha, ne) };
+                let y = &mut g;
+                let nd = dim / rd;
+                loop {
+                    let i = self.next[3].0.fetch_add(1, Relaxed);
+                    if i >= nd {
+                        break;
+                    }
+                    self.down_set_rows(i * rd, 1, ha, y, &all);
+                }
+            }
+            return;
+        }
+        self.gate_up_range(0, ne, &self.next[0].0, xa, &mut g, &mut u);
         c.barrier();
         let ha = unsafe { std::slice::from_raw_parts(self.ha, ne) };
         let y = &mut g;
-        let all: [usize; MAX_TOKENS] = std::array::from_fn(|j| j);
         loop {
             let i = self.next[1].0.fetch_add(1, Relaxed);
             if i >= dim / rd {
@@ -752,32 +875,7 @@ impl Job<'_> {
             }
             let r0 = i * rd;
             for s in 0..self.nsets {
-                let out = if s == 0 { self.out } else { self.out2 };
-                for &(e, first, n) in self.sets[s] {
-                    if n == 0 {
-                        continue;
-                    }
-                    let ex = &self.ex[e];
-                    let rb = ex.dn.row_bytes(inter);
-                    dot_rows_or_r2(
-                        ex.dn,
-                        &ex.down[r0 * rb..(r0 + rd) * rb],
-                        self.sh[e][2],
-                        r0,
-                        rd,
-                        inter,
-                        &ha[e],
-                        &all[first..first + n],
-                        y,
-                        rd,
-                    );
-                    let tk = &self.toks[e][first..first + n];
-                    for (j, &tok) in tk.iter().enumerate() {
-                        for k in 0..rd {
-                            unsafe { *out.add(tok * dim + r0 + k) += y[j * rd + k] };
-                        }
-                    }
-                }
+                self.down_set_rows(r0, s, ha, y, &all);
             }
         }
     }
@@ -1036,11 +1134,18 @@ mod tests {
         }
     }
 
-    /// Wave 18A `merge1`: `forward_sets` of an immediate and a deferred expert set is bit-identical to two `forward` calls
-    /// (disjoint token sets, sets sharing experts on disjoint tokens, and a token routed to the same expert in both sets),
-    /// for single and batched token counts.
+    /// Wave 18A `merge1` / Wave 19A `midflag`: `forward_sets` of an immediate and a deferred expert set is bit-identical
+    /// to two `forward` calls (disjoint token sets, sets sharing experts on disjoint tokens, and a token routed to the same
+    /// expert in both sets), for single and batched token counts, with the classic schedule and with the midflag split
+    /// schedule, whose ready signal fires once and writes its stamp and flag; an empty immediate set still raises it.
     #[test]
     fn forward_sets_matches_two_forwards() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static MID_CALLS: AtomicU32 = AtomicU32::new(0);
+        fn mid_now() -> u64 {
+            MID_CALLS.fetch_add(1, Relaxed);
+            0x19a5_0001
+        }
         let mut rng = Rng(0x18a_5e75);
         let exs = experts(&mut rng);
         let ew: Vec<ExpertW> = exs.iter().map(|e| e.w()).collect();
@@ -1074,15 +1179,48 @@ mod tests {
                 let (mut za, mut zb) = (vec![0.25f32; t * DIM], vec![-0.5f32; t * DIM]);
                 moe.forward(&exa, DIM, &x, t, &wa, &mut za);
                 moe.forward(&exb, DIM, &x, t, &wb, &mut zb);
-                let (mut ma, mut mb) = (vec![0.25f32; t * DIM], vec![-0.5f32; t * DIM]);
-                let nu = moe.forward_sets(DIM, &x, t, &exa, &ida, &wa, &mut ma, &exb, &idb, &wb, &mut mb);
-                assert!(nu <= ida.len() + idb.len());
-                for i in 0..t * DIM {
-                    assert_eq!(za[i].to_bits(), ma[i].to_bits(), "set a, t {t} pat {pat} i {i}: {} vs {}", za[i], ma[i]);
-                    assert_eq!(zb[i].to_bits(), mb[i].to_bits(), "set b, t {t} pat {pat} i {i}: {} vs {}", zb[i], mb[i]);
+                for mid_on in [false, true] {
+                    let (mut ma, mut mb) = (vec![0.25f32; t * DIM], vec![-0.5f32; t * DIM]);
+                    let flag = AtomicU32::new(0);
+                    let mut stamp = 0u64;
+                    let sig = MidSignal::new(&flag, &mut stamp as *mut u64, 7, mid_now);
+                    let before = MID_CALLS.load(Relaxed);
+                    let nu = moe.forward_sets(DIM, &x, t, &exa, &ida, &wa, &mut ma, &exb, &idb, &wb, &mut mb, if mid_on { Some(sig) } else { None });
+                    assert!(nu <= ida.len() + idb.len());
+                    if mid_on {
+                        assert_eq!(flag.load(Relaxed), 7, "midflag not raised, t {t} pat {pat}");
+                        assert_eq!(stamp, 0x19a5_0001, "midflag stamp, t {t} pat {pat}");
+                        assert_eq!(MID_CALLS.load(Relaxed) - before, 1, "midflag raised more than once, t {t} pat {pat}");
+                    } else {
+                        assert_eq!(flag.load(Relaxed), 0, "stamp written without mid");
+                        assert_eq!(MID_CALLS.load(Relaxed) - before, 0);
+                    }
+                    for i in 0..t * DIM {
+                        assert_eq!(za[i].to_bits(), ma[i].to_bits(), "set a, t {t} pat {pat} mid {mid_on} i {i}: {} vs {}", za[i], ma[i]);
+                        assert_eq!(zb[i].to_bits(), mb[i].to_bits(), "set b, t {t} pat {pat} mid {mid_on} i {i}: {} vs {}", zb[i], mb[i]);
+                    }
                 }
             }
         }
+        // empty immediate set: the deferred set alone still raises the midflag (early: the immediate buffer stays as prefilled)
+        let t = 3usize;
+        let x: Vec<f32> = (0..t * DIM).map(|_| rng.normal()).collect();
+        let idb = vec![2usize, 4, 5];
+        let exb: Vec<ExpertW> = idb.iter().map(|&i| ew[i]).collect();
+        let wb: Vec<f32> = (0..idb.len() * t).map(|i| if i % 3 == 1 { 0.0 } else { 0.1 + 0.01 * (i % 5) as f32 }).collect();
+        let (mut za, mut zb) = (vec![0.25f32; t * DIM], vec![-0.5f32; t * DIM]);
+        moe.forward(&exb, DIM, &x, t, &wb, &mut zb);
+        let (mut ma, mut mb) = (vec![0.25f32; t * DIM], vec![-0.5f32; t * DIM]);
+        let flag = AtomicU32::new(0);
+        let mut stamp = 0u64;
+        let sig = MidSignal::new(&flag, &mut stamp as *mut u64, 9, mid_now);
+        let before = MID_CALLS.load(Relaxed);
+        moe.forward_sets(DIM, &x, t, &[], &[], &[], &mut ma, &exb, &idb, &wb, &mut mb, Some(sig));
+        assert!(ma.iter().zip(&za).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(mb.iter().zip(&zb).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert_eq!(flag.load(Relaxed), 9);
+        assert_eq!(stamp, 0x19a5_0001);
+        assert_eq!(MID_CALLS.load(Relaxed) - before, 1);
     }
 
     /// A batched decode step's call (up to `MAX_TOKENS` rows, which `dot_rows_sel` runs in tiles of `qdot::MAX_T` per expert):

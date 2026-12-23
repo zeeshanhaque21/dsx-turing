@@ -48,6 +48,53 @@ fn wave18a_parse(v: Option<&str>) -> Wave18a {
     }
 }
 
+/// `DSX_WAVE19A` words (read once; default `1` = the winning subset below; `0` = the pre-Wave-19A behaviour, the A/B baseline):
+/// * `r2t24`: the row-pair `rows_iq1_s_r2` kernel for T = 2..4 too (Wave 18A `r2t` covers T = 5..8), bit-identical;
+/// * `midflag`: `CpuMoe::forward_sets` schedules the immediate (`DSX_DEFER` rank < R) experts first in one pool pass and
+///   raises the `CPU` flag from the pool worker that finishes the last immediate down unit while the workers continue
+///   into the deferred experts (no pool teardown, one x quantization, shared experts' gate/up read once), bit-identical;
+///   implies the `forward_sets` handoff of Wave 18A `merge1` without its serialized deferred tail (a handoff with PCIe
+///   lane results to join, or with no CPU work, keeps the two-pass path).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Wave19a {
+    pub r2t24: bool,
+    pub midflag: bool,
+}
+
+/// The winning subset (`DSX_WAVE19A` unset or `1` / `all`): both words, from the rig screening in `logs/wave19a-hw`
+/// (`r2t24`: in-cache gains at T = 2..4, neutral-or-better on the pool and in situ; `midflag`: Wave 18A `merge1`'s CPU-busy
+/// cut with the CPU flag raised as soon as the immediate set is done). `0` is the A/B baseline.
+pub const WAVE19A_DEFAULT: Wave19a = Wave19a { r2t24: true, midflag: true };
+
+/// `DSX_WAVE19A` read once.
+pub fn wave19a() -> Wave19a {
+    static ON: std::sync::OnceLock<Wave19a> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| wave19a_parse(std::env::var("DSX_WAVE19A").ok().as_deref()))
+}
+
+/// `DSX_WAVE19A` word to its switches: `0` none, unset or `1` / `all` / `on` / `true` = `WAVE19A_DEFAULT`, else the listed
+/// words (`r2t24`, `midflag`; `1` / `all` inside a list is the default as well).
+fn wave19a_parse(v: Option<&str>) -> Wave19a {
+    let off = Wave19a::default();
+    match v {
+        None => WAVE19A_DEFAULT,
+        Some(w) if matches!(w.trim(), "0" | "off" | "false") => off,
+        Some(w) if matches!(w.trim(), "1" | "all" | "on" | "true") => WAVE19A_DEFAULT,
+        Some(w) => {
+            let mut r = off;
+            for part in w.split(',') {
+                match part.trim() {
+                    "1" | "all" | "on" | "true" => return WAVE19A_DEFAULT,
+                    "r2t24" => r.r2t24 = true,
+                    "midflag" => r.midflag = true,
+                    _ => {}
+                }
+            }
+            r
+        }
+    }
+}
+
 /// `DSX_WAVE17` words (read once; default `1` = the winning subset below; `0` = the d8e921f behaviour, the A/B baseline):
 /// * `cpu`: the CPU expert pool's finer work units (`UNIT_ROUNDS_W17` units per worker in `cpu::moe`), bit-identical;
 /// * `gate`: `gemv_bf16_sk`'s two rows per 256-thread block (`gemv_bf16_sk_p2` / `gemv_bf16_sk1_p2`: a 128-thread group
@@ -115,6 +162,22 @@ mod tests {
         assert_eq!(wave18a_parse(Some("r2t,merge1")), Wave18a { r2t: true, merge1: true });
         assert_eq!(wave18a_parse(Some("r2t,1")), WAVE18A_DEFAULT);
         assert_eq!(wave18a_parse(Some("junk")), off);
+    }
+
+    /// `DSX_WAVE19A` words: `0` none, unset / `1` / `all` the winning subset, else the listed words.
+    #[test]
+    fn wave19a_parse_words() {
+        let off = Wave19a::default();
+        assert_eq!(wave19a_parse(None), WAVE19A_DEFAULT);
+        assert_eq!(wave19a_parse(Some("1")), WAVE19A_DEFAULT);
+        assert_eq!(wave19a_parse(Some("all")), WAVE19A_DEFAULT);
+        assert_eq!(wave19a_parse(Some("0")), off);
+        assert_eq!(wave19a_parse(Some("off")), off);
+        assert_eq!(wave19a_parse(Some("r2t24")), Wave19a { r2t24: true, ..off });
+        assert_eq!(wave19a_parse(Some("midflag")), Wave19a { midflag: true, ..off });
+        assert_eq!(wave19a_parse(Some("r2t24,midflag")), Wave19a { r2t24: true, midflag: true });
+        assert_eq!(wave19a_parse(Some("midflag,1")), WAVE19A_DEFAULT);
+        assert_eq!(wave19a_parse(Some("junk")), off);
     }
 
     /// `DSX_WAVE17` words: `0` none, unset / `1` / `all` the winning subset, else the listed words.

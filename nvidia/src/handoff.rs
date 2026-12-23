@@ -6,7 +6,7 @@
 //! and adds everything (`combine_experts`). Flags are sequence numbers: token k, visit v -> k * visits + v + 1 (a visit is
 //! a layer, or with the loop adapter a layer on one pass).
 
-use crate::cpu::moe::{CpuMoe, ExpertW};
+use crate::cpu::moe::{CpuMoe, ExpertW, MidSignal};
 use crate::cpu::pool::{Pool, pin_to, topology};
 use crate::gpu::HostBuf;
 use crate::model::Model;
@@ -496,7 +496,11 @@ impl CpuWorker {
                         _ => None,
                     };
                     let (ExpertSet { ids: experts, w }, ExpertSet { ids: dexperts, w: dw }) = (now, late);
-                    let merge = crate::cpu::wave18a().merge1 && defer_rank.is_some();
+                    let midflag = crate::cpu::wave19a().midflag;
+                    // `midflag`'s early raise is only possible when no PCIe lane result has to join y (and there is work):
+                    // otherwise keep the two-pass handoff so the deferred experts still overlap the next GPU layer
+                    let mid_on = midflag && pend.is_none() && !noop && (!experts.is_empty() || !dexperts.is_empty());
+                    let merge = (crate::cpu::wave18a().merge1 || mid_on) && defer_rank.is_some();
                     let reads = if merge {
                         experts.len() + dexperts.iter().filter(|e| !experts.contains(e)).count()
                     } else {
@@ -539,11 +543,21 @@ impl CpuWorker {
                     };
                     cm.rot = m.cfg.expert_rot[l];
                     if merge {
-                        // Wave 18A `merge1`: the immediate and deferred sets in one CpuMoe pass (one x quantization, one
-                        // pair of barriers, an expert of both sets with disjoint tokens read once)
+                        // Wave 18A `merge1` / Wave 19A `midflag`: the immediate and deferred sets in one CpuMoe pass (one x
+                        // quantization, one pair of barriers per schedule, an expert of both sets with disjoint tokens read
+                        // once). With `midflag` (and no PCIe lane to join into y) the pool writes the immediate set straight
+                        // into y_cpu and raises CPU from its last immediate unit while the pass continues with the deferred
+                        // set; the deferred result stays in y2 and gets its slot and CPUD after the pass.
                         let (ex0, ex1) = (weights(&experts), weights(&dexperts));
                         if !noop && (!experts.is_empty() || !dexperts.is_empty()) {
-                            cm.forward_sets(d, &x, nt, &ex0, &experts, &w, &mut y, &ex1, &dexperts, &dw, &mut y2);
+                            if mid_on {
+                                let sig = MidSignal::new(xch.flag(CPU), xch.at::<u64>(CPU + 8), seq, wall_ns);
+                                let yout = xch.y_cpu(nt);
+                                yout.fill(0.0);
+                                cm.forward_sets(d, &x, nt, &ex0, &experts, &w, yout, &ex1, &dexperts, &dw, &mut y2, Some(sig));
+                            } else {
+                                cm.forward_sets(d, &x, nt, &ex0, &experts, &w, &mut y, &ex1, &dexperts, &dw, &mut y2, None);
+                            }
                         }
                         split[2].fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         if let (Some(p), Some(pd)) = (po.as_ref(), pend.as_mut()) {
@@ -555,11 +569,17 @@ impl CpuWorker {
                                 cm.forward(&weights(&redo.ids), d, &x, nt, &redo.w, &mut y2);
                             }
                         }
-                        xch.y_cpu(nt).copy_from_slice(&y);
-                        unsafe { std::ptr::write_volatile(xch.at::<u64>(CPU + 8), wall_ns()) };
-                        xch.flag(CPU).store(seq, Ordering::Release);
-                        xch.y_cpu_deferred(vi, nt).copy_from_slice(&y2);
-                        xch.flag(CPUD).store(seq, Ordering::Release);
+                        if mid_on {
+                            // CPU was raised by the pool worker that finished the last immediate unit
+                            xch.y_cpu_deferred(vi, nt).copy_from_slice(&y2);
+                            xch.flag(CPUD).store(seq, Ordering::Release);
+                        } else {
+                            xch.y_cpu(nt).copy_from_slice(&y);
+                            unsafe { std::ptr::write_volatile(xch.at::<u64>(CPU + 8), wall_ns()) };
+                            xch.flag(CPU).store(seq, Ordering::Release);
+                            xch.y_cpu_deferred(vi, nt).copy_from_slice(&y2);
+                            xch.flag(CPUD).store(seq, Ordering::Release);
+                        }
                     } else {
                         if !experts.is_empty() && !noop {
                             cm.forward(&weights(&experts), d, &x, nt, &w, &mut y);
