@@ -206,11 +206,18 @@ struct Job<'a> {
     ha_raw: Vec<QActRaw>,
     h: Vec<*mut f32>,
     toks: &'a [Vec<usize>],
+    /// routing weights [expert][token] (0 = not routed there; off the token lists)
     w: &'a [f32],
     t: usize,
     cnt: &'a [AtomicU32],
     next: &'a [Padded; 2],
     out: *mut f32,
+    /// Wave 18A `merge1`: the second output (the deferred set); `sets[1]` is empty for a single-set call
+    out2: *mut f32,
+    /// down phase: per output set, the `(expert, first token position, token count)` tasks in output order; `sets[0]`
+    /// adds to `out`, `sets[1]` (when `nsets == 2`) to `out2`; positions index `toks[expert]`
+    sets: [&'a [(usize, usize, usize)]; 2],
+    nsets: usize,
     rot: bool,
     sh: &'a [[Option<&'static [u8]>; 3]],
     /// gate/up rows and down rows per work unit (`unit_rows`)
@@ -302,6 +309,7 @@ impl CpuMoe {
             n.0.store(0, Relaxed);
         }
         let (ru, rd) = if self.w10_rounds > 0 { unit_rows(ne, inter, dim, self.pool.threads(), self.w10_rounds) } else { (RU, RD) };
+        let tasks: Vec<(usize, usize, usize)> = (0..ne).map(|e| (e, 0, self.toks[e].len())).collect();
         let job = Job {
             ex,
             dim,
@@ -318,12 +326,171 @@ impl CpuMoe {
             cnt: &self.cnt,
             next: &self.next,
             out: out.as_mut_ptr(),
+            out2: std::ptr::null_mut(),
+            sets: [&tasks, &[]],
+            nsets: 1,
             rot: self.rot,
             sh: &self.sh,
             ru,
             rd,
         };
         self.pool.run(&|c: &Ctx| job.work(c));
+    }
+
+    /// Two expert sets over the same x and t tokens in one pool pass (Wave 18A `merge1`): `exa`/`ida`/`wa` add into
+    /// `outa` (the immediate set) and `exb`/`idb`/`wb` into `outb` (the deferred set); each `ex*` has one `ExpertW` per
+    /// id in `id*` order and `w*` is `[ex*.len()][t]`. Bit-identical to `forward(exa, .., outa)` followed by
+    /// `forward(exb, .., outb)` when no token routes to the same expert in both sets; an expert of both sets whose tokens
+    /// are disjoint (the `DSX_DEFER` case) has its gate and up matrices read once. One x quantization and one pair of pool
+    /// barriers instead of two. Returns the number of distinct experts read (T16 experts take the two-call path).
+    /// Opt-in (`DSX_WAVE18A=merge1`): on the rig it cuts the CPU worker's busy time 7-15% but holds the immediate result
+    /// until the deferred set is done too, which removes the overlap with the next GPU layer `DSX_DEFER` is for; measured
+    /// A-B-B-A it costs +10 to +20% ms/step (see `cpu::Wave18a`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_sets(
+        &mut self,
+        dim: usize,
+        x: &[f32],
+        t: usize,
+        exa: &[ExpertW],
+        ida: &[usize],
+        wa: &[f32],
+        outa: &mut [f32],
+        exb: &[ExpertW],
+        idb: &[usize],
+        wb: &[f32],
+        outb: &mut [f32],
+    ) -> usize {
+        let (na, nbs) = (exa.len(), exb.len());
+        assert!(t <= MAX_TOKENS && x.len() == t * dim && outa.len() == t * dim && outb.len() == t * dim);
+        assert_eq!((ida.len(), wa.len(), exa.len()), (na, na * t, na), "set a shapes");
+        assert_eq!((idb.len(), wb.len(), exb.len()), (nbs, nbs * t, nbs), "set b shapes");
+        if na == 0 && nbs == 0 {
+            return 0;
+        }
+        let any_t16 = exa.iter().chain(exb.iter()).any(|e| crate::t16::k2(e.gu).is_some());
+        if any_t16 {
+            let distinct = ida.len() + idb.iter().filter(|e| !ida.contains(e)).count();
+            if !exa.is_empty() {
+                self.forward(exa, dim, x, t, wa, outa);
+            }
+            if !exb.is_empty() {
+                self.forward(exb, dim, x, t, wb, outb);
+            }
+            return distinct;
+        }
+        // the union experts: set a's entries in order, then set b's, fused onto a's entry on the same id when their token
+        // sets are disjoint (then gate/up run once; the down matrix still runs per set, so each output's addition order
+        // stays exactly its own set's)
+        let mut union: Vec<ExpertW> = Vec::with_capacity(na + nbs);
+        let mut uid: Vec<usize> = Vec::with_capacity(na + nbs);
+        let mut tok0: Vec<Vec<usize>> = Vec::with_capacity(na + nbs);
+        let mut tok1: Vec<Vec<usize>> = Vec::with_capacity(na + nbs);
+        let mut srcs: Vec<Vec<(bool, usize)>> = Vec::with_capacity(na + nbs);
+        let mut tasks_a: Vec<(usize, usize, usize)> = Vec::with_capacity(na);
+        let mut tasks_b: Vec<(usize, usize, usize)> = Vec::with_capacity(nbs);
+        let toks_of = |w: &[f32], i: usize| -> Vec<usize> { (0..t).filter(|&j| w[i * t + j] != 0.0).collect() };
+        for i in 0..na {
+            let tk = toks_of(wa, i);
+            union.push(exa[i]);
+            uid.push(ida[i]);
+            tasks_a.push((union.len() - 1, 0, tk.len()));
+            tok0.push(tk);
+            tok1.push(Vec::new());
+            srcs.push(vec![(false, i)]);
+        }
+        for i in 0..nbs {
+            let tk = toks_of(wb, i);
+            let fuse = (0..na).find(|&u| {
+                uid[u] == idb[i] && !tk.is_empty() && tk.iter().all(|j| !tok0[u].contains(j) && !tok1[u].contains(j))
+            });
+            match fuse {
+                Some(u) => {
+                    let first = tok0[u].len() + tok1[u].len();
+                    tok1[u].extend_from_slice(&tk);
+                    srcs[u].push((true, i));
+                    tasks_b.push((u, first, tk.len()));
+                }
+                None => {
+                    let u = union.len();
+                    union.push(exb[i]);
+                    uid.push(idb[i]);
+                    tasks_b.push((u, 0, tk.len()));
+                    tok0.push(Vec::new());
+                    tok1.push(tk);
+                    srcs.push(vec![(true, i)]);
+                }
+            }
+        }
+        let nu = union.len();
+        let inter = union[0].inter(dim);
+        assert!(inter % QK == 0 && dim % RD == 0);
+        for e in &union {
+            assert_eq!(e.inter(dim), inter);
+        }
+        let gu: Vec<GType> = union.iter().map(|e| e.gu).collect();
+        let shadow = iq1s_shadow::active().filter(|_| iq1s_kernel_is_auto());
+        self.sh.clear();
+        self.sh.extend(union.iter().map(|e| shadow.and_then(|s| s.get(e.gate, e.up, e.down)).unwrap_or([None; 3])));
+        self.xa.reset_r2(t, dim, &gu, self.sh.iter().any(|s| s[0].is_some() || s[1].is_some()));
+        self.toks.resize_with(nu, Vec::new);
+        self.ha.resize_with(nu, QAct::default);
+        self.h.resize_with(nu, Vec::new);
+        let mut w_eff = vec![0f32; nu * t];
+        for u in 0..nu {
+            let tk = &mut self.toks[u];
+            tk.clear();
+            tk.extend_from_slice(&tok0[u]);
+            tk.extend_from_slice(&tok1[u]);
+            for &(is_b, i) in &srcs[u] {
+                let src = if is_b { wb } else { wa };
+                for j in 0..t {
+                    let v = src[i * t + j];
+                    if v != 0.0 {
+                        w_eff[u * t + j] = v;
+                    }
+                }
+            }
+            self.ha[u].reset_r2(tk.len(), inter, &[union[u].dn], self.sh[u][2].is_some());
+            if self.h[u].len() < tk.len() * inter {
+                self.h[u].resize(tk.len() * inter, 0.0);
+            }
+        }
+        let nb = inter / QK;
+        self.cnt.resize_with(nu * nb, || AtomicU32::new(0));
+        for c in &self.cnt[..nu * nb] {
+            c.store(0, Relaxed);
+        }
+        for n in &self.next {
+            n.0.store(0, Relaxed);
+        }
+        let (ru, rd) = if self.w10_rounds > 0 { unit_rows(nu, inter, dim, self.pool.threads(), self.w10_rounds) } else { (RU, RD) };
+        let job = Job {
+            ex: &union,
+            dim,
+            inter,
+            x,
+            xa_raw: self.xa.raw(),
+            xa: &self.xa,
+            ha: self.ha.as_ptr(),
+            ha_raw: self.ha.iter_mut().map(|a| a.raw()).collect(),
+            h: self.h.iter_mut().map(|v| v.as_mut_ptr()).collect(),
+            toks: &self.toks,
+            w: &w_eff,
+            t,
+            cnt: &self.cnt,
+            next: &self.next,
+            out: outa.as_mut_ptr(),
+            out2: outb.as_mut_ptr(),
+            sets: [&tasks_a, &tasks_b],
+            nsets: 2,
+            rot: self.rot,
+            sh: &self.sh,
+            ru,
+            rd,
+        };
+        self.pool.run(&|c: &Ctx| job.work(c));
+        nu
     }
 }
 
@@ -577,23 +744,38 @@ impl Job<'_> {
         c.barrier();
         let ha = unsafe { std::slice::from_raw_parts(self.ha, ne) };
         let y = &mut g;
+        let all: [usize; MAX_TOKENS] = std::array::from_fn(|j| j);
         loop {
             let i = self.next[1].0.fetch_add(1, Relaxed);
             if i >= dim / rd {
                 break;
             }
             let r0 = i * rd;
-            for (e, ex) in self.ex.iter().enumerate() {
-                let tk = &self.toks[e];
-                if tk.is_empty() {
-                    continue;
-                }
-                let rb = ex.dn.row_bytes(inter);
-                let all: [usize; MAX_TOKENS] = std::array::from_fn(|j| j);
-                dot_rows_or_r2(ex.dn, &ex.down[r0 * rb..(r0 + rd) * rb], self.sh[e][2], r0, rd, inter, &ha[e], &all[..tk.len()], y, rd);
-                for (j, &tok) in tk.iter().enumerate() {
-                    for k in 0..rd {
-                        unsafe { *self.out.add(tok * dim + r0 + k) += y[j * rd + k] };
+            for s in 0..self.nsets {
+                let out = if s == 0 { self.out } else { self.out2 };
+                for &(e, first, n) in self.sets[s] {
+                    if n == 0 {
+                        continue;
+                    }
+                    let ex = &self.ex[e];
+                    let rb = ex.dn.row_bytes(inter);
+                    dot_rows_or_r2(
+                        ex.dn,
+                        &ex.down[r0 * rb..(r0 + rd) * rb],
+                        self.sh[e][2],
+                        r0,
+                        rd,
+                        inter,
+                        &ha[e],
+                        &all[first..first + n],
+                        y,
+                        rd,
+                    );
+                    let tk = &self.toks[e][first..first + n];
+                    for (j, &tok) in tk.iter().enumerate() {
+                        for k in 0..rd {
+                            unsafe { *out.add(tok * dim + r0 + k) += y[j * rd + k] };
+                        }
                     }
                 }
             }
@@ -850,6 +1032,55 @@ mod tests {
                 moe.forward(&ew, DIM, &x, t, &w, &mut got);
                 let err = rel(&got, &want);
                 assert!(err < 1e-5, "T {t}: pooled vs single {err}");
+            }
+        }
+    }
+
+    /// Wave 18A `merge1`: `forward_sets` of an immediate and a deferred expert set is bit-identical to two `forward` calls
+    /// (disjoint token sets, sets sharing experts on disjoint tokens, and a token routed to the same expert in both sets),
+    /// for single and batched token counts.
+    #[test]
+    fn forward_sets_matches_two_forwards() {
+        let mut rng = Rng(0x18a_5e75);
+        let exs = experts(&mut rng);
+        let ew: Vec<ExpertW> = exs.iter().map(|e| e.w()).collect();
+        let mut moe = CpuMoe::new(Pool::new(&[0, 1, 2, 3, 4, 5], Duration::from_millis(1)));
+        let (ida, idb) = (vec![0usize, 1, 2, 3, 7], vec![1usize, 2, 4, 7, 5]);
+        for t in [1usize, 2, 5, 11] {
+            let x: Vec<f32> = (0..t * DIM).map(|_| rng.normal()).collect();
+            for pat in 0..3 {
+                let mk = |ids: &[usize], salt: usize| -> Vec<f32> {
+                    (0..ids.len() * t)
+                        .map(|i| {
+                            let (e, j) = (i / t, i % t);
+                            // pat 0: disjoint tokens; pat 1: experts in both sets share disjoint tokens; pat 2: token 0
+                            // routes to expert 1 in both sets (a conflict: not fused, read twice)
+                            let on = match pat {
+                                0 => (j + e + salt) % 2 == 0,
+                                1 => (j % 2) == salt,
+                                _ => (ids[e] == 1 && j <= 1) || (ids[e] != 1 && j != 0),
+                            };
+                            if on && (ids[e] != 0 || salt == 0) {
+                                0.1 + 0.01 * ((i + salt) % 7) as f32
+                            } else {
+                                0.0
+                            }
+                        })
+                        .collect()
+                };
+                let (wa, wb) = (mk(&ida, 0), mk(&idb, 1));
+                // expert 1 and 7 in both sets: keep a token in both only in pattern 2
+                let (exa, exb): (Vec<ExpertW>, Vec<ExpertW>) = (ida.iter().map(|&i| ew[i]).collect(), idb.iter().map(|&i| ew[i]).collect());
+                let (mut za, mut zb) = (vec![0.25f32; t * DIM], vec![-0.5f32; t * DIM]);
+                moe.forward(&exa, DIM, &x, t, &wa, &mut za);
+                moe.forward(&exb, DIM, &x, t, &wb, &mut zb);
+                let (mut ma, mut mb) = (vec![0.25f32; t * DIM], vec![-0.5f32; t * DIM]);
+                let nu = moe.forward_sets(DIM, &x, t, &exa, &ida, &wa, &mut ma, &exb, &idb, &wb, &mut mb);
+                assert!(nu <= ida.len() + idb.len());
+                for i in 0..t * DIM {
+                    assert_eq!(za[i].to_bits(), ma[i].to_bits(), "set a, t {t} pat {pat} i {i}: {} vs {}", za[i], ma[i]);
+                    assert_eq!(zb[i].to_bits(), mb[i].to_bits(), "set b, t {t} pat {pat} i {i}: {} vs {}", zb[i], mb[i]);
+                }
             }
         }
     }

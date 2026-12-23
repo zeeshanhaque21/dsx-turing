@@ -508,6 +508,117 @@ fn ab_r2_bench(rng: &mut Rng) {
     iq1s_shadow::set_enabled(true);
 }
 
+/// `cpubench r2t`: Wave 18A A/B of the `rows_iq1_s_r2` kernels, interleaved in one process (set_r2_variant):
+/// CPUB_VLIST (default `1,2`; 0 = follow DSX_WAVE18A, 1 = the pre-Wave-18A one-row kernel, 2 = the Wave 18A row-pair
+/// kernel), CPUB_TLIST (default 1..8), CPUB_THREADS_LIST, CPUB_ROUNDS (default 4), CPUB_NEXP (default 64),
+/// CPUB_SKIP_INCACHE / CPUB_SKIP_STREAM. In-cache 64 rows on CPUB_CPU; streamed 6-expert calls from RAM. GB/s is R2 bytes
+/// (74 per 256 weights); bit-identical outputs are checked across variants before timing.
+fn r2t_bench(rng: &mut Rng) {
+    use dsx::cpu::iq1s_shadow::{self, Iq1sShadow, Src};
+    use dsx::cpu::qdot::{dot_rows_sel_r2, iq1s_r2_row_bytes, repack_iq1s_r2, set_iq1s_mode, set_r2_variant, Iq1sKernel};
+    let ty = GType::Iq1S;
+    let rounds: usize = std::env::var("CPUB_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    let cpu: usize = std::env::var("CPUB_CPU").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let vs: Vec<u8> = std::env::var("CPUB_VLIST").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_else(|| vec![1, 2]);
+    let ts: Vec<usize> = std::env::var("CPUB_TLIST").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_else(|| (1..=8).collect());
+    let nexp: usize = std::env::var("CPUB_NEXP").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    set_iq1s_mode(Iq1sKernel::Auto);
+    iq1s_shadow::set_enabled(true);
+    dsx::cpu::pool::pin_to(cpu);
+    println!("R2 kernel variants {vs:?}, in-cache 64 rows x {DIM}, 1 thread on CPU {cpu}, best of {} interleaved slices each (R2 GB/s)", 2 * rounds);
+    let rows = rand_rows(ty, 64, DIM, rng);
+    let r2 = {
+        let mut r2 = vec![0u8; 64 * iq1s_r2_row_bytes(DIM)];
+        repack_iq1s_r2(&rows, &mut r2);
+        r2
+    };
+    let hdr = |w: &mut String| {
+        *w += &format!("{:>3}", "T");
+        for v in &vs {
+            *w += &format!(" {:>10}", format!("v{v} GB/s"));
+        }
+        *w += &format!("  {:>9}", "last/first");
+        println!("{w}");
+    };
+    if std::env::var("CPUB_SKIP_INCACHE").ok().as_deref() != Some("1") {
+        let mut w = String::new();
+        hdr(&mut w);
+        for &t in &ts {
+            let x: Vec<f32> = (0..t * DIM).map(|_| rng.normal()).collect();
+            let mut act = QAct::default();
+            act.reset_r2(t, DIM, &[ty], true);
+            act.quantize(&x);
+            let toks: Vec<usize> = (0..t).collect();
+            let mut out = vec![0f32; t * 64];
+            let mut refout = vec![0f32; t * 64];
+            for (vi, &v) in vs.iter().enumerate() {
+                set_r2_variant(v);
+                out.iter_mut().for_each(|x| *x = 0.0);
+                dot_rows_sel_r2(&r2, DIM, &act, &toks, &mut out, 64);
+                if vi == 0 {
+                    refout.copy_from_slice(&out);
+                } else {
+                    assert!(out.iter().zip(&refout).all(|(a, b)| a.to_bits() == b.to_bits()), "variant {v} differs from the first at T {t}");
+                }
+            }
+            let mut best = vec![0f64; vs.len()];
+            for s in 0..rounds {
+                for vi in 0..vs.len() {
+                    let idx = (s + vi) % vs.len();
+                    set_r2_variant(vs[idx]);
+                    let reps = 100;
+                    let t0 = Instant::now();
+                    for _ in 0..reps {
+                        dot_rows_sel_r2(&r2, DIM, &act, &toks, &mut out, 64);
+                    }
+                    let g = (r2.len() * reps) as f64 / t0.elapsed().as_secs_f64() / 1e9;
+                    best[idx] = best[idx].max(g);
+                }
+            }
+            let mut l = format!("{t:>3}");
+            for b in &best {
+                l += &format!(" {b:>10.2}");
+            }
+            l += &format!("  {:>8.2}x", best[vs.len() - 1] / best[0].max(1e-9));
+            println!("{l}");
+        }
+    }
+    if std::env::var("CPUB_SKIP_STREAM").ok().as_deref() != Some("1") {
+        let exs: &'static [Ex] = Box::leak(make(&[(ty, ty)], nexp, rng).into_boxed_slice());
+        let srcs: Vec<Src> = exs.iter().map(|e| Src { gu: e.gu, dn: e.dn, w: [e.gate.as_slice(), e.up.as_slice(), e.down.as_slice()] }).collect();
+        let sh = Iq1sShadow::build(&srcs, usize::MAX).expect("shadow");
+        iq1s_shadow::install(sh);
+        let ew = views(exs);
+        println!("\nR2 variants {vs:?} streamed from RAM, {nexp} experts, 6-expert calls, best of {rounds} interleaved passes each");
+        let mut w = String::new();
+        hdr(&mut w);
+        let passes: usize = std::env::var("CPUB_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        for th in thread_list() {
+            let pool_cpus = cpus(th);
+            dsx::cpu::pool::pin_to(caller_cpu(&pool_cpus));
+            let mut moe = CpuMoe::new(Pool::new(&pool_cpus, Duration::from_millis(5)));
+            for &t in &ts {
+                let mut best = vec![0f64; vs.len()];
+                for r in 0..rounds {
+                    for vi in 0..vs.len() {
+                        let idx = (r + vi) % vs.len();
+                        set_r2_variant(vs[idx]);
+                        let (g, _) = layer_rate(&mut moe, &ew, t, passes, rng);
+                        best[idx] = best[idx].max(g * 74.0 / 50.0);
+                    }
+                }
+                let mut l = format!("{th:>7} {t:>3}");
+                for b in &best {
+                    l += &format!(" {b:>10.1}");
+                }
+                l += &format!("  {:>8.2}x", best[vs.len() - 1] / best[0].max(1e-9));
+                println!("{l}");
+            }
+        }
+    }
+    set_r2_variant(0);
+}
+
 /// `cpubench units`: screening of the Wave 17 CPU knob (`DSX_WAVE17=cpu`: the work-unit rounds per worker, `w10_rounds`,
 /// 0 = the fixed RU/RD units) on the pool streaming 64 IQ1_S experts from RAM through the 2-bit shadow (as `ab iq1s-r2`'s
 /// second half), the rounds values interleaved in one process (order reversed on odd rounds), best of CPUB_ROUNDS
@@ -569,6 +680,10 @@ fn units_bench(rng: &mut Rng) {
 
 fn main() {
     all_cpus(); // before anything pins this thread
+    if std::env::args().any(|a| a == "r2t") {
+        r2t_bench(&mut Rng(0x2545f4914f6cdd1d));
+        return;
+    }
     if std::env::args().any(|a| a == "ab") {
         ab_bench(&mut Rng(0x2545f4914f6cdd1d));
         return;

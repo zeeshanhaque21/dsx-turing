@@ -220,8 +220,8 @@ pub struct CpuStats {
     pub picks: u64,
     /// picks the CPU worker answered for (those it streamed through the GPUs count too, `PcieStats` has them apart)
     pub cpu_picks: u64,
-    /// CPU expert weight reads: the distinct experts of each handoff's tokens, summed over handoffs (an expert that is
-    /// both an immediate and a deferred pick of the same handoff is read twice and counts twice)
+    /// CPU expert weight reads: the distinct experts of each handoff's tokens, summed over handoffs (without Wave 18A
+    /// `merge1`, an expert that is both an immediate and a deferred pick of the same handoff counts twice)
     pub unique: u64,
     /// ns the worker spent on handoffs, from seeing the route to finishing its experts (deferred ones included)
     pub busy_ns: u64,
@@ -364,6 +364,8 @@ impl CpuWorker {
                 let mut seq = 0u32;
                 let mut x = vec![0f32; d];
                 let mut y = vec![0f32; d];
+                // Wave 18A `merge1`: the deferred set's output when both sets run in one CpuMoe pass
+                let mut y2 = vec![0f32; d];
                 // when the previous handoff finished: the idle counter measures the GPU's time between a step's layers, so it
                 // skips the gap before a step's first layer (model load, a prefill, sampling, an idle server)
                 let mut t_done = std::time::Instant::now();
@@ -494,8 +496,18 @@ impl CpuWorker {
                         _ => None,
                     };
                     let (ExpertSet { ids: experts, w }, ExpertSet { ids: dexperts, w: dw }) = (now, late);
-                    uq.fetch_add((experts.len() + dexperts.len()) as u64, Ordering::Relaxed);
+                    let merge = crate::cpu::wave18a().merge1 && defer_rank.is_some();
+                    let reads = if merge {
+                        experts.len() + dexperts.iter().filter(|e| !experts.contains(e)).count()
+                    } else {
+                        experts.len() + dexperts.len()
+                    };
+                    uq.fetch_add(reads as u64, Ordering::Relaxed);
                     y.iter_mut().for_each(|v| *v = 0.0);
+                    if merge {
+                        y2.resize(nt * d, 0.0);
+                        y2.fill(0.0);
+                    }
                     let tf = std::time::Instant::now();
                     split[1].fetch_add((tf - t0).as_nanos() as u64, Ordering::Relaxed);
                     let weights = |ids: &[usize]| -> Vec<ExpertW> {
@@ -526,32 +538,56 @@ impl CpuWorker {
                             .collect()
                     };
                     cm.rot = m.cfg.expert_rot[l];
-                    if !experts.is_empty() && !noop {
-                        cm.forward(&weights(&experts), d, &x, nt, &w, &mut y);
-                    }
-                    split[2].fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    if let (Some(p), Some(pd)) = (po.as_ref(), pend.as_mut()) {
-                        // the lanes' sums join the CPU's; a failed lane's experts are computed here after all
-                        if let Some(redo) = pd.finish(p, 0, &mut y) {
-                            cm.forward(&weights(&redo.ids), d, &x, nt, &redo.w, &mut y);
+                    if merge {
+                        // Wave 18A `merge1`: the immediate and deferred sets in one CpuMoe pass (one x quantization, one
+                        // pair of barriers, an expert of both sets with disjoint tokens read once)
+                        let (ex0, ex1) = (weights(&experts), weights(&dexperts));
+                        if !noop && (!experts.is_empty() || !dexperts.is_empty()) {
+                            cm.forward_sets(d, &x, nt, &ex0, &experts, &w, &mut y, &ex1, &dexperts, &dw, &mut y2);
                         }
-                    }
-                    xch.y_cpu(nt).copy_from_slice(&y);
-                    unsafe { std::ptr::write_volatile(xch.at::<u64>(CPU + 8), wall_ns()) };
-                    xch.flag(CPU).store(seq, Ordering::Release);
-                    if defer_rank.is_some() {
-                        // the deferred experts, while the main GPU runs the next layer; it adds them there
-                        y.iter_mut().for_each(|v| *v = 0.0);
-                        if !dexperts.is_empty() && !noop {
-                            cm.forward(&weights(&dexperts), d, &x, nt, &dw, &mut y);
-                        }
+                        split[2].fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         if let (Some(p), Some(pd)) = (po.as_ref(), pend.as_mut()) {
-                            if let Some(redo) = pd.finish(p, 1, &mut y) {
+                            // the lanes' sums join the CPU's; a failed lane's experts are computed here after all
+                            if let Some(redo) = pd.finish(p, 0, &mut y) {
+                                cm.forward(&weights(&redo.ids), d, &x, nt, &redo.w, &mut y);
+                            }
+                            if let Some(redo) = pd.finish(p, 1, &mut y2) {
+                                cm.forward(&weights(&redo.ids), d, &x, nt, &redo.w, &mut y2);
+                            }
+                        }
+                        xch.y_cpu(nt).copy_from_slice(&y);
+                        unsafe { std::ptr::write_volatile(xch.at::<u64>(CPU + 8), wall_ns()) };
+                        xch.flag(CPU).store(seq, Ordering::Release);
+                        xch.y_cpu_deferred(vi, nt).copy_from_slice(&y2);
+                        xch.flag(CPUD).store(seq, Ordering::Release);
+                    } else {
+                        if !experts.is_empty() && !noop {
+                            cm.forward(&weights(&experts), d, &x, nt, &w, &mut y);
+                        }
+                        split[2].fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        if let (Some(p), Some(pd)) = (po.as_ref(), pend.as_mut()) {
+                            // the lanes' sums join the CPU's; a failed lane's experts are computed here after all
+                            if let Some(redo) = pd.finish(p, 0, &mut y) {
                                 cm.forward(&weights(&redo.ids), d, &x, nt, &redo.w, &mut y);
                             }
                         }
-                        xch.y_cpu_deferred(vi, nt).copy_from_slice(&y);
-                        xch.flag(CPUD).store(seq, Ordering::Release);
+                        xch.y_cpu(nt).copy_from_slice(&y);
+                        unsafe { std::ptr::write_volatile(xch.at::<u64>(CPU + 8), wall_ns()) };
+                        xch.flag(CPU).store(seq, Ordering::Release);
+                        if defer_rank.is_some() {
+                            // the deferred experts, while the main GPU runs the next layer; it adds them there
+                            y.iter_mut().for_each(|v| *v = 0.0);
+                            if !dexperts.is_empty() && !noop {
+                                cm.forward(&weights(&dexperts), d, &x, nt, &dw, &mut y);
+                            }
+                            if let (Some(p), Some(pd)) = (po.as_ref(), pend.as_mut()) {
+                                if let Some(redo) = pd.finish(p, 1, &mut y) {
+                                    cm.forward(&weights(&redo.ids), d, &x, nt, &redo.w, &mut y);
+                                }
+                            }
+                            xch.y_cpu_deferred(vi, nt).copy_from_slice(&y);
+                            xch.flag(CPUD).store(seq, Ordering::Release);
+                        }
                     }
                     // counted before the step's bookkeeping below, so a stats snapshot taken once the step's logits are back
                     // (CpuWorker::stats) holds its last handoff
