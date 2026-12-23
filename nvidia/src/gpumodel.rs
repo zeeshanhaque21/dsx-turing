@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 
 mod batch;
 mod dspark;
+pub mod engram_gpu1;
 mod looped;
 pub mod pcie_offload;
 pub mod pcie_plan;
@@ -73,6 +74,12 @@ fn repack_q8(raw: &[u8], rows: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
         qs[b * 32..b * 32 + 32].copy_from_slice(&blk[2..]);
     }
     (qs, d)
+}
+
+/// A Q8_0 matrix repacked (int8 `[rows][cols]` + f16 scales `[rows][cols/32]`) uploaded to `g`
+fn upload_q8_0(g: &Gpu, w: &Mat) -> Result<DMat> {
+    let (qs, d) = repack_q8(w.bytes(), w.rows, w.cols);
+    Ok(DMat { buf: g.upload(&qs)?, scale: Some(g.upload(&d)?), ty: w.ty, rows: w.rows, cols: w.cols, act_fp8: w.act_fp8, q8r: true, q6: None })
 }
 
 struct DLayer {
@@ -264,6 +271,8 @@ pub struct GpuModel<'m> {
     warned_nan: bool,
     /// DSX_ENGRAM_PERSIST=1: persistent threads gather the rows into eng_host (declared first: dropped before it)
     eng_gather: Option<crate::engram_gather::EngramGather>,
+    /// DSX_WAVE18E: the Engram `engram_kv` Q8_0 projections on the aux GPU (decode off the main GPU's stream)
+    eng_gpu1: Option<engram_gpu1::EngramGpu1>,
     /// DSX_DENSE_TP2=1: Hybrid Dense-TP2 (attention + shared expert split across GPU0 and GPU1)
     tp2: Option<tp2::Tp2State>,
     /// pinned staging for this token's Engram rows ([engram layer][rows][dim] f32)
@@ -736,6 +745,14 @@ fn wave15b_parse(v: Option<&str>) -> Wave15b {
     }
 }
 
+/// DSX_WAVE18E (read once; default `1`): decode's Engram `engram_kv` Q8_0 GEMMs run on the aux GPU (GPU1), off the main
+/// GPU's stream; `0` keeps them on the main GPU (the A/B baseline). Same kernels, arguments and bits. Enabled only when the
+/// model's Engram projections are Q8_0, an aux GPU is present and GPU1 has the room (see `with_placement_draft`).
+pub(crate) fn wave18e() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DSX_WAVE18E").map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false")))
+}
+
 /// The rows the fused Q6 GEMM's f16 copy in `actq` was made from: (x pointer, row stride in floats, row count). `gemv_t_b_act` threads it from one
 /// GEMM to the next over the same x; it is never stored, so a stale key cannot outlive the caller's block.
 type ActRows = Option<(u64, usize, usize)>;
@@ -953,6 +970,39 @@ impl<'m> GpuModel<'m> {
         prefill::load_optional_kernels(&g, &mut k)?;
         let c = &m.cfg;
         let dense_q6 = std::env::var_os("DSX_DENSE_Q6").is_some();
+        // Wave 18E: can the Engram `engram_kv` Q8_0 projections live on the first aux GPU? Decided before the dense
+        // upload; the main GPU's expert cap below reserves their bytes so the placement matches DSX_WAVE18E=0. The
+        // upload to GPU1 happens at the end of setup if GPU1 has the room; otherwise they are uploaded to the main GPU.
+        let offload_eng = wave18e()
+            && g.arch == 75
+            && !dense_q6
+            && !std::env::var("DSX_ENGRAM_FP8").is_ok_and(|v| v == "1")
+            && draft == 0
+            && !std::env::var("DSX_DENSE_TP2").is_ok_and(|v| v == "1")
+            && pl.aux_gb != 0.0
+            && probe.iter().any(|p| p.ordinal != ordinal)
+            && c.engram_layers.len() >= 2
+            && c.engram_layers.iter().all(|&li| {
+                m.layers.get(li).and_then(|l| l.engram_kv.as_ref()).is_some_and(|w| {
+                    w.ty == GType::Q8_0
+                        && !w.act_fp8
+                        && w.rows == (c.hc + 1) * c.dim
+                        && w.cols == (c.engram_ngram.saturating_sub(1)) * c.engram_heads * c.engram_dim
+                        && w.cols % 256 == 0
+                })
+            });
+        // main-GPU device bytes the `engram_kv` uploads take (reserved out of its expert budget when offloaded)
+        let engram_g0_bytes: usize = if offload_eng {
+            c.engram_layers
+                .iter()
+                .enumerate()
+                .filter(|&(eidx, _)| eidx >= 1)
+                .filter_map(|(_, &li)| m.layers.get(li)?.engram_kv.as_ref())
+                .map(|w| vram::dev_alloc(w.rows * w.cols) + vram::dev_alloc(w.rows * (w.cols / 32) * 2))
+                .sum()
+        } else {
+            0
+        };
         let up = |w: &Mat| -> Result<DMat> {
             if w.ty == GType::Q8_0 && dense_q6 && w.cols % 256 == 0 {
                 // decode the Q8_0 rows, requantize to 6 bits (ggml's Q6_K algorithm), upload as planes
@@ -1022,6 +1072,7 @@ impl<'m> GpuModel<'m> {
         let bf16zeros = |n: usize| g.alloc_zeroed(n * 2);
         let mut layers = vec![];
         for l in &m.layers {
+            let eng_moved = offload_eng && c.engram_layers.iter().position(|&x| x == l.id).is_some_and(|eidx| eidx >= 1);
             let ratio = l.ratio.max(1);
             let is_src = c.kv_sources.contains(&l.id);
             layers.push(DLayer {
@@ -1051,7 +1102,7 @@ impl<'m> GpuModel<'m> {
                 sh_gate: up(&l.sh_gate)?,
                 sh_up: up(&l.sh_up)?,
                 sh_down: up(&l.sh_down)?,
-                engram_kv: up_engram(&l.engram_kv)?,
+                engram_kv: if eng_moved { None } else { up_engram(&l.engram_kv)? },
                 engram_qk: upv(&l.engram_qk)?,
                 window: bf16zeros(c.window * c.head_dim)?,
                 comp_cache: if is_src { Some(bf16zeros(max_ctx / ratio * c.head_dim)?) } else { None },
@@ -1149,6 +1200,7 @@ impl<'m> GpuModel<'m> {
             post_ffn_done: false,
             warned_nan: false,
             eng_gather: None,
+            eng_gpu1: None,
             tp2: None,
             aux_enq: None,
             eng_host: crate::gpu::HostBuf::new(4 << 20)?,
@@ -1239,7 +1291,9 @@ impl<'m> GpuModel<'m> {
         gm.pb = Some(PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, gm.cone())?);
         let mut gpu0_bytes = if pl.gpu0_gb < 0.0 {
             let (free, _) = gm.g.mem_info()?;
-            free.saturating_sub((-pl.gpu0_gb * 1e9) as usize)
+            // Wave 18E offload: keep the expert cap of the run that has `engram_kv` on the main GPU, so the placement
+            // (expert sets on both GPUs, CPU picks and outputs) is identical between DSX_WAVE18E=0 and the default
+            free.saturating_sub((-pl.gpu0_gb * 1e9) as usize).saturating_sub(engram_g0_bytes)
         } else {
             (pl.gpu0_gb * 1e9) as usize
         };
@@ -1670,6 +1724,72 @@ impl<'m> GpuModel<'m> {
             }
             gm.g.bind();
             gm.evprof = Some(Default::default());
+        }
+        // Wave 18E: upload the Engram kv projections to GPU1 and switch decode (and small prefill/verify) onto it if
+        // GPU1 has the room; else upload them to the main GPU (its expert cap left their bytes free above).
+        if offload_eng {
+            // only the non-first Engram projections are offloaded (the first is gather-bound at step start; the later
+            // ones are gathered long before the main GPU reaches them); the first stays on the main GPU
+            let weights: Vec<Option<(usize, usize, &[u8])>> = c
+                .engram_layers
+                .iter()
+                .enumerate()
+                .map(|(eidx, &li)| {
+                    if eidx == 0 {
+                        return None;
+                    }
+                    let w = m.layers[li].engram_kv.as_ref().expect("engram_kv checked above");
+                    Some((w.rows, w.cols, w.bytes()))
+                })
+                .collect();
+            let shapes: Vec<(usize, usize)> = weights.iter().flatten().map(|&(r, cc, _)| (r, cc)).collect();
+            let need = engram_gpu1::EngramGpu1::need_bytes(&shapes) + engram_gpu1::MIN_FREE_BYTES;
+            let mut done = false;
+            if let Some(a) = gm.aux.first() {
+                let g1 = &a.g;
+                if g1.arch == 75 && !want_tp2 {
+                    let free = g1.mem_info().map(|(f, _)| f).unwrap_or(0);
+                    if free >= need {
+                        g1.bind();
+                        match engram_gpu1::EngramGpu1::new(&gm.g, g1, &weights) {
+                            Ok(eg) => {
+                                let free_after = g1.mem_info().map(|(f, _)| f).unwrap_or(0);
+                                eprintln!(
+                                    "engram: kv projections on GPU{} ({} MB, {} MiB free after, {} MiB on GPU{} staging), decode offloaded (DSX_WAVE18E=0: GPU{})",
+                                    g1.ordinal,
+                                    shapes.iter().map(|&(r, cc)| r * cc).sum::<usize>() / 1_000_000,
+                                    free_after >> 20,
+                                    engram_gpu1::EngramGpu1::gpu0_extra_bytes(&shapes) >> 20,
+                                    gm.g.ordinal,
+                                    gm.g.ordinal
+                                );
+                                gm.eng_gpu1 = Some(eg);
+                                gm.g.bind();
+                                done = true;
+                            }
+                            Err(e) => eprintln!("engram: GPU{} upload failed ({e:#}); keeping them on GPU{}", g1.ordinal, gm.g.ordinal),
+                        }
+                    } else {
+                        eprintln!(
+                            "engram: GPU{} has {} MiB free, needs {} MiB (weights, scratch and headroom): keeping them on GPU{}",
+                            g1.ordinal,
+                            free >> 20,
+                            need >> 20,
+                            gm.g.ordinal
+                        );
+                    }
+                }
+            }
+            if !done {
+                gm.g.bind();
+                for (eidx, &li) in c.engram_layers.iter().enumerate() {
+                    if eidx == 0 {
+                        continue;
+                    }
+                    let w = m.layers[li].engram_kv.as_ref().expect("engram_kv checked above");
+                    gm.layers[li].engram_kv = Some(upload_q8_0(&gm.g, w)?);
+                }
+            }
         }
         // the loop's extra visits go through the CPU worker's handoff (DSX_SYNC_MOE and HF checkpoints have none)
         anyhow::ensure!(gm.lp.is_none() || gm.worker.is_some(), "--loop needs the CPU expert worker (a GGUF export, DSX_SYNC_MOE unset)");
@@ -3264,15 +3384,39 @@ impl<'m> GpuModel<'m> {
         Ok(())
     }
 
+    /// Wave 18E's kernel choices for the aux GPU's Engram GEMV: the main GPU's `gemv_rows_ld_tile` switches
+    fn engram_gemv_sel(&self) -> engram_gpu1::GemvSel {
+        engram_gpu1::GemvSel {
+            imma_q8: self.imma_q8,
+            imma_q8_t1: self.imma_q8_t1,
+            q8r1: self.q8r1,
+            q8r4: self.q8r4,
+            sk1: self.sk1,
+            u4: crate::cpu::wave17().eng,
+        }
+    }
+
     fn engram(&mut self, li: usize, eidx: usize) -> Result<()> {
-        // rows were staged by prefetch_into (joined before the first engram layer); copy in stream order
         let c = &self.m.cfg;
         let n = (c.engram_ngram - 1) * c.engram_heads * c.engram_dim;
-        let hb = self.eng_host.as_mut_slice::<f32>();
-        let off = eidx * n;
-        self.g.htod(self.tmp2.ptr, &hb[off..off + n])?;
+        if self.eng_gpu1.as_ref().is_some_and(|eg| eg.has_layer(eidx)) {
+            // Wave 18E: the GEMV runs on the aux GPU (its low-priority eng stream); the main stream waits for the
+            // slot's write flag and copies the result into `tmp`
+            let sel = self.engram_gemv_sel();
+            let eg = self.eng_gpu1.as_mut().unwrap();
+            let g1 = &self.aux[0].g;
+            let src = unsafe { self.eng_host.host_ptr().add(eidx * n * 4) };
+            let seq = eg.enqueue_decode(g1, eidx, src, 1, &sel)?;
+            eg.consume_to_gpu0(&self.g, eidx, seq, self.tmp.ptr, 1)?;
+        } else {
+            // rows were staged by prefetch_into (joined before the first engram layer); copy in stream order
+            let hb = self.eng_host.as_mut_slice::<f32>();
+            let off = eidx * n;
+            self.g.htod(self.tmp2.ptr, &hb[off..off + n])?;
+            let l = &self.layers[li];
+            self.gemv(l.engram_kv.as_ref().unwrap(), self.tmp2.ptr, self.tmp.ptr)?;
+        }
         let l = &self.layers[li];
-        self.gemv(l.engram_kv.as_ref().unwrap(), self.tmp2.ptr, self.tmp.ptr)?;
         self.g.launch(
             self.k["engram_gate"],
             (c.hc as u32, 1, 1),
