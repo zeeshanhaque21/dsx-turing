@@ -424,6 +424,33 @@ pub fn set_iq1s_mode(k: Iq1sKernel) {
     let _ = k;
 }
 
+/// Wave 18A A/B of `rows_iq1_s_r2`: 0 follows `DSX_WAVE18A` (`r2t`), else the forced kernel (`set_r2_variant`).
+#[cfg(target_arch = "x86_64")]
+static R2_SCREEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Force the `rows_iq1_s_r2` kernel for the calls that follow: 1 = the pre-Wave-18A one-row kernel, 2 = the Wave 18A
+/// row-pair kernel, 0 = follow `DSX_WAVE18A` `r2t`. For A/B runs inside one process (`cpubench r2t`). Not for use while
+/// another thread is inside `dot_rows`.
+pub fn set_r2_variant(v: u8) {
+    #[cfg(target_arch = "x86_64")]
+    R2_SCREEN.store(v, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = v;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn r2_variant() -> u8 {
+    let s = R2_SCREEN.load(std::sync::atomic::Ordering::Relaxed);
+    if s != 0 {
+        s
+    } else if super::wave18a().r2t {
+        2
+    } else {
+        1
+    }
+}
+
 /// True on x86_64 CPUs with fast hardware BMI2 `pdep` (Intel Haswell/Broadwell+ and AMD Zen 3+).
 #[cfg(target_arch = "x86_64")]
 fn fast_bmi2() -> bool {
@@ -2312,8 +2339,122 @@ macro_rules! isa_kernels {
             ///  - the bias is taken out by starting the lanes at `QActRaw::r2_corr`'s `-15 * sum(x)` (exact: the lanes then hold
             ///    `rows_iq1_s`'s sums, lane i the weights 4 i..4 i + 4 of every sub-block);
             ///  - the shift term is `rows_iq1_s_v2`'s (`iq1s_dsum`, `iq1s_shift`) on a `cd` vector built from the meta bytes.
+            ///
+            /// Wave 18A (`DSX_WAVE18A` `r2t`, T = 5..8 only; T <= 4 and `DSX_WAVE18A=0` run `rows_iq1_s_r2_one_row`): the kernel
+            /// is compute-bound at T > 4 on Broadwell-class AVX2 (vpmaddubsw and vpmaddwd are port 0 only), and one row x 8
+            /// tokens spilled 34 `vmovups` (llvm-mca: 113.5 cycles a block, p0 104 uops). Two rows at a time through the
+            /// one-row register plan decode once per row pair and read each token's activations once for both rows; the f32
+            /// accumulators are kept in volatile scratch (one load and store each per token and block), so the weight
+            /// vectors and activation loads outweigh the register file less (llvm-mca: 82 cycles a block). One thread in L2:
+            /// +20% at T = 7 and 8, +0 to +18% at T = 5 and 6 across runs; the pool streaming from RAM at 36 threads within
+            /// noise on a loaded box. Variant 1 is the pre-Wave-18A kernel (A/B).
             #[target_feature(enable = $feat)]
             pub(super) unsafe fn rows_iq1_s_r2<const T: usize>(w: &[u8], nr: usize, cols: usize, tp: &[Tok; MAX_T], out: *mut f32, os: usize) {
+                if r2_variant() == 1 || T <= 4 {
+                    return unsafe { rows_iq1_s_r2_one_row::<T>(w, nr, cols, tp, out, os) };
+                }
+                // T = 5..8: row pairs through the same block, the f32 accumulators in volatile scratch
+                let (nb, rb) = (cols / QK, iq1s_r2_row_bytes(cols));
+                let (m3, mc, ones) = (_mm256_set1_epi8(3), _mm256_set1_epi8(0x0c), _mm256_set1_epi16(1));
+                let (m0f, sls) = (_mm_set1_epi8(0x0f), _mm_setr_epi8(1, 3, 5, 7, 9, 11, 13, 15, -1, -3, -5, -7, -9, -11, -13, -15));
+                let lut = [IQ1S_R2_LUT[0].as_ptr(), IQ1S_R2_LUT[1].as_ptr()];
+                let mut acc_store = std::mem::MaybeUninit::<[__m256; 2 * MAX_T]>::uninit();
+                let accp = acc_store.as_mut_ptr() as *mut __m256;
+                for r in (0..nr).step_by(2) {
+                    let row0 = unsafe { w.as_ptr().add(r * rb) };
+                    let row1 = unsafe { w.as_ptr().add((r + 1).min(nr - 1) * rb) };
+                    let zero = _mm256_setzero_ps();
+                    for j in 0..2 * T {
+                        unsafe { std::ptr::write_volatile(accp.add(j), zero) };
+                    }
+                    let mut accd0 = zero;
+                    let mut accd1 = zero;
+                    for blk in 0..nb {
+                        unsafe {
+                            let p0 = row0.add(IQ1S_R2_BLOCK * blk);
+                            let p1 = row1.add(IQ1S_R2_BLOCK * blk);
+                            // the hardware prefetcher restarts at every 4 KB page: keep both rows' next 900 bytes coming
+                            // (`wrapping_add`: the address may leave `w`, and a prefetch of an unmapped line is dropped)
+                            _mm_prefetch::<_MM_HINT_T0>(p0.wrapping_add(12 * IQ1S_R2_BLOCK) as *const i8);
+                            _mm_prefetch::<_MM_HINT_T0>(p0.wrapping_add(12 * IQ1S_R2_BLOCK + 64) as *const i8);
+                            _mm_prefetch::<_MM_HINT_T0>(p1.wrapping_add(12 * IQ1S_R2_BLOCK) as *const i8);
+                            _mm_prefetch::<_MM_HINT_T0>(p1.wrapping_add(12 * IQ1S_R2_BLOCK + 64) as *const i8);
+                            let mut tot0: [__m256i; T] = std::array::from_fn(|j| _mm256_loadu_si256(tp[j].o.add(8 * blk) as *const __m256i));
+                            let mut tot1: [__m256i; T] = std::array::from_fn(|j| _mm256_loadu_si256(tp[j].o.add(8 * blk) as *const __m256i));
+                            for h in 0..2usize {
+                                let u_of = |p: *const u8| -> [__m256i; 4] {
+                                    let q = _mm256_loadu_si256(p.add(10 + 32 * h) as *const __m256i);
+                                    let hi = _mm256_srli_epi16(q, 4);
+                                    let ix = [_mm256_and_si256(q, m3), _mm256_and_si256(q, mc), _mm256_and_si256(hi, m3), _mm256_and_si256(hi, mc)];
+                                    std::array::from_fn(|k| {
+                                        let row16 = lut[k & 1].add(*p.add(2 + 4 * h + k) as usize) as *const __m128i;
+                                        _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_loadu_si128(row16)), ix[k])
+                                    })
+                                };
+                                let u0 = u_of(p0);
+                                let u1 = u_of(p1);
+                                for j in 0..T {
+                                    let x = tp[j].x.add(256 * blk + 128 * h);
+                                    let (x0, x1, x2, x3) = (ld(x), ld(x.add(32)), ld(x.add(64)), ld(x.add(96)));
+                                    let a0 = _mm256_add_epi16(
+                                        _mm256_add_epi16(_mm256_maddubs_epi16(u0[0], x0), _mm256_maddubs_epi16(u0[1], x1)),
+                                        _mm256_add_epi16(_mm256_maddubs_epi16(u0[2], x2), _mm256_maddubs_epi16(u0[3], x3)),
+                                    );
+                                    tot0[j] = _mm256_add_epi32(tot0[j], _mm256_madd_epi16(a0, ones));
+                                    let a1 = _mm256_add_epi16(
+                                        _mm256_add_epi16(_mm256_maddubs_epi16(u1[0], x0), _mm256_maddubs_epi16(u1[1], x1)),
+                                        _mm256_add_epi16(_mm256_maddubs_epi16(u1[2], x2), _mm256_maddubs_epi16(u1[3], x3)),
+                                    );
+                                    tot1[j] = _mm256_add_epi32(tot1[j], _mm256_madd_epi16(a1, ones));
+                                }
+                            }
+                            let dw0 = f16_ld(p0);
+                            let dw1 = f16_ld(p1);
+                            let mut sc0 = [0f32; 8];
+                            let mut sc1 = [0f32; 8];
+                            for j in 0..T {
+                                let d = *tp[j].d.add(blk);
+                                sc0[j] = dw0 * d;
+                                sc1[j] = dw1 * d;
+                                let a = std::ptr::read_volatile(accp.add(j));
+                                let a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tot0[j]), _mm256_set1_ps(sc0[j]), a);
+                                std::ptr::write_volatile(accp.add(j), a);
+                                let b = std::ptr::read_volatile(accp.add(T + j));
+                                let b = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tot1[j]), _mm256_set1_ps(sc1[j]), b);
+                                std::ptr::write_volatile(accp.add(T + j), b);
+                            }
+                            let cd = |p: *const u8| -> __m256i {
+                                let nib = _mm_and_si128(_mm_srli_epi16(_mm_loadl_epi64(p.add(2) as *const __m128i), 4), m0f);
+                                let c = _mm_cvtepi8_epi16(_mm_shuffle_epi8(sls, nib));
+                                _mm256_set_m128i(_mm_unpackhi_epi16(c, c), _mm_unpacklo_epi16(c, c))
+                            };
+                            let dd0 = _mm256_setr_ps(sc0[0], sc0[1], sc0[2], sc0[3], sc0[4], sc0[5], sc0[6], sc0[7]);
+                            let dd1 = _mm256_setr_ps(sc1[0], sc1[1], sc1[2], sc1[3], sc1[4], sc1[5], sc1[6], sc1[7]);
+                            accd0 = iq1s_shift(accd0, dd0, iq1s_dsum::<T>(tp, blk, cd(p0)));
+                            accd1 = iq1s_shift(accd1, dd1, iq1s_dsum::<T>(tp, blk, cd(p1)));
+                        }
+                    }
+                    let mut sd0 = [0f32; 8];
+                    let mut sd1 = [0f32; 8];
+                    unsafe {
+                        _mm256_storeu_ps(sd0.as_mut_ptr(), accd0);
+                        _mm256_storeu_ps(sd1.as_mut_ptr(), accd1);
+                    }
+                    for j in 0..T {
+                        let a = unsafe { std::ptr::read_volatile(accp.add(j)) };
+                        unsafe { *out.add(j * os + r) = hsum(a) + sd0[j] };
+                        if r + 1 < nr {
+                            let b = unsafe { std::ptr::read_volatile(accp.add(T + j)) };
+                            unsafe { *out.add(j * os + r + 1) = hsum(b) + sd1[j] };
+                        }
+                    }
+                }
+            }
+
+            /// `rows_iq1_s_r2` for T = 1..4 (and the pre-Wave-18A kernel for every T, `DSX_WAVE18A=0`): one row at a time,
+            /// the per-token i32 block sums and f32 accumulators in registers.
+            #[target_feature(enable = $feat)]
+            pub(super) unsafe fn rows_iq1_s_r2_one_row<const T: usize>(w: &[u8], nr: usize, cols: usize, tp: &[Tok; MAX_T], out: *mut f32, os: usize) {
                 let (nb, rb) = (cols / QK, iq1s_r2_row_bytes(cols));
                 let (m3, mc, ones) = (_mm256_set1_epi8(3), _mm256_set1_epi8(0x0c), _mm256_set1_epi16(1));
                 let (m0f, sls) = (_mm_set1_epi8(0x0f), _mm_setr_epi8(1, 3, 5, 7, 9, 11, 13, 15, -1, -3, -5, -7, -9, -11, -13, -15));
@@ -3172,8 +3313,20 @@ pub mod tests {
             let (mut a, mut b) = (vec![0f32; t * os], vec![0f32; t * os]);
             macro_rules! both {
                 ($m:ident, $n:literal) => { unsafe {
+                    // a sentinel everywhere: the whole buffer must come out as the reference's (stride padding too)
+                    let sent = f32::from_bits(0x7fc0_1234);
+                    a.iter_mut().for_each(|x| *x = sent);
                     $m::rows_iq1_s::<$n>(rows, nr, cols, &tp, a.as_mut_ptr(), os);
-                    $m::rows_iq1_s_r2::<$n>(&r2, nr, cols, &tp, b.as_mut_ptr(), os);
+                    // both R2 kernels: the Wave 18A row-pair one and the pre-Wave-18A one (`DSX_WAVE18A=0`)
+                    for v in [1u8, 2u8] {
+                        set_r2_variant(v);
+                        b.iter_mut().for_each(|x| *x = sent);
+                        $m::rows_iq1_s_r2::<$n>(&r2, nr, cols, &tp, b.as_mut_ptr(), os);
+                        for i in 0..t * os {
+                            assert_eq!(a[i].to_bits(), b[i].to_bits(), "r2 variant {v} {isa:?} {what} cols {cols} nr {nr} os {os} T {t} i {i}: {} vs {}", a[i], b[i]);
+                        }
+                    }
+                    set_r2_variant(0);
                 } };
             }
             macro_rules! by_t {
@@ -3186,10 +3339,6 @@ pub mod tests {
                     continue;
                 }
                 match isa { Isa::Vnni => by_t!(vnni), Isa::Vnni512 => by_t!(vnni512), _ if bmi2 => by_t!(avx2_bmi2), _ => by_t!(avx2) }
-                // the whole buffer: the stride padding stays zero unless a kernel wrote where it should not
-                for i in 0..t * os {
-                    assert_eq!(a[i].to_bits(), b[i].to_bits(), "r2 {isa:?} bmi2 {bmi2} {what} cols {cols} nr {nr} os {os} T {t} i {i}: {} vs {}", a[i], b[i]);
-                }
             }
         }
     }
