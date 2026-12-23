@@ -7,6 +7,7 @@ use super::pool::{Ctx, Pool};
 use super::iq1s_shadow;
 use super::qdot::{QAct, QActRaw, QK, dot_rows, dot_rows_sel, dot_rows_sel_r2, iq1s_kernel_is_auto, iq1s_r2_row_bytes};
 use crate::gguf::GType;
+use crate::handoff::MAX_PICKS;
 use crate::numerics::silu;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
 
@@ -208,6 +209,10 @@ struct Job<'a> {
     toks: &'a [Vec<usize>],
     /// routing weights [expert][token] (0 = not routed there; off the token lists)
     w: &'a [f32],
+    /// router rank of every [expert][token] slot (255 = not routed): when set (a single-set decode call) the down
+    /// phase adds each token's experts in its own rank order, not the shared set order, so a row's sum is the same bits
+    /// whatever other tokens the batch holds
+    rank: Option<&'a [u8]>,
     t: usize,
     cnt: &'a [AtomicU32],
     next: &'a [Padded; 2],
@@ -269,7 +274,16 @@ impl CpuMoe {
 
     /// x [t][dim]; w [expert][t] routing weights (0 = token not routed there); out [t][dim] +=.
     pub fn forward(&mut self, ex: &[ExpertW], dim: usize, x: &[f32], t: usize, w: &[f32], out: &mut [f32]) {
+        self.forward_ranked(ex, dim, x, t, w, None, out)
+    }
+
+    /// `forward` with `rank` = [expert][token] router rank (255 = not routed; `rank.len() == ex.len() * t`): the down
+    /// phase then adds every token's experts in its own router-rank order, so each row's float sum is independent of the
+    /// other tokens in the call (and equals a one-token call's bits). `None` keeps the shared set order.
+    pub fn forward_ranked(&mut self, ex: &[ExpertW], dim: usize, x: &[f32], t: usize, w: &[f32], rank: Option<&[u8]>, out: &mut [f32]) {
         assert!(t <= MAX_TOKENS && x.len() == t * dim && w.len() == ex.len() * t && out.len() == t * dim);
+        assert!(rank.is_none_or(|r| r.len() == ex.len() * t), "rank shape");
+        assert!(rank.is_none() || rank.unwrap().iter().all(|&r| r == 255 || (r as usize) < MAX_PICKS), "rank value");
         if ex.is_empty() {
             return;
         }
@@ -322,6 +336,7 @@ impl CpuMoe {
             h: self.h.iter_mut().map(|v| v.as_mut_ptr()).collect(),
             toks: &self.toks,
             w,
+            rank,
             t,
             cnt: &self.cnt,
             next: &self.next,
@@ -477,6 +492,7 @@ impl CpuMoe {
             h: self.h.iter_mut().map(|v| v.as_mut_ptr()).collect(),
             toks: &self.toks,
             w: &w_eff,
+            rank: None,
             t,
             cnt: &self.cnt,
             next: &self.next,
@@ -745,12 +761,65 @@ impl Job<'_> {
         let ha = unsafe { std::slice::from_raw_parts(self.ha, ne) };
         let y = &mut g;
         let all: [usize; MAX_TOKENS] = std::array::from_fn(|j| j);
+        let ranked = self.nsets == 1 && self.rank.is_some();
+        let mut part: Vec<f32> = if ranked { vec![0f32; self.t * MAX_PICKS * rd] } else { Vec::new() };
+        let mut have = [0u8; MAX_TOKENS * MAX_PICKS];
         loop {
             let i = self.next[1].0.fetch_add(1, Relaxed);
             if i >= dim / rd {
                 break;
             }
             let r0 = i * rd;
+            if ranked {
+                let rk = self.rank.unwrap_or(&[]);
+                let out = self.out;
+                have.fill(0);
+                for &(e, first, n) in self.sets[0] {
+                    if n == 0 {
+                        continue;
+                    }
+                    let ex = &self.ex[e];
+                    let rb = ex.dn.row_bytes(inter);
+                    dot_rows_or_r2(
+                        ex.dn,
+                        &ex.down[r0 * rb..(r0 + rd) * rb],
+                        self.sh[e][2],
+                        r0,
+                        rd,
+                        inter,
+                        &ha[e],
+                        &all[first..first + n],
+                        y,
+                        rd,
+                    );
+                    let tk = &self.toks[e][first..first + n];
+                    for (j, &tok) in tk.iter().enumerate() {
+                        let rank = rk[e * self.t + tok] as usize;
+                        debug_assert!(rank < MAX_PICKS, "ranked CPU MoE row without a router rank");
+                        if rank < MAX_PICKS {
+                            let dst = (tok * MAX_PICKS + rank) * rd;
+                            part[dst..dst + rd].copy_from_slice(&y[j * rd..(j + 1) * rd]);
+                            have[tok * MAX_PICKS + rank] = 1;
+                        }
+                    }
+                }
+                for tok in 0..self.t {
+                    let base = tok * MAX_PICKS;
+                    if !have[base..base + MAX_PICKS].iter().any(|&x| x != 0) {
+                        continue;
+                    }
+                    for k in 0..rd {
+                        let mut v = unsafe { *out.add(tok * dim + r0 + k) };
+                        for r in 0..MAX_PICKS {
+                            if have[base + r] != 0 {
+                                v += part[(base + r) * rd + k];
+                            }
+                        }
+                        unsafe { *out.add(tok * dim + r0 + k) = v };
+                    }
+                }
+                continue;
+            }
             for s in 0..self.nsets {
                 let out = if s == 0 { self.out } else { self.out2 };
                 for &(e, first, n) in self.sets[s] {
@@ -1033,6 +1102,43 @@ mod tests {
                 let err = rel(&got, &want);
                 assert!(err < 1e-5, "T {t}: pooled vs single {err}");
             }
+        }
+    }
+
+    /// `forward_ranked`: each row's down sum is in its own router-rank order, bit-identical to one-token calls even when
+    /// the shared expert set order (first occurrence over rows) disagrees with a row's rank order.
+    #[test]
+    fn ranked_forward_matches_single_token_bits() {
+        let mut rng = Rng(0x19_5a17_c0de);
+        let all = experts(&mut rng);
+        let exs = &all[..3];
+        let mut moe = CpuMoe::new(Pool::new(&[0, 1], Duration::from_millis(1)));
+        let t = 4usize;
+        let x: Vec<f32> = (0..t * DIM).map(|_| rng.normal()).collect();
+        // token 0 ranks [0, 1, 2]; token 1 ranks [2, 1, 0] (its rank order is not the shared set's [0, 1, 2]);
+        // tokens 2 and 3 route to subsets in their own orders
+        let sel: Vec<i32> = vec![0, 1, 2, 2, 1, 0, 1, 2, 0, 2, 0, 1];
+        let wts: Vec<f32> = (0..t * 3).map(|i| 0.1 + 0.03 * i as f32).collect();
+        let (set, _) = crate::handoff::split_picks(&sel, &wts, t, 3, 3, None, |_| true);
+        assert_eq!(set.ids, vec![0, 1, 2], "first-occurrence set order");
+        let mut want = vec![0f32; t * DIM];
+        for tok in 0..t {
+            let mut row: Vec<(u8, usize)> = (0..set.ids.len()).filter_map(|i| {
+                let r = set.rank[i * t + tok];
+                (r != 255).then_some((r, i))
+            }).collect();
+            row.sort();
+            let order: Vec<usize> = row.iter().map(|&(_, i)| i).collect();
+            let ex_t: Vec<ExpertW> = order.iter().map(|&i| exs[set.ids[i]].w()).collect();
+            let w_t: Vec<f32> = order.iter().map(|&i| set.w[i * t + tok]).collect();
+            moe.forward(&ex_t, DIM, &x[tok * DIM..(tok + 1) * DIM], 1, &w_t, &mut want[tok * DIM..(tok + 1) * DIM]);
+        }
+        let ew: Vec<ExpertW> = set.ids.iter().map(|&e| exs[e].w()).collect();
+        let mut got = vec![0f32; t * DIM];
+        moe.forward_ranked(&ew, DIM, &x, t, &set.w, Some(&set.rank), &mut got);
+        for tok in 0..t {
+            let r = tok * DIM..(tok + 1) * DIM;
+            assert!(got[r.clone()].iter().zip(&want[r]).all(|(a, b)| a.to_bits() == b.to_bits()), "token {tok}: ranked sum differs from its one-token call");
         }
     }
 

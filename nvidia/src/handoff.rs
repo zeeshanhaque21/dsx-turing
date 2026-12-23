@@ -247,6 +247,9 @@ impl CpuStats {
 pub struct ExpertSet {
     pub ids: Vec<usize>,
     pub w: Vec<f32>,
+    /// router rank [expert][token] of each `w` slot (255 = token not routed there): lets the CPU down phase add a
+    /// token's experts in its own rank order, independent of the other tokens of the call
+    pub rank: Vec<u8>,
 }
 
 /// Sort a handoff's picks (`sel` / `wts`: [nt][top_k], router rank order within a token) into the CPU experts to run now
@@ -272,10 +275,12 @@ pub fn split_picks(sel: &[i32], wts: &[f32], nt: usize, top_k: usize, n_experts:
                 None => {
                     set.ids.push(e);
                     set.w.extend(std::iter::repeat_n(0.0, nt));
+                    set.rank.extend(std::iter::repeat_n(255u8, nt));
                     set.ids.len() - 1
                 }
             };
             set.w[i * nt + t] = wts[t * top_k + j];
+            set.rank[i * nt + t] = j as u8;
         }
     }
     (now, late)
@@ -495,7 +500,7 @@ impl CpuWorker {
                         (Some(p), Some(a)) if xch.batch_on() && !noop => Some(p.begin(m, a, seq, l, nt, top_k, defer_rank, &x, &sel, &wts, [&mut now, &mut late])),
                         _ => None,
                     };
-                    let (ExpertSet { ids: experts, w }, ExpertSet { ids: dexperts, w: dw }) = (now, late);
+                    let (ExpertSet { ids: experts, w, rank: rank_now }, ExpertSet { ids: dexperts, w: dw, rank: rank_late }) = (now, late);
                     let merge = crate::cpu::wave18a().merge1 && defer_rank.is_some();
                     let reads = if merge {
                         experts.len() + dexperts.iter().filter(|e| !experts.contains(e)).count()
@@ -549,10 +554,10 @@ impl CpuWorker {
                         if let (Some(p), Some(pd)) = (po.as_ref(), pend.as_mut()) {
                             // the lanes' sums join the CPU's; a failed lane's experts are computed here after all
                             if let Some(redo) = pd.finish(p, 0, &mut y) {
-                                cm.forward(&weights(&redo.ids), d, &x, nt, &redo.w, &mut y);
+                                cm.forward_ranked(&weights(&redo.ids), d, &x, nt, &redo.w, if redo.rank.len() == redo.ids.len() * nt { Some(&redo.rank) } else { None }, &mut y);
                             }
                             if let Some(redo) = pd.finish(p, 1, &mut y2) {
-                                cm.forward(&weights(&redo.ids), d, &x, nt, &redo.w, &mut y2);
+                                cm.forward_ranked(&weights(&redo.ids), d, &x, nt, &redo.w, if redo.rank.len() == redo.ids.len() * nt { Some(&redo.rank) } else { None }, &mut y2);
                             }
                         }
                         xch.y_cpu(nt).copy_from_slice(&y);
@@ -562,13 +567,13 @@ impl CpuWorker {
                         xch.flag(CPUD).store(seq, Ordering::Release);
                     } else {
                         if !experts.is_empty() && !noop {
-                            cm.forward(&weights(&experts), d, &x, nt, &w, &mut y);
+                            cm.forward_ranked(&weights(&experts), d, &x, nt, &w, Some(&rank_now), &mut y);
                         }
                         split[2].fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         if let (Some(p), Some(pd)) = (po.as_ref(), pend.as_mut()) {
                             // the lanes' sums join the CPU's; a failed lane's experts are computed here after all
                             if let Some(redo) = pd.finish(p, 0, &mut y) {
-                                cm.forward(&weights(&redo.ids), d, &x, nt, &redo.w, &mut y);
+                                cm.forward_ranked(&weights(&redo.ids), d, &x, nt, &redo.w, if redo.rank.len() == redo.ids.len() * nt { Some(&redo.rank) } else { None }, &mut y);
                             }
                         }
                         xch.y_cpu(nt).copy_from_slice(&y);
@@ -578,11 +583,11 @@ impl CpuWorker {
                             // the deferred experts, while the main GPU runs the next layer; it adds them there
                             y.iter_mut().for_each(|v| *v = 0.0);
                             if !dexperts.is_empty() && !noop {
-                                cm.forward(&weights(&dexperts), d, &x, nt, &dw, &mut y);
+                                cm.forward_ranked(&weights(&dexperts), d, &x, nt, &dw, Some(&rank_late), &mut y);
                             }
                             if let (Some(p), Some(pd)) = (po.as_ref(), pend.as_mut()) {
                                 if let Some(redo) = pd.finish(p, 1, &mut y) {
-                                    cm.forward(&weights(&redo.ids), d, &x, nt, &redo.w, &mut y);
+                                    cm.forward_ranked(&weights(&redo.ids), d, &x, nt, &redo.w, if redo.rank.len() == redo.ids.len() * nt { Some(&redo.rank) } else { None }, &mut y);
                                 }
                             }
                             xch.y_cpu_deferred(vi, nt).copy_from_slice(&y);

@@ -56,6 +56,11 @@ use crate::topk::{BATCH_PACK, BatchRow};
 /// the kernel takes the 8 (x, y) pairs as scalar pointer arguments).
 const COMP_BATCH: usize = 8;
 
+/// Wave 5: batched multi-stream speculative verification (`GpuModel::verify_batch`). A child module (its file sits beside
+/// this one) so it reads `BatchScratch`'s buffers and the helpers below without widening their visibility.
+#[path = "batch_spec.rs"]
+pub mod spec;
+
 /// Per-layer persistent KV state owned by one concurrent sequence slot.
 pub struct SlotLayer {
     pub window: Buf,

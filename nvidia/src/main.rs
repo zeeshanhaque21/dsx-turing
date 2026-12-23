@@ -97,6 +97,22 @@ enum Cmd {
         arena_gb: f64,
         #[arg(long)]
         rank: Option<PathBuf>,
+        /// speculative decoding for the sweep: off, suffix (zero VRAM, drafts from each stream's own prompt + output), dspark
+        /// (the checkpoint's draft stack, one state per stream) or hybrid (suffix first, DSpark when it finds fewer than 2 tokens).
+        /// One pass verifies every stream's pending token plus its drafts (at most 32 rows in all) and accepts greedily, so the
+        /// tokens equal plain decode's. Prints acceptance, tokens per pass, draft / verify ms and aggregate tok/s.
+        #[arg(long, default_value = "off")]
+        spec: String,
+        /// draft tokens a stream may offer per pass (each stream verifies 1 + K rows; K is cut so all streams fit 32 rows: 7 at B=4, 3 at B=8;
+        /// DSpark drafts at most its block - 1 = 4)
+        #[arg(long = "spec-k", default_value_t = 7)]
+        spec_k: usize,
+        /// the checkpoint directory holding the mtp.* shards, for --spec dspark / hybrid
+        #[arg(long)]
+        dspark: Option<PathBuf>,
+        /// after each speculative run, decode the same prompts plainly and require identical tokens (needs DSX_Q6K_HMMA=0 and DSX_DEFER unset)
+        #[arg(long = "spec-verify-parity")]
+        spec_verify_parity: bool,
     },
     /// DSpark acceptance on the GPU engine (a GGUF plus the checkpoint's mtp.* shards): greedy decode on the GPUs, a
     /// draft from the CPU reference after every token, scored against the tokens the model actually produces next.
@@ -621,7 +637,16 @@ fn main() -> Result<()> {
         #[cfg(feature = "cuda")]
         Cmd::BenchGemv { iters } => bench_gemv(iters)?,
         #[cfg(feature = "cuda")]
-        Cmd::BenchBatch { model, engram, ids, streams, n, ctx, chunk, gpu0_gb, gpu1_gb, arena_gb, rank } => {
+        Cmd::BenchBatch { model, engram, ids, streams, n, ctx, chunk, gpu0_gb, gpu1_gb, arena_gb, rank, spec, spec_k, dspark, spec_verify_parity } => {
+            use dsx::gpumodel::batch_spec::{self as bspec, SpecKind};
+            let kind = SpecKind::parse(&spec)?;
+            if kind.needs_dspark() && dspark.is_none() {
+                anyhow::bail!("--spec {spec} needs --dspark <checkpoint dir with the mtp.* shards>");
+            }
+            if spec_verify_parity {
+                anyhow::ensure!(kind != SpecKind::Off, "--spec-verify-parity needs --spec suffix, dspark or hybrid");
+                bspec::parity_env_ok()?;
+            }
             let text = match ids.trim().strip_prefix('@') {
                 Some(f) => std::fs::read_to_string(f)?,
                 None => ids.clone(),
@@ -639,15 +664,38 @@ fn main() -> Result<()> {
             let max_b = bs.iter().copied().max().unwrap_or(1);
             let m = Model::load(&model, engram.as_deref(), None)?;
             anyhow::ensure!(max_b <= dsx::gpumodel::BatchScratch::max_rows(&m), "this model's experts take at most {} streams per batch, got {max_b}", dsx::gpumodel::BatchScratch::max_rows(&m));
+            // a speculative pass holds up to B x (1 + K) rows: the step scratch is sized by rows, the KV slots by streams
+            let scratch_rows = if kind == SpecKind::Off { max_b } else { (max_b * (1 + spec_k)).min(dsx::gpumodel::BatchScratch::max_rows(&m)).max(max_b).max(2) };
             let slot_bytes = dsx::gpumodel::KvSlot::estimate_bytes(&m, ctx);
-            let scratch_bytes = dsx::gpumodel::BatchScratch::estimate_bytes(&m, max_b);
-            let extra_gb = ((max_b * slot_bytes + dsx::gpumodel::BatchScratch::reserve_bytes(&m, max_b)) as f64) / 1e9;
+            let scratch_bytes = dsx::gpumodel::BatchScratch::estimate_bytes(&m, scratch_rows);
+            // speculation: the per-row top-k / ring snapshot / carry scratch, and DSpark's stack plus 7 MB of state a stream
+            let dspark_need = match (&dspark, kind.needs_dspark()) {
+                (Some(dir), true) => dsx::gpumodel::DsparkGpu::estimate_bytes(dir)?,
+                _ => 0,
+            };
+            let spec_extra = if kind == SpecKind::Off { 0 } else { bspec::VerifyScratch::estimate_bytes(&m, scratch_rows, ctx, if kind.needs_dspark() { 3 } else { 0 }) };
+            let extra_gb = ((max_b * slot_bytes + dsx::gpumodel::BatchScratch::reserve_bytes(&m, scratch_rows) + spec_extra) as f64) / 1e9;
             eprintln!("bench-batch: reserving {extra_gb:.2} GB on GPU0 for {max_b} KV slots ({:.1} MB each at ctx {ctx}) and {:.1} MB of step scratch", slot_bytes as f64 / 1e6, scratch_bytes as f64 / 1e6);
+            if kind != SpecKind::Off {
+                eprintln!("bench-batch: speculation {spec} K<={spec_k}: passes of up to {scratch_rows} rows, verify scratch {:.1} MB, DSpark {:.2} GB", spec_extra as f64 / 1e6, dspark_need as f64 / 1e9);
+            }
             let (gpu0_gb, gpu1_gb) = dsx::gpumodel::batch_headroom(gpu0_gb, gpu1_gb)?;
             let adj_gpu0 = if gpu0_gb < 0.0 { gpu0_gb - extra_gb } else { (gpu0_gb - extra_gb).max(0.0) };
-            let pl = dsx::gpumodel::Placement { gpu0_gb: adj_gpu0, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank, batch_decode: max_b >= 2 };
-            let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, pl)?;
-            let scratch = dsx::gpumodel::BatchScratch::new(&mut gm, max_b)?;
+            let pl = dsx::gpumodel::Placement { gpu0_gb: adj_gpu0, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank, batch_decode: max_b >= 2 || kind != SpecKind::Off };
+            let mut gm = if dspark_need > 0 { dsx::gpumodel::GpuModel::with_placement_draft(&m, -1, ctx, pl, dspark_need)? } else { dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, pl)? };
+            // DSpark reads the residuals of its target layers: load the stack and capture them before the scratch is sized
+            let mut dspark_state: Option<(dsx::gpumodel::DsparkGpu, Vec<dsx::gpumodel::DsparkStream>)> = match (&dspark, kind.needs_dspark()) {
+                (Some(dir), true) => {
+                    let dg = dsx::gpumodel::DsparkGpu::load(&gm, dir, Some(gm.draft_gpu))?;
+                    gm.capture_hidden(&dg.targets.clone())?;
+                    let states = (0..max_b).map(|_| dg.new_stream(&gm)).collect::<Result<Vec<_>>>()?;
+                    eprintln!("bench-batch: DSpark on GPU{}: {:.2} GB, block {} ({} drafts a pass), {max_b} stream states", dg.ordinal, dg.bytes as f64 / 1e9, dg.block, dg.block.saturating_sub(1));
+                    Some((dg, states))
+                }
+                _ => None,
+            };
+            let scratch = dsx::gpumodel::BatchScratch::new(&mut gm, scratch_rows)?;
+            let mut vscratch = if kind == SpecKind::Off { None } else { Some(bspec::VerifyScratch::new(&gm, scratch_rows)?) };
             let mut slots = Vec::with_capacity(max_b);
             let free_before = gm.g.mem_info().map(|(free, _)| free).ok();
             for _ in 0..max_b {
@@ -678,6 +726,12 @@ fn main() -> Result<()> {
             };
             let out_prefix = std::env::var("DSX_BENCH_OUT").ok();
             for &b in &bs {
+                if let Some(vs) = vscratch.as_mut() {
+                    // speculative sweep: prefill, draft, one verify pass for all streams, accept, rewind (batch_spec.rs)
+                    let ds = dspark_state.as_mut().map(|(d, s)| (d, s));
+                    bspec::bench_streams(&mut gm, &m, &scratch, vs, &mut slots, ds, &prompt, b, n, chunk, kind, spec_k, spec_verify_parity)?;
+                    continue;
+                }
                 let mut cur_toks = Vec::with_capacity(b);
                 let active: Vec<usize> = (0..b).collect();
                 for s in 0..b {
