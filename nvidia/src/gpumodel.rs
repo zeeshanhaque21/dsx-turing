@@ -1356,11 +1356,14 @@ impl<'m> GpuModel<'m> {
             }
         }
         gm.pb = Some(PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, gm.cone())?);
+        let ship_dev = gm.pb.as_ref().map_or(0, |p| p.ship16_dev_bytes());
         let mut gpu0_bytes = if pl.gpu0_gb < 0.0 {
             let (free, _) = gm.g.mem_info()?;
-            // Wave 18E offload: keep the expert cap of the run that has `engram_kv` on the main GPU, so the placement
-            // (expert sets on both GPUs, CPU picks and outputs) is identical between DSX_WAVE18E=0 and the default
-            free.saturating_sub((-pl.gpu0_gb * 1e9) as usize).saturating_sub(engram_g0_bytes)
+            // Wave 18C `ship`: `ship16` is allocated inside PrefillBufs; add its device bytes back so the expert cap
+            // matches the pre-18C budget. Wave 18E offload: keep the expert cap of the run that has `engram_kv` on the
+            // main GPU, so the placement (expert sets on both GPUs, CPU picks and outputs) is identical between
+            // DSX_WAVE18C=0 / DSX_WAVE18E=0 and the defaults
+            free.saturating_add(ship_dev).saturating_sub((-pl.gpu0_gb * 1e9) as usize).saturating_sub(engram_g0_bytes)
         } else {
             (pl.gpu0_gb * 1e9) as usize
         };

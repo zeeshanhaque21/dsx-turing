@@ -338,8 +338,11 @@ pub struct PrefillBufs {
     ev_x: crate::gpu::Event,
     x_host: crate::gpu::HostBuf,
     /// Wave 18C `ship`: the layer's f16 x the par stream copies to `x_host`; separate from `act16`, which the shared
-    /// expert's GEMMs overwrite on the main stream
-    ship16: Buf,
+    /// expert's GEMMs overwrite on the main stream (None when `DSX_WAVE18C=0`: the pre-18C path allocates nothing)
+    ship16: Option<Buf>,
+    /// device bytes `ship16` took (measured across its allocation); the placement budget adds them back so the expert
+    /// cap, placement and outputs do not depend on the `ship` word
+    ship16_dev: usize,
     /// Wave 18C `ship`: recorded on the main stream before the par-stream shipment forks
     ev_ship: crate::gpu::Event,
     /// pinned staging for small per-layer uploads (positions, index rows), bump-allocated within a pass
@@ -911,6 +914,7 @@ impl PrefillBufs {
     fn attn_out(&self) -> u64 { self.o.as_ref().map_or(self.q.ptr, |b| b.ptr) }
     fn tmp_ptr(&self) -> u64 { self.tmp.as_ref().map_or(self.q.ptr, |b| b.ptr) }
     fn tmp_bytes(&self) -> usize { self.tmp.as_ref().map_or(self.q.bytes, |b| b.bytes) }
+    pub(crate) fn ship16_dev_bytes(&self) -> usize { self.ship16_dev }
 
     /// `cone`: the decoder rows the final chunk holds (`GpuModel::cone`)
     pub fn new(g: &Gpu, m: &Model, tmax: usize, max_ctx: usize, cone: usize) -> Result<PrefillBufs> {
@@ -933,6 +937,14 @@ impl PrefillBufs {
             })
         } else {
             None
+        };
+        let (ship16, ship16_dev) = if wave18c().ship {
+            let free0 = g.mem_info().map(|(f, _)| f).unwrap_or(0);
+            let b = g.alloc(tmax * c.dim * 2)?;
+            let free1 = g.mem_info().map(|(f, _)| f).unwrap_or(0);
+            (Some(b), free0.saturating_sub(free1))
+        } else {
+            (None, 0)
         };
         Ok(PrefillBufs {
             tmax,
@@ -984,7 +996,8 @@ impl PrefillBufs {
                 e
             },
             x_host: crate::gpu::HostBuf::new(tmax * c.dim * 2)?,
-            ship16: g.alloc(tmax * c.dim * 2)?,
+            ship16,
+            ship16_dev,
             ev_ship: g.event()?,
             stage: crate::gpu::HostBuf::new(if o2.is_some() { 32 << 20 } else { 8 << 20 })?,
             stage_off: std::cell::Cell::new(0),
@@ -1014,10 +1027,11 @@ impl GpuModel<'_> {
             // prefill), off the main stream the shared expert GEMMs follow on. The source is `ship16`, which the main
             // stream never writes; each layer's end waits for `ev_x` on the main stream before the next layer's
             // attention half can overwrite `x` (the aux GPUs still wait on the same `ev_x`).
+            let s16 = pb.ship16.as_ref().expect("Wave 18C ship: ship16 buffer");
             self.g.bind();
             self.g.par_after_main(pb.ev_ship)?;
-            self.g.launch_par(self.k["to_f16"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(x), Arg::P(pb.ship16.ptr), Arg::I((n * d) as i32)])?;
-            self.g.dtoh_par(xh, pb.ship16.ptr)?;
+            self.g.launch_par(self.k["to_f16"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(x), Arg::P(s16.ptr), Arg::I((n * d) as i32)])?;
+            self.g.dtoh_par(xh, s16.ptr)?;
             self.g.record_par(pb.ev_x)
         } else {
             self.g.launch(self.k["to_f16"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(x), Arg::P(pb.act16.ptr), Arg::I((n * d) as i32)])?;
