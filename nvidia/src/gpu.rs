@@ -179,6 +179,13 @@ pub struct Gpu {
     /// lowest-priority stream for background work that must yield to the main stream (Wave 18E: the aux GPU's Engram
     /// GEMV, which runs in the gaps of the aux expert stream)
     pub eng: cu::CUstream,
+    /// two lowest-priority streams for the Wave 19B exchange prefetch (copy-engine copies of a layer's mapped-host
+    /// slots into device memory while the main stream works; lane 0 the deferred injection + aux slots, lane 1 the
+    /// CPU's slots). Created on first use so the model's VRAM placement (decided at load, before any decode step) is
+    /// the same with `DSX_WAVE19B` on or off and as before Wave 19B.
+    pf: std::cell::Cell<Option<[cu::CUstream; 2]>>,
+    /// the device's least-urgent stream priority (stream priority range read in `new`)
+    least_prio: i32,
     module: cu::CUmodule,
     blas: Cell<cb::cublasHandle_t>,
     /// grow-only fp16 staging buffers for gemm_bf16 / gemm_bf16_sb on pre-SM80 GPUs (Turing has no bf16 tensor cores)
@@ -264,6 +271,8 @@ impl Gpu {
                 side,
                 par,
                 eng,
+                pf: std::cell::Cell::new(None),
+                least_prio: least,
                 module,
                 blas: Cell::new(std::ptr::null_mut()),
                 bf16_x: RefCell::new(None),
@@ -757,6 +766,57 @@ impl Gpu {
                 "cuStreamWaitValue32(eng)",
             )
         }
+    }
+
+    /// the Wave 19B pf stream pair, created on first use (both at the least-urgent priority)
+    fn pf_streams(&self) -> Result<[cu::CUstream; 2]> {
+        if let Some(p) = self.pf.get() {
+            return Ok(p);
+        }
+        self.bind();
+        let mut p = [std::ptr::null_mut(); 2];
+        for s in &mut p {
+            unsafe { check(cu::cuStreamCreateWithPriority(s, cu::CUstream_flags::CU_STREAM_NON_BLOCKING as u32, self.least_prio), "cuStreamCreateWithPriority(pf)")? };
+        }
+        self.pf.set(Some(p));
+        Ok(p)
+    }
+
+    /// Wave 19B: stream `lane` of the pf pair waits until the u32 at `addr` is >= `value` (lowest-priority streams; the
+    /// exchange prefetch's flag waits)
+    pub fn wait_value_pf(&self, lane: usize, addr: u64, value: u32) -> Result<()> {
+        let pf = self.pf_streams()?;
+        self.bind();
+        unsafe {
+            check(
+                cu::cuStreamWaitValue32_v2(pf[lane], addr, value, cu::CUstreamWaitValue_flags::CU_STREAM_WAIT_VALUE_GEQ as u32),
+                "cuStreamWaitValue32(pf)",
+            )
+        }
+    }
+
+    /// Wave 19B: copy-engine host -> device copy of `bytes` from registered host memory on pf stream `lane`
+    pub fn copy_htod_pf(&self, lane: usize, dst: u64, src_host: u64, bytes: usize) -> Result<()> {
+        let pf = self.pf_streams()?;
+        self.bind();
+        unsafe {
+            check(cu::cuMemcpyHtoDAsync_v2(dst, src_host as *const c_void, bytes, pf[lane]), "cuMemcpyHtoDAsync(pf)")?;
+            Ok(())
+        }
+    }
+
+    /// Wave 19B: pf stream `lane` waits for event `e`
+    pub fn pf_wait(&self, lane: usize, e: Event) -> Result<()> {
+        let pf = self.pf_streams()?;
+        self.bind();
+        unsafe { check(cu::cuStreamWaitEvent(pf[lane], e.0, 0), "cuStreamWaitEvent(pf)") }
+    }
+
+    /// Wave 19B: record event `e` on pf stream `lane`
+    pub fn record_pf(&self, lane: usize, e: Event) -> Result<()> {
+        let pf = self.pf_streams()?;
+        self.bind();
+        unsafe { check(cu::cuEventRecord(e.0, pf[lane]), "cuEventRecord(pf)") }
     }
 
     /// `write_value` on the eng stream.

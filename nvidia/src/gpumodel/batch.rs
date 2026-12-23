@@ -45,7 +45,7 @@
 
 use anyhow::{Result, anyhow, ensure};
 
-use super::{ATTN_SPLITS_MAIN, ActRows, GpuModel, RowResidual, wave10_fuse, wave18b};
+use super::{ATTN_SPLITS_MAIN, ActRows, GpuModel, RowResidual, wave10_fuse, wave18b, wave19b};
 use crate::gguf::GType;
 use crate::gpu::{Arg, Buf, HostBuf, Kernel};
 use crate::handoff::MAX_BATCH;
@@ -1489,15 +1489,39 @@ impl GpuModel<'_> {
                     }
                 }
                 let nr = b * oa_rows;
+                // Wave 19B `obhc`: o_b's Q6 GEMM with the closing hc_post in its epilogue (hc_post_grid skipped below)
+                let mut obhc_done = false;
                 if wave10_fuse() && self.q6k_fusable(&l.o_b, b) && l.o_b.cols == oa_rows && oa_rows % 8 == 0 {
                     // bf16 rounding of o_a's rows and o_b's f16 copy of them in one launch (DSX_WAVE10_FUSE)
                     self.round_act_launch(scratch.r.ptr, self.actq.ptr, oa_rows, b)?;
-                    self.gemv_t_b_act(&l.o_b, scratch.r.ptr, scratch.a.ptr, b, Some((scratch.r.ptr, oa_rows, b)))?;
+                    if wave19b().obhc {
+                        let planes = l.o_b.planes(0).0;
+                        obhc_done = self.gemv_q6k_hmma_obhc(
+                            &planes,
+                            l.o_b.rows,
+                            l.o_b.cols,
+                            scratch.r.ptr,
+                            oa_rows,
+                            scratch.a.ptr,
+                            l.o_b.rows,
+                            b,
+                            l.o_b.rows,
+                            scratch.h.ptr,
+                            scratch.mix_a.ptr,
+                            d,
+                            true,
+                        )?;
+                    }
+                    if !obhc_done {
+                        self.gemv_t_b_act(&l.o_b, scratch.r.ptr, scratch.a.ptr, b, Some((scratch.r.ptr, oa_rows, b)))?;
+                    }
                 } else {
                     self.g.launch(self.k["round_bf16"], ((nr as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(scratch.r.ptr), Arg::I(nr as i32)])?;
                     self.gemv_t_b(&l.o_b, scratch.r.ptr, scratch.a.ptr, b)?;
                 }
-                self.hc_post_launch(scratch.h.ptr, scratch.a.ptr, scratch.mix_a.ptr, d, b)?;
+                if !obhc_done {
+                    self.hc_post_launch(scratch.h.ptr, scratch.a.ptr, scratch.mix_a.ptr, d, b)?;
+                }
             }
 
             // 3f. Batched FFN pre-norm, mixes, MoE (GPU0 + GPU1 + Broadwell multi-token CPU!), and hc_post.
@@ -1511,7 +1535,7 @@ impl GpuModel<'_> {
             // DSX_DEFER: each row's low-ranked CPU experts enter its residual in the next layer, with this layer's post
             // weights (`mix_f(li)`, read there as `prev_mix`); the last layer waits for all of them inside this call, so
             // every row's residual is complete before the head. Unset, the call is exact.
-            self.moe_fast_rows(li, scratch.x.ptr, scratch.a.ptr, b, Some(RowResidual { h: scratch.h.ptr, prev_mix: scratch.mix_f(li + 1), mix: scratch.mix_f(li), x_act: ffn_act }))?;
+            self.moe_fast_rows(li, scratch.x.ptr, scratch.a.ptr, b, Some(RowResidual { h: scratch.h.ptr, prev_mix: scratch.mix_f(li + 1), mix: scratch.mix_f(li), x_act: ffn_act, stage: scratch.o.ptr, stage_bytes: scratch.o.bytes }))?;
             // DSX_WAVE10_FUSE: the closing hc_post ran inside the combine launch (`combine_post_rows`)
             if !std::mem::take(&mut self.post_ffn_done) {
                 self.hc_post_launch(scratch.h.ptr, scratch.a.ptr, scratch.mix_f(li), d, b)?;
@@ -1680,11 +1704,20 @@ impl GpuModel<'_> {
         let c = &self.m.cfg;
         let hcd = (c.hc * c.dim) as i32;
         if wave10_fuse() {
-            // Wave 14A: 8 dots a block (`HCPF_GROUP` in wave10a_kernels.cuh), 4 groups of the 25 dots, from B = 4 rows
-            let (kn, gx) = if hc_part_fin14a_for(b, wave14a().1) { ("hc_part_fin14a", 4u32) } else { ("hc_part_fin", 25u32) };
+            // Wave 14A: 8 dots a block (`HCPF_GROUP` in wave10a_kernels.cuh), 4 groups of the 25 dots, from B = 4 rows.
+            // Wave 19B `hc`: rows shared across dot groups (R rows a block, G groups): grid (G, b / R, S).
+            let (kn, gx, gy) = if wave19b().hc && wave14a().1 && b >= 4 && b % 4 == 0 {
+                ("hc_part_fin19b", 6u32, (b / 4) as u32)
+            } else if wave19b().hc && wave14a().1 && b >= 4 && b % 2 == 0 {
+                ("hc_part_fin19b_r2", 4u32, (b / 2) as u32)
+            } else if hc_part_fin14a_for(b, wave14a().1) {
+                ("hc_part_fin14a", 4u32, b as u32)
+            } else {
+                ("hc_part_fin", 25u32, b as u32)
+            };
             return self.g.launch(
                 self.k[kn],
-                (gx, b as u32, HC_SPLITS as u32),
+                (gx, gy, HC_SPLITS as u32),
                 256,
                 0,
                 &[

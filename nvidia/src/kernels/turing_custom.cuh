@@ -927,10 +927,13 @@ __device__ __forceinline__ float q6h_swiglu(float g, float u, float lim) {
 // sets (`lo` .. and `up`) against the one x tile and the epilogue writes swiglu(gate, up): each row's bits are those of NSET = 1 (same groups, same order).
 // SG = 16: a pass is two 256-weight chunks: the d of each is folded where its groups end, so a row's bits are those of SG = 8. k % 512 == 0, or with KT (Wave 12B) any
 // k % 256 == 0: the last pass of an odd chunk count holds the one chunk left over (its groups past the row end are not read and not computed), so a row's bits are still those of SG = 8.
-template <int WR, int KSPLIT, int TT, int SG = Q6H_SG, int NSET = 1, bool KT = false>
+// EPI = 1 (Wave 19B `obhc`): instead of storing y, the epilogue applies hc_post_elem to this GEMM's output rows with the
+// residual `hc_h` [T][4][hcd] and mixes `hc_mix` [T][24] (the elementwise body of hc_post_grid on the value y would hold)
+template <int WR, int KSPLIT, int TT, int SG = Q6H_SG, int NSET = 1, bool KT = false, int EPI = 0>
 __device__ __forceinline__ void q6h_gemm(const uint8_t *__restrict__ lo, const __half *__restrict__ x, const float *__restrict__ xs, float *__restrict__ y, int rows,
                                          int k, int T, int ldx, int ldy, const uint8_t *__restrict__ hi, const int8_t *__restrict__ sc,
-                                         const __half *__restrict__ d, int rpg, int xgs, int bx, const Q6Up &up = Q6Up()) {
+                                         const __half *__restrict__ d, int rpg, int xgs, int bx, const Q6Up &up = Q6Up(),
+                                         float *__restrict__ hc_h = nullptr, const float *__restrict__ hc_mix = nullptr, int hcd = 0) {
   constexpr int NT = WR * KSPLIT * 32, BN = WR * 16, BM = TT * 8, NROW = NSET * BN;
   constexpr int RSA = SG * 64 + 64, WSA = SG * 32 + 16;  // x tile row stride (64 mod 128: conflict-free LDS.128) and record row stride, bytes
   constexpr int NPAIR = NROW * SG, NPP = (NPAIR + NT - 1) / NT, PRE = BM * SG * 4 / NT;
@@ -1079,7 +1082,26 @@ __device__ __forceinline__ void q6h_gemm(const uint8_t *__restrict__ lo, const _
         const int tok = tt * 8 + 2 * c + e;
         if (tok < T) {
           const float si = xs[tok];  // the exact inverse of the token's activation scale
-          if (NSET == 1) {
+          if constexpr (EPI == 1) {
+            // Wave 19B `obhc`: hc_post_elem for the row's two output elements, with xv the value y would have stored
+            const float *m = hc_mix + (size_t)tok * 24;
+            if (row < rows) {
+              const float xv = acc[0][tt][e] * si;
+              float *hp = hc_h + (size_t)tok * 4 * hcd + row;
+              const float r0 = hp[0], r1 = hp[hcd], r2 = hp[2 * hcd], r3 = hp[3 * hcd];
+#pragma unroll
+              for (int kk = 0; kk < 4; kk++)
+                hp[kk * hcd] = bf16r(m[4 + kk] * xv + m[8 + kk] * r0 + m[12 + kk] * r1 + m[16 + kk] * r2 + m[20 + kk] * r3);
+            }
+            if (row + 8 < rows) {
+              const float xv = acc[0][tt][2 + e] * si;
+              float *hp = hc_h + (size_t)tok * 4 * hcd + row + 8;
+              const float r0 = hp[0], r1 = hp[hcd], r2 = hp[2 * hcd], r3 = hp[3 * hcd];
+#pragma unroll
+              for (int kk = 0; kk < 4; kk++)
+                hp[kk * hcd] = bf16r(m[4 + kk] * xv + m[8 + kk] * r0 + m[12 + kk] * r1 + m[16 + kk] * r2 + m[20 + kk] * r3);
+            }
+          } else if (NSET == 1) {
             if (row < rows) y[(size_t)tok * ldy + row] = acc[0][tt][e] * si;
             if (row + 8 < rows) y[(size_t)tok * ldy + row + 8] = acc[0][tt][2 + e] * si;
           } else {  // the gate and up values the two separate GEMMs would have stored (fp32 * si), then swiglu
@@ -1153,6 +1175,22 @@ extern "C" __global__ void __launch_bounds__(128, 3) q6k_gemm_hmma75_m32_r16(Q6H
 // grid ceil(rows / BN), block 128, T <= 8, one 256-weight chunk per pass: BN = 32 (WR 2, KSPLIT 2), 16 (1, 4)
 extern "C" __global__ void __launch_bounds__(128, 3) q6k_gemm_hmma75_m8_r32(Q6H_ARGS) { q6h_run<2, 2, 1, 8>(lo, x, xs, y, rows, k, T, ldx, ldy, hi, sc, d, rpg, xgs); }
 extern "C" __global__ void __launch_bounds__(128, 3) q6k_gemm_hmma75_m8_r16(Q6H_ARGS) { q6h_run<1, 4, 1, 8>(lo, x, xs, y, rows, k, T, ldx, ldy, hi, sc, d, rpg, xgs); }
+// Wave 19B `obhc`: q6k_gemm_hmma75_m8_r16 with the closing attention hc_post in its epilogue (h [T][4][hcd] and mixes [T][24]
+// updated in place from the accumulators; y is left unwritten). Every bit of h is hc_post_grid's on the same GEMM output.
+#define Q6H_HC_ARGS Q6H_ARGS, float *__restrict__ h, const float *__restrict__ mixes, int hcd
+template <int WR, int KSPLIT, int TT, int SG = Q6H_SG, bool KT = false>
+__device__ __forceinline__ void q6h_run_obhc(Q6H_HC_ARGS) {
+#ifdef DSX_TURING
+  q6h_gemm<WR, KSPLIT, TT, SG, 1, KT, 1>(lo, x, xs, y, rows, k, T, ldx, ldy, hi, sc, d, rpg, xgs, (int)blockIdx.x, Q6Up(), h, mixes, hcd);
+#else
+  (void)lo; (void)x; (void)xs; (void)y; (void)rows; (void)k; (void)T; (void)ldx; (void)ldy; (void)hi; (void)sc; (void)d; (void)rpg; (void)xgs;
+  (void)h; (void)mixes; (void)hcd;
+  __trap();
+#endif
+}
+extern "C" __global__ void __launch_bounds__(128, 3) q6k_gemm_hmma75_m8_r16_obhc(Q6H_HC_ARGS) {
+  q6h_run_obhc<1, 4, 1, 8, false>(lo, x, xs, y, rows, k, T, ldx, ldy, hi, sc, d, rpg, xgs, h, mixes, hcd);
+}
 // Wave 11B. grid ceil(rows0 / 16) + ceil(rows1 / 16), block 128, T <= 8: two plain GEMVs over one x, each row the bits of q6k_gemm_hmma75_m8_r16
 extern "C" __global__ void __launch_bounds__(128, 3) q6k_gemm_hmma75_m8_r16_pair(Q6P_ARGS) { q6h_run_pair<1, 4, 1, 8>(lo0, hi0, sc0, d0, y0, rows0, lo1, hi1, sc1, d1, y1, rows1, x, xs, k, T, ldx); }
 // grid ceil(rows / 16), block 128, T <= 8: gate + up + swiglu, the gate / up rows the bits of q6k_gemm_hmma75_m8_r16, h = what `swiglu` makes of them (weight 1)

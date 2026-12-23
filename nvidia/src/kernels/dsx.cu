@@ -3599,3 +3599,5 @@ extern "C" __global__ void chase(const uint32_t *__restrict__ next, int steps, u
 #include "wave10a_kernels.cuh"
 // Wave 18B: GPU0 small-grid and per-stream kernels of the batched decode step (hc_post_grid, wider activation conversions, rope_pos_grid, the batched comp GEMV and topk_level); last, they use helpers defined above
 #include "wave18b_kernels.cuh"
+// Wave 19B: GPU0 batched-decode kernels (hc_part_fin19b with rows shared across dot groups, the combine over prefetched exchange slots)
+#include "wave19b_kernels.cuh"
