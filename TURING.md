@@ -1255,6 +1255,218 @@ box conditions; the nsys kernel-time drop (-9.4 %, with tile 4.17 -> 3.06, merge
 0.15 and gate_w 1.05 -> 0.84 ms/step) holds. B = 1 is neutral as expected. Full tables, logs and analysis are in
 `logs/m16-hw/RESULTS.md` and `logs/m16-hw/summary.md`.
 
+### Wave 18A: two-row IQ1_S R2 kernel and the single-pass CPU handoff (`DSX_WAVE18A`)
+
+- Scope: the CPU expert path (`cpu/qdot.rs`, `cpu/moe.rs`, `cpu/mod.rs`, `handoff.rs`, `bin/cpubench.rs`). One
+  switch, `DSX_WAVE18A` (read once): unset / `1` / `all` = the winning subset `r2t`; `0` / `off` = pre-Wave-18A;
+  else a comma list of `r2t`, `merge1`.
+- `r2t` (default, bit-identical): `rows_iq1_s_r2` for T = 5..8 runs two rows at a time sharing each token's
+  activation loads (the one-row kernel is kept as `rows_iq1_s_r2_one_row` for T <= 4 and `DSX_WAVE18A=0`). In L2,
+  one thread: T = 5..8 +10 % to +26 % (R2 GB/s 1.19 -> 1.43 at T = 8; 1.76 -> 2.07 at T = 5). 36-thread pool
+  streaming from RAM: within noise on the shared box. E2E B = 8 same-routing A-B-B-A (`-n 32`, `DSX_ADAPT=0
+  DSX_BENCH_SAME=1`, s0 `611c6c4073d5`): CPU busy 15.4-15.9 -> 14.4 ms/step (-6..-9 %), effective R2 12.6-13.0
+  -> 13.9 GB/s (+7..+9 %), ms/step 36.5 -> 36.1 (-1 %); the step is GPU-bound. B = 8 divergent neutral (the new
+  kernel is not entered below T = 5), B = 4 divergent neutral (-0.1 % effective R2), B = 1 static 27.20 -> 27.15
+  ms/step (s0 `bddc2673fd21`). nsys B = 8 same-routing: the GPU0 gap before `combine_post_rows` flat (2.31 against
+  2.34 ms/step).
+- Tests: qdot R2 bit-identical against the one-row kernel, `forward_sets_matches_two_forwards`,
+  `wave18a_parse_words`.
+
+### Wave 18B: GPU0 small-grid and per-stream launches (`DSX_WAVE18B`)
+
+- Scope: batched decode (`gpumodel.rs`, `gpumodel/batch.rs`, `topk.rs`, `kernels/wave18b_kernels.cuh`). Words (read
+  once): `0` = none (the 200c79c baseline); unset / `1` / `all` = `grid,compb,topkb`; else a comma list of `grid`,
+  `compb`, `topkb`. Every replacement is bit-identical to the kernel it replaces.
+- `grid`: `hc_post_grid` (grid `(ceil(d/256), B)` in place of `(B, 1)`); `round_act_f16_b512` and
+  `swiglu_act_f16_b512` (block 512, float4, same per-element expressions and row max); `q6k_act_f16_75_b1024`
+  (block 1024 only for `ldx >= 16384`; smaller rows stay at block 256); `rope_pos_grid` (grid `(rows, pair split)`).
+  Isolated: `hc_post` 9.99 -> 2.69 us (-73 %), `round_act_f16` 7.90 -> 4.00 (-49 %), `swiglu_act_f16` 5.34 -> 4.49
+  (-16 %), `q6k_act_f16_75` 7.67 -> 7.38 (-3.9 % at ldx 32768), `rope_pos` 4.06 -> 2.24 (-45 %) and 2.90 -> 2.06
+  (-29 %).
+- `compb`: `gemv_q8r_sk1_batch` runs `comp_kv` / `comp_gate` of every active stream of a compressed source layer in
+  one launch per role (grid `(rows, n)`, block 128, up to 8 streams, the `(x, y)` pairs as scalar pointer
+  arguments): at B = 8, 56 launches/step -> 7. Isolated 8 x (512 x 5120) `gemv_q8r_sk1` 45.44 -> 25.12 us
+  (-45 %).
+- `topkb`: `topk_level_batch` runs the single-level topk (and candidate-block) levels of every stream of an indexer
+  layer in one launch (grid `(1, n)`, block 1024, per-stream descriptors by value): at B = 8, 72 launches/step -> 9.
+  Isolated 8 x n = 8192 156.55 -> 20.78 us (-87 %), blocks 34.85 -> 5.03 (-86 %). Multi-level rows and the
+  grid-wide block-max path keep the per-stream launches (`topk::batch_ok`).
+- ptxas sm_75: 27 / 27 / 28 / 30 / 28 / 51 / 64 registers, 0 spills for the first six (batch topk 8 B spill against
+  `topk_level`'s 32 B). Branch A-B-B-A (`DSX_WAVE18B=0` against default, same binary, 90 s cool-downs): B = 8
+  static same +1.8 % (221.82 -> 225.77 tok/s, identical s0 `611c6c4073d5`); B = 8 adaptive same +1.4 % (212.60 ->
+  215.53); B = 1 static -0.0 % (single-token path untouched). Final nsys A-B-B-A: window 35.03 -> 34.185 ms/step
+  (-2.4 %), GPU0 busy 30.245 -> 29.195 ms/step, kernels 1570 -> 1458 (-112), `gemv_q8r_sk1` 56 -> 7,
+  `topk_level` 72 -> 9.
+- `gpu_wave18b` 7 parity tests passed; `wave18b_parse_words`.
+
+### Wave 18C: async prefill shipment and packed-pass profiling (`DSX_WAVE18C`)
+
+- Scope: `prefill.rs` (plus the GPU0 placement accounting in `gpumodel.rs`, see Combined Milestone 17). Words (read
+  once): `0` / `off` = pre-18C; unset / `1` / `all` = `ship,pack_prof`; else a comma list of `ship`, `pack`,
+  `pack_prof`.
+- `ship` (default): `prefill_ship_x`'s `to_f16` and DtoH copy run on the par stream from a dedicated `ship16`
+  buffer, overlapping the shared expert GEMMs; `ev_x` is recorded on par and a main-stream wait at each layer's end
+  stops the next layer overwriting `x`. Copy only, bit-neutral. A-B-B-A `prefill_opt_probe`: 32 441.0 -> 439.5,
+  256 1001.0 -> 999.0, 512 1290.0 -> 1292.5, 1024 1746.5 -> 1754.5, 4096 3363.5 -> 3322.0 (-41.5 ms, -1.2 %),
+  8 x 32 packed 1237.0 -> 1235.5 ms; prefill-opt-off at 4096 4099.5 -> 4016.5 (-2.0 %). `router+shared+aux ship`
+  falls 580 -> 481 ms in the profiled 4096 leg, but the main stream has ~311 ms of slack waiting on the aux GPUs,
+  so most of the local saving lands in that wait.
+- `pack_prof` (default, with DSX_PROF): packed-pass section marks and a per-pass report. 8 x 32 packed (1255 ms):
+  MoE 1056 ms (expert loops 850, router+shared+aux ship 180, wait aux+add 87, wait CPU 33), attention 166 ms
+  (hoisted dense projections 138, per-sequence loop 23), Engram 14 ms, head 12 ms, other 6 ms. Host `job.x`
+  packing at 4096: 51 ms over 40 layers (xs copy 47), hidden under the shared expert.
+- Verification: `prefill_opt_host` 11 passed; `prefill_opt_parity` `DSX_PREFILL_CPU=0` bit-exact `0.00e0 / 0.00e0`;
+  `gpu_packed_prefill` 1 passed; `wave18c_parse_words`; live server 8/8 HTTP 200 coherent `fn`, `prefill_ms` 1021 ms
+  for 7 concurrent + 375 ms for 1, TTFT median 1.395 s, 91.4 tok/s aggregate.
+
+### Wave 18D: adaptive placement swap-budget ramp (`DSX_WAVE18D`)
+
+- Scope: `gpumodel.rs`. One switch, `DSX_WAVE18D` (read once, default on): `0` / `off` = base budget and stages;
+  `DSX_WAVE18D_RAMP` (default 32), `DSX_WAVE18D_LO` (0.02), `DSX_WAVE18D_HI` (0.08). Env-only screen on the base:
+  B = 8 divergent 64-step tok/s 96.47 (adapt 8) -> 103.88 (16) -> 108.55 (32) -> 112.74 (64); B = 4 75.02 -> 82.01
+  -> 82.05; adapt 64 leaves 96 / 63 MiB free after KV slots (unsafe), so 32 is the cap.
+- `adapt_budget()` on batched-decode engines raises the per-step replacement budget to 32 while the CPU answers
+  >= 8 % of routed picks since the previous step, decays linearly to `adapt` at <= 2 %, and allocates 32 staging
+  buffers per adaptive store. Same-routing batches (> 4 picks per distinct CPU expert read) keep the base budget;
+  `DSX_ADAPT=0` allocates no stages; single-token engines are untouched.
+- Branch A-B-B-A (`DSX_WAVE18D=0` against default, same binary): B = 8 divergent +9.85 % (99.75 -> 109.58 tok/s,
+  ms/step -9.7 %, s0 `006e8908c5ad`); B = 4 divergent +10.86 % (75.90 -> 84.14 tok/s, -11.0 %, placement-sensitive
+  s0, coherent text); B = 8 static same +1.08 % (noise, identical s0 `611c6c4073d5`); server `--parallel 8` +1.6 %
+  burst tok/s, TTFT 1.403 -> 1.394 s, 8/8 HTTP 200. `after_pass` rises 0.7 -> 1.3-1.4 ms.
+
+### Wave 18E: Engram `engram_kv` on GPU1 (`DSX_WAVE18E`)
+
+- Scope: `gpu.rs`, `gpumodel.rs`, `gpumodel/batch.rs`, `gpumodel/prefill.rs`, `gpumodel/engram_gpu1.rs`. One switch,
+  `DSX_WAVE18E` (read once, default on): `0` / `off` keeps the projections on the main GPU. `engram_kv` is Q8_0
+  6144 x 25600 (157 MB raw, 160 MiB repacked); only the non-first projection (layer 14 on Maya-XS) is offloaded,
+  weights on GPU1 and results returning through a pinned mapped-host slot with read/write flags (4 KiB header +
+  two slots). The GEMV runs on GPU1's new lowest-priority `eng` stream with the same kernels and arguments
+  (bit-exact). The n-gram table stays on SSD/host.
+- Layer 1 is gather-bound (~1.1-1.3 ms `Engram rows waited`), so offloading it cannot hide the GEMV: the
+  pre-early-enqueue variant measured layer-1 segment 0.651 ms B against 0.569 ms A, net neutral/negative; only the
+  later layer is moved. Prefill with > MAXT rows stays on GPU0's cuBLAS path (chunked cuBLAS on GPU1 is not
+  bit-exact, nrms ~9e-6): GPU0 fills `pb.w16` from the pinned raw Q8_0 blocks with `dequant_f16` type 8 in 8 MiB
+  chunks plus the identical `gemm_f16` call (0 / 1,843,200 differing bits in `gpu_wave18e`). Small prefill / verify
+  (<= MAXT rows) use the decode GEMV on GPU1. The GPU0 expert cap reserves the moved layer's bytes so placement
+  and CPU picks are identical between `DSX_WAVE18E=0` and default (GPU0 1933 / GPU1 3078).
+- VRAM (CUDA view after setup, peaks nvidia-smi): bench-batch static A 666 / 633 MiB free -> B 818 / 469; server
+  `--parallel 8` A 544 / 511 -> B 694 / 345; peaks 21,348 / 21,654 MiB.
+- Branch A-B-B-A (same binary, 90 s cool-downs): B = 8 static same +1.6 % (222.96 -> 226.57 tok/s, s0
+  `611c6c4073d5`); B = 8 adaptive same -0.1 % (noise); B = 1 static +1.1 % (36.78 -> 37.18, s0 `bddc2673fd21`);
+  server `--parallel 8` 89.88 -> 93.94 tok/s (+4.5 %), 8/8 HTTP 200 coherent `fn`. nsys A-B: `gemv_q8_imma75`
+  on GPU0 2/step 0.950 -> 1/step 0.466 ms (GPU1 1/step 0.529), GPU0 busy 30.15 -> 29.64, window 35.26 -> 34.80
+  ms/step (-1.3 %).
+- `gpu_wave18e` 2 tests (decode GEMV bit-exact T = 1/2/3/8/9, flag ordering, both slots, prefill raw-dequant
+  parity).
+
+### Rejected (Wave 18A `merge1`, Wave 18C `pack`, Wave 18E layer-1 offload)
+
+- Wave 18A `merge1` (`DSX_WAVE18A=merge1`, opt-in, bit-identical): runs the immediate and deferred (`DSX_DEFER`)
+  expert sets in one `CpuMoe` pass (one x quantization, 2 barriers instead of 4, an expert of both sets with
+  disjoint tokens read once). It cuts CPU busy 7-15 % (B = 8 per-read ~0.228 -> 0.219 ms) but raises the CPU flag
+  only after the deferred set, removing the overlap with the next GPU layer: A-B-B-A ms/step +19.8 % (B = 8
+  same-routing) and +15.5 % (B = 8 divergent). Left off by default.
+- Wave 18C `pack` (`DSX_WAVE18C=pack`, opt-in): parallel `job.x` row copy over <= 16 host threads; bit-exact but
+  slower (xs copy 0.08 s against 0.05 s over 40 layers at 4096), so not in the default.
+- Wave 18E layer-1 offload and GPU1 prefill: layer 1 is gather-bound; the GPU1 variant's layer-1 segment was
+  0.651 ms against 0.569 ms (neutral/negative) and is not shipped. Chunked cuBLAS on GPU1 differs from GPU0 by
+  nrms ~9e-6 (R=512: 1,840,163 of 1,843,200 outputs differ; R=8192: 73,598 differ; only the whole 25,600-row GEMM
+  matches and its 314 MB f16 copy does not fit on GPU1), so prefill stays on GPU0.
+
+### Combined Milestone 17 (main)
+
+Merged as `--no-ff` merges on top of 200c79c (Milestone 16) from the five verified branches
+`feat/wave18a-cpu-r2` (ecb8ff8), `feat/wave18b-gpu0-small` (8ece8a8), `feat/wave18c-prefill-ship` (c0b4813),
+`feat/wave18d-adapt-conv` (ec7037c) and `feat/wave18e-engram-gpu1` (b475ea8). The overlaps (`gpumodel.rs`,
+`gpumodel/batch.rs`, `gpumodel/prefill.rs`) auto-merged with both sides kept. All five switches default on (the
+verified winning subsets: `r2t`, `grid,compb,topkb`, `ship,pack_prof`, ramp 32, Engram layer 14 on GPU1).
+
+One integration fix was added on top of the merges (473b8ae): Wave 18C allocated its `ship16` staging buffer
+inside `PrefillBufs` unconditionally, which lowered GPU0 free VRAM before the expert placement budget and moved one
+expert from GPU0 to GPU1 (1933 / 3078 against 1932 / 3079), changing the decode reduction order: the 200c79c greedy
+s0 changed from `611c6c4073d5` to `49c898ab0c67` even with `DSX_WAVE18C=0`, and `prefill_opt_parity` moved from
+8.23e-2 to 1.04e-1. `ship16` is now allocated only with the `ship` word, its measured device bytes are recorded, and
+the GPU0 placement budget adds them back, so `DSX_WAVE18C=0` matches the pre-18C placement and `DSX_WAVE18C=1` keeps
+the same placement as `DSX_WAVE18C=0` (s0 `611c6c4073d5` restored in all static-same and adaptive-same legs).
+
+Clean rebuild of the merged tree (`CUDA_ARCHS=75`, fresh target directory, all sources touched): `dsx` sha256
+`eb42d91b0e8f871883a70113eb1f19115f603c6945fe913ce804d6f1533981d9`, `dsx-server` sha256
+`05f4c347ca867964788b0d9b9881ee9e447250c819cd64168d055a8f890d3457`; the new kernel symbols `hc_post_grid`,
+`round_act_f16_b512`, `swiglu_act_f16_b512`, `q6k_act_f16_75_b1024`, `rope_pos_grid`, `gemv_q8r_sk1_batch`,
+`topk_level_batch` and `rows_iq1_s_r2_one_row` are present. The IQ1_S repack covers every CPU expert at 100 % 2 MiB
+pages: 10349/10349 (95.1 GB) in `bench-batch` and the server at B = 8; 10307/10307 at B = 4 and 10275/10275 at B =
+1 (fewer experts on the CPU with fewer KV slots); `prefill_opt_probe` 10725/10725 (98.6 GB; 8 fewer CPU-resident
+than M16's 10733 because the merged run's standard flags set `DSX_PCIE_OFFLOAD=0`, freeing the 54.5 MB PCIe lane
+reservation M16's probe still held; placement 1613 / 3022 against 1610 / 3017).
+
+Tests on the final merged tree: `dsx --lib --features cuda` 228 passed, 0 failed; `dsx-core` 79 + 1 + 14 + 1 passed;
+`prefill_opt_host` 11 passed; GPU: `gpu_wave18b` 7 (+ the ignored `wave18b_cost` 1), `gpu_wave18e` 2, `gpu_wave17` 2,
+`gpu_wave16a` 5, `gpu_wave16b` 5 + 1 ignored timing (+ the cost test 1), `gpu_wave15a` 2, `gpu_wave14a` 3 + 2
+ignored, `gpu_wave12c_merge` 2 + 2 ignored, `gpu_wave10a_fusion` 2 + 2 ignored, `gpu_batch_sample` 2 + 1 ignored,
+`gpu_expert_fast` 7, `gpu_pcie_offload` 6, `gpu_packed_prefill` 1 + 1 ignored, `gpu_turing_custom` 15,
+`prefill_opt_parity` with `DSX_PREFILL_CPU=0` bit-exact `0.00e0 / 0.00e0` and default nrms 8.66e-2 (below 9.83e-2;
+the M16 test environment without `DSX_PCIE_OFFLOAD=0` gives 8.23e-2); all passed.
+
+Combined solo counterbalanced A-B-B-A on one binary (A = `DSX_WAVE18A=0 DSX_WAVE18B=0 DSX_WAVE18C=0
+DSX_WAVE18D=0 DSX_WAVE18E=0`, B = defaults; 90 s cool-downs with GPU idle confirmed, DRAM gate 55.0-55.3 GB/s and
+tier `be2f34666353` restored before and after every leg; all 24 bench/probe/server legs clean, no foreign decode
+samples; the four nsys legs flag one foreign sample each from the nsys collector itself):
+
+| case | A (tok/s) | B (tok/s) | change | notes |
+|---|---:|---:|---:|---|
+| B = 8 static same-routing, `-n 32` | 218.04 / 218.96 (218.50) | 230.97 / 230.43 (230.70) | +5.6 % | identical s0 `611c6c4073d5`, CPU picks 9.9 % all legs |
+| B = 8 adaptive same-routing, `-n 32` | 208.28 / 209.08 (208.68) | 218.07 / 219.14 (218.60) | +4.8 % | identical s0 `611c6c4073d5`, CPU picks 9.8-10.0 % |
+| B = 8 divergent adaptive, `-n 64` | 102.88 / 97.43 (100.16) | 107.99 / 111.09 (109.54) | +9.4 % | identical s0 `006e8908c5ad`; CPU picks 17.5/18.7 against 15.8/15.3 %; ms/step 79.9 -> 73.0; late CPU picks 214.0 -> 202.6; `after_pass` 0.70 -> 1.30 ms |
+| B = 4 divergent adaptive, `-n 64` | 79.51 / 76.81 (78.16) | 83.59 / 86.60 (85.09) | +8.9 % | CPU picks 20.4/21.4 against 16.4/14.9 %; ms/step 51.2 -> 47.0; `after_pass` 0.72 -> 1.28 ms; placement-sensitive s0 sets `07b624467014` / `a9e727ebc540` against `797066189187` / `2af932db25d8` (near-tie flips; stream-0 decoded text coherent and on-topic in all four legs; B3 shares 31 of 64 positions with A1, B2 7) |
+| B = 1 static, `-n 64` | 36.78 / 36.78 (36.78) | 37.18 / 37.12 (37.15) | +1.0 % | identical s0 `bddc2673fd21`, CPU picks 8.2 % all legs |
+
+Combined VRAM (CUDA view free after setup; peaks are nvidia-smi `memory.used` peaks, total 22000 / 21998 MiB in
+CUDA's view and 22528 MiB in nvidia-smi):
+
+| config | A GPU0 / GPU1 free | B GPU0 / GPU1 free | A peaks | B peaks |
+|---|---:|---:|---:|---:|
+| bench-batch `--streams 8` static (`DSX_ADAPT=0`) | 666 / 633 MiB | 814 / 469 MiB | 21348 / 21366 | 21200 / 21530 |
+| bench-batch `--streams 8` adaptive (`same` and `b8`) | 544 / 511 MiB | 498 / 153 MiB | 21470 / 21488 | 21516 / 21846 |
+| bench-batch `--streams 4` adaptive | 548 / 513 MiB | 502 / 155 MiB | 21468 / 21486 | 21514 / 21844 |
+| server `--parallel 8` (8 KV slots) | 544 / 511 MiB | 498 / 153 MiB | 21472 / 21488 | 21518 / 21846 |
+
+Combined `18D + 18E` on GPU1 leaves 153 MiB free (CUDA view) in adaptive `bench-batch` and the live server, inside
+the expected 150-180 MiB range and above the 120 MiB floor (GPUs 0/1 peaks 21,516 / 21,846 MiB of 22,528 by
+nvidia-smi). It is 103 MiB below the 256 MiB `LOW_FREE_MIB` informational threshold, so the server logs a WARN for
+GPU1; no OOM at `server --parallel 8` (8/8 HTTP 200), so the `DSX_WAVE18D_RAMP` default 32 is kept (not reduced to
+24 or 16).
+
+Prefill probe (`prefill_opt_probe`, `DSX_PREFILL_OPT=1`, 32/256/512/1024/4096 x 1 seq and 8 x 32 packed; on-leg
+means of two legs, ms; the test's `DSX_PREFILL_OPT` off and on columns; A -> B): 32 off 488.5 -> 498.0, on 458.0 ->
+469.5 (+11.5 ms, +2.5 %, noisy 32-token case); 256 off 1554.5 -> 1557.5, on 1032.5 -> 1041.0 (+0.8 %); 512 off
+2249.5 -> 2246.0, on 1319.0 -> 1320.5 (+0.1 %); 1024 off 2414.0 -> 2417.5, on 1744.5 -> 1749.0 (+0.3 %); 4096 off
+4063.0 -> 4021.5 (-1.0 %), on 3355.0 -> 3302.5 (-52.5 ms, -1.6 %; both B legs faster than both A legs); 8 x 32 packed
+off 1959.0 -> 1950.0, on 1291.0 -> 1291.5 (+0.04 %). The logits' nrms are identical between A and B in every case
+(4096 9.47e-2 both, 8 x 32 packed 3.45e-1 both).
+
+Live `dsx-server --parallel 8` (`DSX_PACKED_PREFILL=1`, 8 concurrent Rust prompts, `max_tokens=128`): 8/8 HTTP 200
+and coherent Rust `fn binary_search(...) -> Option<usize>` on every leg; burst tok/s 93.88 / 93.43 (93.66) against
+96.67 / 96.49 (96.58), +3.1 %; per-stream median 20.11 / 19.98 against 20.71 / 20.66 tok/s; TTFT median 1.398 /
+1.401 against 1.430 / 1.435 s (B ~30 ms higher); packed prefill 1013 / 1027 against 1034 / 1035 ms (one A4 stream
+cached at 372 ms; A/B spread 1-2 %).
+
+Final nsys A-B-B-A (B = 8 static same-routing, 48 steps, last 16 steady): window 34.52 / 34.55 against 33.15 /
+33.20 ms/step (mean 34.535 -> 33.175, -1.36 ms, -3.9 %); GPU0 busy 30.23 / 30.16 against 28.53 / 28.50, idle 4.28 /
+4.38 against 4.63 / 4.69 ms/step; GPU0 kernels 1570 -> 1456 a step; GPU1 busy 5.34 / 5.31 against 5.81 / 5.80
+ms/step (engram_kv moved to GPU1). Kernels (A -> B, ms/step): `gemv_q8_imma75` GPU0 2 launches 0.948 -> 1 launch
+0.468 (GPU1 1 launch 0.510); `hc_post` 0.531 -> `hc_post_grid` 0.135; `round_act_f16` 0.401 -> `round_act_f16_b512`
+0.175; `swiglu_act_f16` 0.169 -> `swiglu_act_f16_b512` 0.141; `q6k_act_f16_75` 0.313 -> `q6k_act_f16_75_b1024` 0.297
+(+ 1 old launch 0.002); `rope_pos` 0.221 -> `rope_pos_grid` 0.116; `gemv_q8r_sk1` 0.344 (56 launches) ->
+`gemv_q8r_sk1_batch` 0.199 (7); `topk_level` 0.269 (72) -> `topk_level_batch` 0.048 (9); `combine_post_rows` 1.800 ->
+1.801, tile 3.078 -> 3.081, merge 0.602 -> 0.602, `gate_w` 0.830 -> 0.796, `moe_gu` 1.982 -> 1.987, `moe_down`
+1.260 -> 1.263, `indexer_score_batch` 0.149 -> 0.149; GPU1 aux `moe_gu` 2.749 -> 2.781, aux `moe_down` 2.252 ->
+2.260; memcpy GPU0 0.625 -> 0.679, GPU1 0.667 -> 0.762 ms/step. The CPU-flag wait `sh_down` -> `combine_post_rows`
+rises 2.47 -> 2.75 ms/step summed (median 5.5 -> 5.7 us; p90 ~124 -> ~141 us), and `publish` -> `combine_post_rows`
+9.39 -> 9.65 ms/step: GPU0 now reaches `combine_post_rows` earlier after the Wave 18B launch cuts while the CPU
+work is unchanged, so the wait absorbs part of the GPU saving; the CPU stays off the critical path in this
+configuration and the step still ends 1.36 ms sooner. Full tables, logs and analysis are in `logs/m17-hw/RESULTS.md`
+and `logs/m17-hw/summary.md`.
+
 ### Zero-VRAM suffix speculation (`DSX_SERVER_SUFFIX_SPEC=1`)
 
 `core/src/suffix/` holds an online suffix automaton, tool-result "shadow" views and a drafter with a source ladder.
