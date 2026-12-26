@@ -65,6 +65,9 @@ name = "tflops-probe"
 path = "src/bin/tflops-probe.rs"
 required-features = ["cuda"]
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fitq2_cpu)'] }
+
 [features]
 default = []
 cuda = ["dep:cudarc"]

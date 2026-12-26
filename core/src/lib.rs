@@ -4,6 +4,9 @@
 
 pub mod draft;
 pub mod dspark;
+pub mod fitq2;
+#[allow(dead_code)]
+pub mod fitq2_vectors;
 pub mod formats;
 pub mod gguf;
 pub mod iqgrid;
