@@ -292,7 +292,7 @@ __device__ __forceinline__ uint32_t decode_quad_fine(const uint32_t* __restrict_
   uint32_t cw = decode_quad<CODE>(__ldg(w + idx), __ldg(w + nxt), off, K0v, K1v, qi);
   if (CODE < 8) return cw;
   constexpr int Wc = (CODE == 8) ? 16 : (CODE == 9) ? 12 : (CODE == 10) ? 16 : (CODE == 11) ? 20 : (CODE == 12) ? 16 : (CODE == 13) ? 12 : 16;
-  constexpr int SC = (CODE == 12) ? 4 : (CODE == 13) ? 3 : 1;
+  constexpr int SC = (CODE == 12) ? 4 : (CODE == 13 || CODE == 14) ? 3 : 1;  // fq6 sc=3 (was 1: every fq6 q byte wrong)
   constexpr int DELTA = (CODE == 8) ? 8 : (CODE == 9) ? 4 : (CODE == 10) ? 4 : (CODE == 11) ? 4 : (CODE == 12) ? 7 : (CODE == 13) ? 4 : 4;
   uint32_t fw = fine_word<CODE>(w + Wc, t);
   // Per-byte combine: q_byte = SC * c_byte + DELTA * f_byte.
@@ -305,6 +305,11 @@ __device__ __forceinline__ uint32_t decode_quad_fine(const uint32_t* __restrict_
   return r;
 }
 
+// Signed-s8 lowering for q > 127 (fq5/fq5p5/fq6): dp4a/mma need s8 inputs.
+// (q ^ 0x80) reinterpreted as int8 is exactly q - 128 for every q, so
+// sum_s8 = sum_q - 128 * sum(a8) = sum_q - 128 * centre_term[tok], and
+// the factored epilogue is exact with centre_eff = centre - 128:
+//   sum_q - centre*ct == sum_s8 - (centre - 128)*ct.
 // Signed-s8 lowering for q > 127 (fq5/fq5p5/fq6): dp4a/mma need s8 inputs.
 // (q ^ 0x80) reinterpreted as int8 is exactly q - 128 for every q, so
 // sum_s8 = sum_q - 128 * sum(a8) = sum_q - 128 * centre_term[tok], and
@@ -386,7 +391,13 @@ fitq2_m8_xnv_kernel(const uint32_t* __restrict__ streams, const float* __restric
         mma_m8n8k16(lo, b, a_lo, lo);
         mma_m8n8k16(hi, b, a_hi, hi);
         d[s][0] = lo[0]; d[s][1] = lo[1]; d[s][2] = hi[0]; d[s][3] = hi[1];
-        // advance one ktile: load next stage for tile s
+        // advance one ktile: load next stage for tile s. The +2 lookahead
+        // feeds nxt_buf (the kt+2 tile), while tile_base must advance by
+        // only +1: decode_quad_s8 reads fine words from tile_base[s] and
+        // must see the same ktile as the coarse words in cur[] / the
+        // activation word b. (A +2 advance here decoded kt+2 weights
+        // against kt+1 activations: pre-fix real-tensor parity failed for
+        // every V=4 code in fitq2_m8_xnv_kernel.)
         uint32_t p[4] = {cur[s][0], cur[s][1], cur[s][2], cur[s][3]};
         const int abs_kt = (kb << 3) + kt;
 if (abs_kt + 2 < j0 + per) {
@@ -402,7 +413,11 @@ if (abs_kt + 2 < j0 + per) {
         cur[s][2] = nxt_buf[s][2]; cur[s][3] = nxt_buf[s][3];
         nxt_buf[s][0] = p[0]; nxt_buf[s][1] = p[1];
         nxt_buf[s][2] = p[2]; nxt_buf[s][3] = p[3];
-        tile_base[s] = tile_base_next[s];
+        // tile_base advances by exactly one ktile: it is the base of the
+        // tile just loaded into cur[] (stride_j = one ktile). Assigning
+        // tile_base_next (kt+2) here decoded fine words from the wrong
+        // tile. See the advance comment above.
+        tile_base[s] = tile_base[s] + stride_j;
       }
     }
     double sc = (double)scales[(size_t)g * num_kb + kb];
@@ -494,13 +509,18 @@ fitq2_m1_x2_kernel(const uint32_t* __restrict__ streams, const float* __restrict
       for (int s = 0; s < 2; s++) {
         uint32_t p[4] = {cur[s][0], cur[s][1], cur[s][2], cur[s][3]};
         const int abs_kt = (kb << 3) + kt;
+        // The +2 lookahead feeds nxtb (the kt+2 tile). tb must advance by
+        // only +1 below: decode_quad_s8 reads fine words from tb[s] and
+        // must see the same ktile as cur[] / the activation word ap.
+        // (Assigning the kt+2 pointer to tb[s] here decoded kt+2 weights
+        // against kt+1 activations: pre-fix real-tensor parity failed for
+        // every V=4 code in fitq2_m1_x2_kernel.)
 if (abs_kt + 2 < j0 + per) {
           const uint32_t* wp = wtiles + (size_t)((abs_kt + 2) >> 3) * (8 * num_ntiles * W)
                                + (size_t)((abs_kt + 2) & 7) * num_ntiles * W + (size_t)(i + s) * W;
           p[0] = __ldg(wp + idx1); p[1] = __ldg(wp + nxt1);
           if (V == 4) { p[2] = __ldg(wp + idx2); p[3] = __ldg(wp + nxt2); }
-          tb_next[s] = wp;
-        } else { tb_next[s] = tb[s]; }
+        }
         // V=16/8 never have f_bits; V=4 (fine codes) use the s8 epilogue
         // with centre shifted by 128 in the kernel epilogue below.
         if (V == 16) {
@@ -525,7 +545,9 @@ if (abs_kt + 2 < j0 + per) {
         cur[s][0] = nxtb[s][0]; cur[s][1] = nxtb[s][1];
         cur[s][2] = nxtb[s][2]; cur[s][3] = nxtb[s][3];
         nxtb[s][0] = p[0]; nxtb[s][1] = p[1]; nxtb[s][2] = p[2]; nxtb[s][3] = p[3];
-        tb[s] = tb_next[s];
+        // tb advances by exactly one ktile (stride_j), to the tile just
+        // loaded into cur[]. See the advance comment above.
+        tb[s] = tb[s] + stride_j;
       }
       ap += 4;
     }
