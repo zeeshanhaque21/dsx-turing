@@ -633,6 +633,7 @@ dependencies = [
  "dsx-core",
  "flate2",
  "half",
+ "libc",
  "memmap2",
  "rayon",
  "reqwest",

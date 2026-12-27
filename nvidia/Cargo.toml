@@ -10,6 +10,7 @@ publish = false
 dsx-core = { path = "../core" }
 memmap2 = "0.9"
 half = "2"
+libc = "0.2"
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 rayon = "1"

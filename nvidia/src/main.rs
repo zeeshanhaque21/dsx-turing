@@ -37,6 +37,80 @@ enum Cmd {
         #[arg(long)]
         dump_logits: Option<PathBuf>,
     },
+    /// FITQ2 end-to-end (CPU-resident, kernel6 AVX2 experts + SSD Engram): greedy decode on a
+    /// Morrowmake/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw checkpoint dir.
+    GenFitq2 {
+        /// FITQ 2.0.1 checkpoint dir (fitq_manifest.json + safetensors shards)
+        #[arg(long)]
+        model: PathBuf,
+        /// tokenizer.json (used for the Engram compressed-vocab map)
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+        /// prompt token ids, comma separated, or @file
+        #[arg(long, default_value = "")]
+        ids: String,
+        /// prompt text (encoded with --tokenizer); overrides --ids
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(short, default_value_t = 32)]
+        n: usize,
+        /// rayon threads for dense matvecs
+        #[arg(long, default_value_t = 20)]
+        threads: usize,
+    },
+    /// FITQ2 dual-GPU (2x RTX 2080 Ti) end-to-end coherence + resident 16K prefill/decode bench for B=1,2,4,8.
+    #[cfg(feature = "cuda")]
+    #[command(name = "bench-fitq2-16k")]
+    BenchFitq216k {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+        /// path to 4096-token prompt ids fixture (comma/whitespace separated), tiled to prompt_len
+        #[arg(long)]
+        prompt_file: PathBuf,
+        /// target input prompt length (default 16384)
+        #[arg(long, default_value_t = 16384)]
+        prompt_len: usize,
+        /// comma-separated concurrency values (model stays loaded across all!)
+        #[arg(long, default_value = "1,2,4,8")]
+        batches: String,
+        /// decode tokens per request
+        #[arg(short, default_value_t = 32)]
+        n: usize,
+        /// prefill chunk size (<= 256)
+        #[arg(long, default_value_t = 256)]
+        chunk: usize,
+        /// rayon threads for CPU overflow experts & Engram SSD pread
+        #[arg(long, default_value_t = 20)]
+        threads: usize,
+        /// VRAM safety reserve per GPU in MiB (KV + cuBLAS workspace + headroom)
+        #[arg(long, default_value_t = 1800)]
+        vram_reserve_mb: usize,
+        /// run Gate 1 coherence check on "The capital of France is" first
+        #[arg(long, default_value_t = true)]
+        coherence: bool,
+    },
+    /// FITQ2 throughput: prefill lengths + B=1 / B=8 decode on a FITQ2 checkpoint.
+    BenchFitq2 {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+        /// prompt token ids, comma separated, or @file
+        #[arg(long, default_value = "")]
+        ids: String,
+        /// prompt text (encoded with --tokenizer); overrides --ids
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(short, default_value_t = 16)]
+        n: usize,
+        /// prefill lengths to time (token counts; first prompt padded/repeated)
+        #[arg(long, default_value = "128,512,1024")]
+        prefill: String,
+        #[arg(long, default_value_t = 20)]
+        threads: usize,
+    },
     /// DSpark acceptance on the CPU reference (HF checkpoint): greedy main decode, a 5-token draft after every
     /// token, scored against the tokens the main model actually produces next.
     Spec {
@@ -350,6 +424,19 @@ enum Cmd {
     },
 }
 
+fn parse_ids(s: &str) -> Result<Vec<u32>> {
+    let text = if let Some(p) = s.strip_prefix('@') {
+        std::fs::read_to_string(p)?
+    } else {
+        s.to_string()
+    };
+    Ok(text
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.parse::<u32>())
+        .collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
 fn top(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
     // partial selection, not a full sort of the 129K vocabulary
     let mut v: Vec<(u32, f32)> = logits.iter().enumerate().map(|(i, &x)| (i as u32, x)).collect();
@@ -540,6 +627,130 @@ fn main() -> Result<()> {
         eprintln!("loop adapter: {}", l.ident);
     }
     match cli.cmd {
+        #[cfg(feature = "cuda")]
+        Cmd::BenchFitq216k { model, tokenizer, prompt_file, prompt_len, batches, n, chunk, threads, vram_reserve_mb, coherence } => {
+            let tok = tokenizer.unwrap_or_else(|| model.join("tokenizer.json"));
+            let m = dsx::fitq2_cuda::Fitq2CudaModel::load(&model, &tok, threads, vram_reserve_mb)?;
+            println!("loaded: {}", m.vram_summary()?);
+            if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
+                for line in s.lines() {
+                    if line.starts_with("VmRSS:") || line.starts_with("VmHWM:") {
+                        println!("mem: {line}");
+                    }
+                }
+            }
+            if coherence {
+                let tk = tokenizers::Tokenizer::from_file(&tok).map_err(|e| anyhow::anyhow!("tokenizer.json: {e}"))?;
+                let enc = tk.encode("The capital of France is", true).map_err(|e| anyhow::anyhow!("encode: {e}"))?;
+                let pids = enc.get_ids().to_vec();
+                println!("=== GATE 1: COHERENCE (prompt: {:?} -> {:?}) ===", "The capital of France is", pids);
+                let (out, p_ms, s_ms) = dsx::fitq2_cuda::generate_cuda(&m, &pids, 16)?;
+                let text = tk.decode(&out, true).unwrap_or_default();
+                let d_ms: f64 = s_ms.iter().sum();
+                println!("gate1 prefill {} tok: {:.1} ms ({:.1} tok/s)", pids.len(), p_ms, pids.len() as f64 * 1000.0 / p_ms.max(1e-9));
+                println!("gate1 decode 16 tok: {:.1} ms ({:.2} ms/step, {:.2} tok/s)", d_ms, d_ms / s_ms.len().max(1) as f64, 16.0 * 1000.0 / d_ms.max(1e-9));
+                println!("gate1 ids: {out:?}");
+                println!("gate1 text: {text:?}");
+                println!("gate1 vram: {}", m.vram_summary()?);
+            }
+            // Load prompt fixture and tile to prompt_len
+            let raw = std::fs::read_to_string(&prompt_file)?;
+            let base: Vec<u32> = raw
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse::<u32>())
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            anyhow::ensure!(!base.is_empty(), "empty prompt_file {}", prompt_file.display());
+            let mut prompt = Vec::with_capacity(prompt_len);
+            while prompt.len() < prompt_len {
+                prompt.extend_from_slice(&base);
+            }
+            prompt.truncate(prompt_len);
+            println!("=== GATE 2: RESIDENT DUAL-GPU {} TOK BENCH (chunk={chunk}, decode={n}, batches={batches}) ===", prompt.len());
+            println!("B\tprefill_ms\tprefill_toks\tdecode_ms\tms_per_step\tdecode_toks\tgpu_hit_pct\tdense_ms\tattn_ms\texp_gpu_ms\texp_cpu_ms\tengram_ms\thc_ms");
+            for b in batches.split(',').filter_map(|s| s.trim().parse::<usize>().ok()) {
+                let (p_ms, d_ms, _outs, st) = dsx::fitq2_cuda::bench_concurrent(&m, &prompt, b, n, chunk)?;
+                let p_toks = (b * prompt.len()) as f64 * 1000.0 / p_ms.max(1e-9);
+                let d_toks = (b * n) as f64 * 1000.0 / d_ms.max(1e-9);
+                let ms_step = d_ms / n.max(1) as f64;
+                let tot_exp = st.gpu_expert_hits + st.cpu_expert_hits;
+                let gpu_pct = if tot_exp > 0 { 100.0 * st.gpu_expert_hits as f64 / tot_exp as f64 } else { 0.0 };
+                println!(
+                    "{b}\t{p_ms:.1}\t{p_toks:.1}\t{d_ms:.1}\t{ms_step:.2}\t{d_toks:.2}\t{gpu_pct:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}",
+                    st.dense_us as f64 / 1000.0,
+                    st.attn_us as f64 / 1000.0,
+                    st.expert_gpu_us as f64 / 1000.0,
+                    st.expert_cpu_us as f64 / 1000.0,
+                    st.engram_us as f64 / 1000.0,
+                    st.hc_us as f64 / 1000.0,
+                );
+                eprintln!("after B={b}: {} | engram_rows={}", m.vram_summary()?, st.engram_rows);
+            }
+        }
+        Cmd::GenFitq2 { model, tokenizer, ids, text, n, threads } => {
+            let tok = tokenizer.unwrap_or_else(|| model.join("tokenizer.json"));
+            let ids = match &text {
+                Some(t) => {
+                    let tk = tokenizers::Tokenizer::from_file(&tok).map_err(|e| anyhow::anyhow!("tokenizer.json: {e}"))?;
+                    let enc = tk.encode(t.as_str(), true).map_err(|e| anyhow::anyhow!("encode: {e}"))?;
+                    eprintln!("fitq2: prompt {:?} -> {:?}", t, enc.get_ids());
+                    enc.get_ids().to_vec()
+                }
+                None => parse_ids(&ids)?,
+            };
+            let t0 = Instant::now();
+            let m = dsx::fitq2_engine::Fitq2Model::load(&model, &tok, threads)?;
+            eprintln!("fitq2: loaded in {:.1} s", t0.elapsed().as_secs_f32());
+            let (out, prefill_ms, step_ms) = dsx::fitq2_engine::generate(&m, &ids, n)?;
+            println!("prefill {} tokens: {:.1} ms ({:.1} tok/s)", ids.len(), prefill_ms, ids.len() as f64 * 1000.0 / prefill_ms.max(1e-9));
+            println!("generated ids: {out:?}");
+            let dec_ms: f64 = step_ms.iter().sum();
+            println!("decode {n} tokens: {:.1} ms total, {:.2} ms/step, {:.2} tok/s", dec_ms, dec_ms / step_ms.len().max(1) as f64, n as f64 * 1000.0 / dec_ms.max(1e-9));
+            let s = m.stats.lock().unwrap();
+            println!("stats: expert_matvecs={} expert_cpu={:.1} ms engram_rows={} engram={:.1} ms steps={}", s.expert_matvecs, s.expert_cpu_us as f64 / 1000.0, s.engram_rows, s.engram_us as f64 / 1000.0, s.steps);
+            if let Ok(t) = tokenizers::Tokenizer::from_file(&tok) {
+                println!("text: {:?}", t.decode(&out, true).unwrap_or_default());
+            }
+        }
+        Cmd::BenchFitq2 { model, tokenizer, ids, text, n, prefill, threads } => {
+            let tok = tokenizer.unwrap_or_else(|| model.join("tokenizer.json"));
+            let base = match &text {
+                Some(t) => {
+                    let tk = tokenizers::Tokenizer::from_file(&tok).map_err(|e| anyhow::anyhow!("tokenizer.json: {e}"))?;
+                    let enc = tk.encode(t.as_str(), true).map_err(|e| anyhow::anyhow!("encode: {e}"))?;
+                    enc.get_ids().to_vec()
+                }
+                None => parse_ids(&ids)?,
+            };
+            let m = dsx::fitq2_engine::Fitq2Model::load(&model, &tok, threads)?;
+            for len in prefill.split(',').filter_map(|s| s.trim().parse::<usize>().ok()) {
+                let mut prompt = base.clone();
+                while prompt.len() < len {
+                    prompt.extend_from_slice(&base);
+                }
+                prompt.truncate(len);
+                let t0 = Instant::now();
+                let mut st = dsx::fitq2_engine::State::new(&m);
+                let mut logits = Vec::new();
+                for &tok_id in &prompt {
+                    logits = m.step(&mut st, tok_id)?;
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                println!("prefill {len}: {ms:.1} ms ({:.1} tok/s)", len as f64 * 1000.0 / ms.max(1e-9));
+                let _ = &mut logits;
+            }
+            // B=1 decode
+            let (out, prefill_ms, step_ms) = dsx::fitq2_engine::generate(&m, &base, n)?;
+            let dec_ms: f64 = step_ms.iter().sum();
+            println!("B=1: prefill {} tokens {:.1} ms; decode {n} {:.1} ms ({:.2} ms/step, {:.2} tok/s) ids={out:?}", base.len(), prefill_ms, dec_ms, dec_ms / step_ms.len().max(1) as f64, n as f64 * 1000.0 / dec_ms.max(1e-9));
+            // B=8 decode (8 independent streams, same prompt)
+            let prompts = vec![base.clone(); 8];
+            let (outs, bstep_ms) = dsx::fitq2_engine::generate_batch(&m, &prompts, n)?;
+            let bdec: f64 = bstep_ms.iter().sum();
+            println!("B=8: decode {n} steps {:.1} ms ({:.2} ms/step, {:.2} tok/s aggregate) all_same={}", bdec, bdec / bstep_ms.len().max(1) as f64, 8.0 * n as f64 * 1000.0 / bdec.max(1e-9), outs.iter().all(|o| *o == outs[0]));
+            let s = m.stats.lock().unwrap();
+            println!("stats: expert_matvecs={} expert_cpu={:.1} ms engram_rows={} engram={:.1} ms steps={}", s.expert_matvecs, s.expert_cpu_us as f64 / 1000.0, s.engram_rows, s.engram_us as f64 / 1000.0, s.steps);
+        }
         Cmd::Ref { model, engram, ids, n, dump_logits } => {
             let t0 = Instant::now();
             let m = load(&model, engram.as_deref())?;

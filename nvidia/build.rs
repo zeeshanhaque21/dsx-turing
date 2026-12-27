@@ -6,6 +6,9 @@ fn main() {
     println!("cargo:rerun-if-changed=src/cpu/fitq2_core.h");
     println!("cargo:rerun-if-changed=src/cpu/fitq2_k5.c");
     println!("cargo:rerun-if-changed=src/cpu/fitq2_k5.h");
+    println!("cargo:rerun-if-changed=src/cpu/kernel6.c");
+    println!("cargo:rerun-if-changed=src/cpu/kernel6.h");
+    println!("cargo:rerun-if-changed=src/cpu/extractors.inc");
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_ARCHS");
@@ -156,21 +159,46 @@ fn build_fitq2_cpu() {
     .arg(out.join("fitq2_k5.o"));
     let st = cmd.status().expect("cc is required for the FITQ 2.0.1 CPU kernels");
     assert!(st.success(), "fitq2_k5.c compilation failed");
+    // Phase-5 kernel6 (all 10 expert codes incl. fq3/fq3p5/fq2p5). Renaming
+    // its repack/decode/quantize symbols keeps them disjoint from fitq2_k5.c;
+    // matvec_k6_range is unique. It shares fitq2_core.c (fq2_by_name etc.).
+    let mut cmd = Command::new(&cc);
+    cmd.args([
+        "-O3",
+        "-mavx2",
+        "-std=c99",
+        "-Wall",
+        "-Wextra",
+        "-I",
+        "src/cpu",
+        "-Drepack_tiles=fitq2_k6_repack_tiles",
+        "-Ddecode_tile_repacked=fitq2_k6_decode_tile_repacked",
+        "-Dquantize_a7_block128_sums=fitq2_k6_quantize_a7_block128_sums",
+        "-c",
+        "src/cpu/kernel6.c",
+        "-o",
+    ])
+    .arg(out.join("fitq2_k6.o"));
+    let st = cmd.status().expect("cc is required for the FITQ 2.0.1 CPU kernels");
+    assert!(st.success(), "kernel6.c compilation failed");
     println!("cargo:rustc-link-search=native={}", out.display());
-    // Link both objects via a static archive built with `ar` when available,
+    // Link all objects via a static archive built with `ar` when available,
     // falling back to direct object emission through cargo:rustc-link-arg.
     let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());
     let archive = out.join("libfitq2_k5.a");
     let mut cmd = Command::new(&ar);
-    cmd.args(["rcs"]).arg(&archive).arg(out.join("fitq2_core.o")).arg(out.join("fitq2_k5.o"));
+    cmd.args(["rcs"]).arg(&archive).arg(out.join("fitq2_core.o")).arg(out.join("fitq2_k5.o")).arg(out.join("fitq2_k6.o"));
     if cmd.status().is_ok_and(|s| s.success()) {
         println!("cargo:rustc-link-lib=static=fitq2_k5");
         println!("cargo:rustc-cfg=fitq2_cpu");
+        println!("cargo:rustc-cfg=fitq2_k6");
         return;
     }
     // No ar: emit link args for the objects directly.
     println!("cargo:rustc-link-arg={}", out.join("fitq2_core.o").display());
     println!("cargo:rustc-link-arg={}", out.join("fitq2_k5.o").display());
+    println!("cargo:rustc-link-arg={}", out.join("fitq2_k6.o").display());
     println!("cargo:warning=fitq2 CPU kernels linked as objects (no ar)");
     println!("cargo:rustc-cfg=fitq2_cpu");
+    println!("cargo:rustc-cfg=fitq2_k6");
 }

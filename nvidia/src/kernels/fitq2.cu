@@ -841,3 +841,569 @@ template __global__ void fitq2_m4_kernel<11, 4>(const uint32_t*, const float*, c
 template __global__ void fitq2_m4_kernel<12, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
 template __global__ void fitq2_m4_kernel<13, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
 template __global__ void fitq2_m4_kernel<14, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+
+// ---------------------------------------------------------------------------
+// Utility kernels for the dual-GPU FITQ2 engine (all extern "C", plain names)
+// ---------------------------------------------------------------------------
+#include <cuda_fp16.h>
+
+__device__ __forceinline__ float fq2_round_bf16_d(float x) {
+  uint32_t b = __float_as_uint(x);
+  if ((b & 0x7f800000u) == 0x7f800000u) return x;
+  uint32_t lsb = (b >> 16) & 1u;
+  b += 0x7fffu + lsb;
+  return __uint_as_float(b & 0xffff0000u);
+}
+
+__device__ __forceinline__ float fq2_rne_d(float v, float step) {
+  float q = v / step;
+  float r = rintf(q);  // round-to-nearest-even
+  return r * step;
+}
+
+__device__ __forceinline__ float fq2_e4m3_d(float v) {
+  if (v == 0.0f) return 0.0f;
+  if (!isfinite(v)) return isnan(v) ? v : copysignf(448.0f, v);
+  float a = fabsf(v);
+  float q;
+  if (a < 0.015625f) {  // 2^-6
+    q = fq2_rne_d(a, 0.001953125f);  // 2^-9
+  } else {
+    int e = (int)floorf(log2f(a));
+    q = fq2_rne_d(a, ldexpf(1.0f, e - 3));
+  }
+  return copysignf(fminf(q, 448.0f), v);
+}
+
+__device__ __forceinline__ float fq2_pow2_ceil_d(float x) {
+  uint32_t b = __float_as_uint(x);
+  int e = (int)((b >> 23) & 0xFFu) - 127 + ((b & 0x7FFFFFu) ? 1 : 0);
+  return __uint_as_float(((uint32_t)(e + 127)) << 23);
+}
+
+__device__ __forceinline__ float fq2_e2m1_d(float v) {
+  const float tbl[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  float a = fminf(fabsf(v), 6.0f);
+  int best = 0;
+  float db = fabsf(a - tbl[0]);
+  #pragma unroll
+  for (int i = 1; i < 8; i++) {
+    float d = fabsf(a - tbl[i]);
+    if (d < db || (d == db && (i & 1) == 0 && (best & 1) == 1)) {
+      best = i;
+      db = d;
+    }
+  }
+  return copysignf(tbl[best], v);
+}
+
+extern "C" __global__ void fitq2_f32_to_f16(const float* __restrict__ x, __half* __restrict__ y, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) y[i] = __float2half_rn(x[i]);
+}
+
+extern "C" __global__ void fitq2_f16_to_f32(const __half* __restrict__ x, float* __restrict__ y, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) y[i] = __half2float(x[i]);
+}
+
+extern "C" __global__ void fitq2_round_bf16(float* __restrict__ x, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) x[i] = fq2_round_bf16_d(x[i]);
+}
+
+extern "C" __global__ void fitq2_add_rows(float* __restrict__ dst, const float* __restrict__ src, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] += src[i];
+}
+
+extern "C" __global__ void fitq2_rmsnorm_rows(const float* __restrict__ x, const float* __restrict__ w,
+                                              float* __restrict__ out, int rows, int d, float eps, int bf16_round) {
+  int r = blockIdx.x;
+  if (r >= rows) return;
+  const float* xr = x + (size_t)r * d;
+  float* yr = out + (size_t)r * d;
+  float s = 0.0f;
+  for (int i = threadIdx.x; i < d; i += blockDim.x) {
+    float v = xr[i];
+    s += v * v;
+  }
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  __shared__ float sm[8];
+  int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  if (lane == 0) sm[warp] = s;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float tot = 0.0f;
+    int nw = blockDim.x >> 5;
+    for (int i = 0; i < nw; i++) tot += sm[i];
+    sm[0] = rsqrtf(tot / (float)d + eps);
+  }
+  __syncthreads();
+  float inv = sm[0];
+  for (int i = threadIdx.x; i < d; i += blockDim.x) {
+    float v = xr[i] * inv * w[i];
+    yr[i] = bf16_round ? fq2_round_bf16_d(v) : v;
+  }
+}
+
+extern "C" __global__ void fitq2_rope_batch(float* __restrict__ x, const float* __restrict__ freqs,
+                                            int rows, int heads, int hd, int rd, int pos0, int inverse) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int pairs = rd >> 1;
+  int tot = rows * heads * pairs;
+  if (idx >= tot) return;
+  int p = idx % pairs;
+  int tmp = idx / pairs;
+  int h = tmp % heads;
+  int r = tmp / heads;
+  float ang = (float)(pos0 + r) * freqs[p];
+  float s, c;
+  sincosf(ang, &s, &c);
+  if (inverse) s = -s;
+  float* xp = x + ((size_t)r * heads + h) * hd + (hd - rd) + 2 * p;
+  float a = xp[0], b = xp[1];
+  xp[0] = a * c - b * s;
+  xp[1] = a * s + b * c;
+}
+
+extern "C" __global__ void fitq2_fake_fp8_rows(float* __restrict__ x, int total_elems) {
+  int blk = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  int lane = threadIdx.x & 31;
+  int base = blk * 32;
+  if (base >= total_elems) return;
+  float v = x[base + lane];
+  float amax = fabsf(v);
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+  amax = fmaxf(amax, 1e-4f);
+  float s = fq2_pow2_ceil_d(amax / 448.0f);
+  float q = fminf(fmaxf(v / s, -448.0f), 448.0f);
+  x[base + lane] = fq2_e4m3_d(q) * s;
+}
+
+extern "C" __global__ void fitq2_fake_fp4_rows(float* __restrict__ x, int total_elems, int block, int e4m3_scale) {
+  int blk = blockIdx.x;
+  int base = blk * block;
+  if (base >= total_elems) return;
+  int lane = threadIdx.x;
+  if (lane >= block) return;
+  float v = x[base + lane];
+  float amax = fabsf(v);
+  if (block == 32) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+  } else {
+    #pragma unroll
+    for (int o = 8; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+  }
+  float s = e4m3_scale
+      ? fq2_e4m3_d(fmaxf(amax, 6.0f * ldexpf(1.0f, -9)) / 6.0f)
+      : fq2_pow2_ceil_d(fmaxf(amax, 6.0f * ldexpf(1.0f, -126)) / 6.0f);
+  float q = fminf(fmaxf(v / s, -6.0f), 6.0f);
+  x[base + lane] = fq2_e2m1_d(q) * s;
+}
+
+// Block-128 Walsh-Hadamard + sign multiply + zero-padding tail (pad_cols >= cols)
+// sign_first == 1: y = H(s * x)  (input rotation U = H diag(s_in))
+// sign_first == 0: y = s * H(x)  (output unrotation V^T = diag(s_out) H)
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_had128_sign_pad(const float* __restrict__ x, const float* __restrict__ signs,
+                      float* __restrict__ y, int rows, int cols, int pad_cols, int sign_first) {
+  int nb_in = cols >> 7;
+  int nb_out = pad_cols >> 7;
+  int r = blockIdx.x / nb_out;
+  int b = blockIdx.x - r * nb_out;
+  if (r >= rows) return;
+  int t = threadIdx.x;
+  if (b >= nb_in) {
+    y[(size_t)r * pad_cols + (size_t)b * 128 + t] = 0.0f;
+    return;
+  }
+  __shared__ float sh[128];
+  int off = b * 128 + t;
+  float v = x[(size_t)r * cols + off];
+  sh[t] = sign_first ? (v * signs[off]) : v;
+  __syncthreads();
+  #pragma unroll
+  for (int h = 1; h < 128; h <<= 1) {
+    int j = (t & (h - 1)) | ((t & ~(h - 1)) << 1);
+    if (j < 128) {
+      float a = sh[j], c = sh[j + h];
+      sh[j] = a + c;
+      sh[j + h] = a - c;
+    }
+    __syncthreads();
+  }
+  const float inv = 0.08838834764831845f;  // 1 / sqrt(128)
+  float outv = sh[t] * inv;
+  y[(size_t)r * pad_cols + off] = sign_first ? outv : (outv * signs[off]);
+}
+
+// Gather rows x[tok_idx[m], :] into out[m, :] (for routed expert inputs), zero for m >= n_valid
+extern "C" __global__ void fitq2_gather_rows(const float* __restrict__ x, const int* __restrict__ idx,
+                                             float* __restrict__ out, int n_valid, int n_pad, int d) {
+  int m = blockIdx.y;
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (m >= n_pad || i >= d) return;
+  if (m < n_valid) {
+    out[(size_t)m * d + i] = x[(size_t)idx[m] * d + i];
+  } else {
+    out[(size_t)m * d + i] = 0.0f;
+  }
+}
+
+// Fused SwiGLU on unsplit gate_up output [rows, 2*inter] -> [rows, inter]
+// gate is [0..inter], up is [inter..2*inter], optional per-row weight wts[r]
+extern "C" __global__ void fitq2_swiglu_gate_up(const float* __restrict__ gu, const float* __restrict__ wts,
+                                                float* __restrict__ out, int rows, int inter, float lim) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= rows * inter) return;
+  int r = idx / inter;
+  int j = idx - r * inter;
+  float g = fminf(gu[(size_t)r * (2 * inter) + j], lim);
+  float u = fminf(fmaxf(gu[(size_t)r * (2 * inter) + inter + j], -lim), lim);
+  float wt = (wts != nullptr) ? wts[r] : 1.0f;
+  float silu_g = g / (1.0f + expf(-g));
+  out[(size_t)r * inter + j] = fq2_round_bf16_d(silu_g * u * wt);
+}
+
+// Fused SwiGLU for separate gate/up buffers (shared expert)
+extern "C" __global__ void fitq2_swiglu_sep(const float* __restrict__ g, const float* __restrict__ u,
+                                            float* __restrict__ out, int n, float lim) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  float gv = fminf(g[i], lim);
+  float uv = fminf(fmaxf(u[i], -lim), lim);
+  float silu_g = gv / (1.0f + expf(-gv));
+  out[i] = fq2_round_bf16_d(silu_g * uv);
+}
+
+// Scatter-add src[m, d] into dst[idx[m], d] for m in 0..n_valid
+extern "C" __global__ void fitq2_scatter_add_rows(const float* __restrict__ src, const int* __restrict__ idx,
+                                                  float* __restrict__ dst, int n_valid, int d) {
+  int m = blockIdx.y;
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (m >= n_valid || i >= d) return;
+  atomicAdd(&dst[(size_t)idx[m] * d + i], src[(size_t)m * d + i]);
+}
+
+// Exact sparse attention batch:
+// q[M, nh, hd] against window_kv[win_len, hd] + comp_cache[comp_len, hd] selected by topk[M, max_k]
+// (window rows are included if their absolute index <= pos0 + m and >= pos0 + m + 1 - window_size).
+// One block of 128 threads per (m, h).
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_attn_batch_f32(const float* __restrict__ q,
+                     const float* __restrict__ win_kv, int win_cap,
+                     const float* __restrict__ comp_kv, int comp_cap,
+                     const int* __restrict__ topk, int max_k,
+                     const float* __restrict__ sinks,
+                     float* __restrict__ out,
+                     int M, int nh, int hd, int pos0, int win_size, float scale) {
+  int bh = blockIdx.x;
+  int m = bh / nh;
+  int h = bh - m * nh;
+  if (m >= M) return;
+  const int tid = threadIdx.x;
+  const int t = pos0 + m;
+  const float* qh = q + ((size_t)m * nh + h) * hd;
+  float* oh = out + ((size_t)m * nh + h) * hd;
+  // Each thread handles 4 elements of head_dim (512 / 128 = 4)
+  float qv[4], acc[4];
+  #pragma unroll
+  for (int e = 0; e < 4; e++) {
+    qv[e] = qh[tid + e * 128];
+    acc[e] = 0.0f;
+  }
+  float mx = sinks[h];
+  float den = 1.0f;
+  __shared__ float sm[4];
+  __shared__ float sh_sc;
+  // Window tokens: oldest .. current
+  int w_start = (t + 1 > win_size) ? (t + 1 - win_size) : 0;
+  for (int pos = w_start; pos <= t; pos++) {
+    const float* kv = win_kv + (size_t)(pos % win_cap) * hd;
+    float dot = 0.0f;
+    #pragma unroll
+    for (int e = 0; e < 4; e++) dot += qv[e] * kv[tid + e * 128];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+    if ((tid & 31) == 0) sm[tid >> 5] = dot;
+    __syncthreads();
+    if (tid == 0) sh_sc = (sm[0] + sm[1] + sm[2] + sm[3]) * scale;
+    __syncthreads();
+    float sc = sh_sc;
+    float nmx = fmaxf(mx, sc);
+    float alpha = expf(mx - nmx);
+    float p = expf(sc - nmx);
+    den = den * alpha + p;
+    #pragma unroll
+    for (int e = 0; e < 4; e++) acc[e] = acc[e] * alpha + p * kv[tid + e * 128];
+    mx = nmx;
+  }
+  // Compressed top-k rows (if any)
+  if (max_k > 0 && comp_kv != nullptr && topk != nullptr) {
+    const int* tk = topk + (size_t)m * max_k;
+    for (int ki = 0; ki < max_k; ki++) {
+      int ci = tk[ki];
+      if (ci < 0 || ci >= comp_cap) continue;
+      const float* kv = comp_kv + (size_t)ci * hd;
+      float dot = 0.0f;
+      #pragma unroll
+      for (int e = 0; e < 4; e++) dot += qv[e] * kv[tid + e * 128];
+      #pragma unroll
+      for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+      if ((tid & 31) == 0) sm[tid >> 5] = dot;
+      __syncthreads();
+      if (tid == 0) sh_sc = (sm[0] + sm[1] + sm[2] + sm[3]) * scale;
+      __syncthreads();
+      float sc = sh_sc;
+      float nmx = fmaxf(mx, sc);
+      float alpha = expf(mx - nmx);
+      float p = expf(sc - nmx);
+      den = den * alpha + p;
+      #pragma unroll
+      for (int e = 0; e < 4; e++) acc[e] = acc[e] * alpha + p * kv[tid + e * 128];
+      mx = nmx;
+    }
+  }
+  float inv = 1.0f / den;
+  #pragma unroll
+  for (int e = 0; e < 4; e++) oh[tid + e * 128] = fq2_round_bf16_d(acc[e] * inv);
+}
+
+// GPU indexer scoring: score[m, s] = sum_h max(0, q[m,h] . k[s]) * round_bf16(wts[m,h] * wscale)
+// Grid: (ceil(end/32), M), Block: 32 (one thread per key s)
+extern "C" __global__ void fitq2_indexer_score_f32(const float* __restrict__ q,
+                                                   const float* __restrict__ k_cache,
+                                                   const float* __restrict__ wts,
+                                                   float* __restrict__ scores,
+                                                   int M, int end, int nh, int id, float wscale) {
+  int s = blockIdx.x * blockDim.x + threadIdx.x;
+  int m = blockIdx.y;
+  if (m >= M || s >= end) return;
+  const float* ks = k_cache + (size_t)s * id;
+  float tot = 0.0f;
+  for (int h = 0; h < nh; h++) {
+    const float* qh = q + ((size_t)m * nh + h) * id;
+    float d = 0.0f;
+    for (int i = 0; i < id; i++) d += qh[i] * ks[i];
+    if (d > 0.0f) {
+      tot += d * fq2_round_bf16_d(wts[(size_t)m * nh + h] * wscale);
+    }
+  }
+  scores[(size_t)m * end + s] = tot;
+}
+
+// Per-group wo_a matvec/GEMM helper is just gemm_f16 in a loop over o_groups=8.
+// Engram gating: h[m, k, d] = round_bf16(h[m, k, d] + gate * value[m, d])
+extern "C" __global__ void __launch_bounds__(256)
+fitq2_engram_gate_f32(float* __restrict__ h, const float* __restrict__ kv,
+                      const float* __restrict__ qk, int M, int hc, int d, float eps) {
+  int mk = blockIdx.x;
+  int m = mk / hc;
+  int k = mk - m * hc;
+  if (m >= M) return;
+  float* hm = h + ((size_t)m * hc + k) * d;
+  const float* km = kv + (size_t)m * ((hc + 1) * d) + (size_t)k * d;
+  const float* vm = kv + (size_t)m * ((hc + 1) * d) + (size_t)(hc * d);
+  const float* wqk = qk + (size_t)k * d;
+  float sh_sum = 0.0f, sk_sum = 0.0f, dot = 0.0f;
+  for (int i = threadIdx.x; i < d; i += blockDim.x) {
+    float hv = hm[i], kvv = km[i];
+    sh_sum += hv * hv;
+    sk_sum += kvv * kvv;
+    dot += hv * wqk[i] * kvv;
+  }
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    sh_sum += __shfl_xor_sync(0xffffffffu, sh_sum, o);
+    sk_sum += __shfl_xor_sync(0xffffffffu, sk_sum, o);
+    dot += __shfl_xor_sync(0xffffffffu, dot, o);
+  }
+  __shared__ float s_h[8], s_k[8], s_d[8];
+  int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  if (lane == 0) { s_h[warp] = sh_sum; s_k[warp] = sk_sum; s_d[warp] = dot; }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float th = 0.0f, tk = 0.0f, td = 0.0f;
+    for (int w = 0; w < 8; w++) { th += s_h[w]; tk += s_k[w]; td += s_d[w]; }
+    float rh = rsqrtf(th / (float)d + eps);
+    float rk = rsqrtf(tk / (float)d + eps);
+    float dt = td * rh * rk * rsqrtf((float)d);
+    float mag = sqrtf(fmaxf(fabsf(dt), 1e-6f));
+    float sgn = copysignf(mag, dt);
+    s_d[0] = 1.0f / (1.0f + expf(-sgn));
+  }
+  __syncthreads();
+  float g = s_d[0];
+  for (int i = threadIdx.x; i < d; i += blockDim.x) {
+    hm[i] = fq2_round_bf16_d(hm[i] + g * vm[i]);
+  }
+}
+
+// Extract compacted row slices: dst[m, :] = src[m, 0..d] (for unpadding? not needed)
+// Compress ratio mean-score pooling is trivial for ratio=2; done in one kernel:
+extern "C" __global__ void fitq2_comp_pool_f32(const float* __restrict__ kv0, const float* __restrict__ kv1,
+                                               const float* __restrict__ sc0, const float* __restrict__ sc1,
+                                               float* __restrict__ out, int hd) {
+  int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= hd) return;
+  float s0 = sc0[j], s1 = sc1[j];
+  float mx = fmaxf(s0, s1);
+  float e0 = expf(s0 - mx), e1 = expf(s1 - mx);
+  float v = (kv0[j] * e0 + kv1[j] * e1) / (e0 + e1);
+  out[j] = fq2_round_bf16_d(v);
+}
+
+// Vectorized pack helper for gate_up + down quantized streams upload
+extern "C" __global__ void fitq2_zero_f32(float* __restrict__ x, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) x[i] = 0.0f;
+}
+
+extern "C" __global__ void fitq2_zero_f64(double* __restrict__ x, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) x[i] = 0.0;
+}
+
+// Extract o[m, group_off .. group_off + group_d] (f32) -> dst[m, 0 .. group_d] (f16)
+// Eliminates 8x PCIe dtoh/htod round-trips per layer for grouped wo_a.
+extern "C" __global__ void fitq2_extract_group_f16(const float* __restrict__ src, __half* __restrict__ dst,
+                                                   int M, int full_d, int group_off, int group_d) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int tot = M * group_d;
+  if (idx >= tot) return;
+  int r = idx / group_d;
+  int j = idx - r * group_d;
+  dst[idx] = __float2half_rn(src[(size_t)r * full_d + group_off + j]);
+}
+
+// Insert src[m, 0 .. group_d] (f32) -> dst[m, group_off .. group_off + group_d] (f32)
+extern "C" __global__ void fitq2_insert_group_f32(const float* __restrict__ src, float* __restrict__ dst,
+                                                  int M, int full_d, int group_off, int group_d) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int tot = M * group_d;
+  if (idx >= tot) return;
+  int r = idx / group_d;
+  int j = idx - r * group_d;
+  dst[(size_t)r * full_d + group_off + j] = src[idx];
+}
+
+// Byte-swap helper for kernel6 big-endian repacked tiles streamed straight from CPU RAM
+__device__ __forceinline__ uint32_t fq2_bswap(uint32_t x, int be_swap) {
+  return be_swap ? __byte_perm(x, 0u, 0x0123u) : x;
+}
+
+// Fast single-pass GPU dequant of any of the 15 FITQ2 codes straight into FP16 [N, K].
+// Used by cuBLAS gemm_f16 Tensor Cores for BOTH GPU-resident experts (M>=2) AND
+// PCIe-streamed CPU-RAM overflow experts during prefill (be_swap=1).
+// Grid: (N/16, K/16, 1), Block: 32 (one warp per 16x16 tile).
+template <int CODE>
+__global__ void fitq2_dequant_to_f16_kernel(const uint32_t* __restrict__ streams,
+                                            const float* __restrict__ s_row,
+                                            __half* __restrict__ out,
+                                            float unit, float centre,
+                                            int N, int K, int be_swap) {
+  constexpr int W = (CODE == 0) ? 4 : (CODE == 1) ? 6 : (CODE == 2) ? 8 : (CODE == 3) ? 10
+                  : (CODE == 4) ? 12 : (CODE == 5) ? 14 : (CODE == 6) ? 16 : (CODE == 7) ? 20
+                  : (CODE == 8) ? 24 : (CODE == 9) ? 28 : (CODE == 10) ? 32 : (CODE == 11) ? 36
+                  : (CODE == 12) ? 40 : (CODE == 13) ? 44 : 48;
+  constexpr int V = (CODE == 0 || CODE == 1) ? 16 : (CODE == 2 || CODE == 3 || CODE == 4) ? 8 : 4;
+  const int nt = blockIdx.x;
+  const int kt = blockIdx.y;
+  const int num_nt = N >> 4;
+  const int lane = threadIdx.x;
+  __shared__ uint32_t tw[W];
+  const uint32_t* src = streams + ((size_t)kt * num_nt + nt) * W;
+  if (lane < W) tw[lane] = fq2_bswap(__ldg(src + lane), be_swap);
+  if (W > 32 && lane + 32 < W) tw[lane + 32] = fq2_bswap(__ldg(src + lane + 32), be_swap);
+  __syncwarp();
+
+  const int row0 = nt * 16;
+  const int col0 = kt * 16;
+  int idx1, nxt1, off1, idx2, nxt2, off2;
+  uint32_t K0v1, K1v1, K0v2, K1v2;
+
+  if (V == 16) {
+    int t = lane >> 1;
+    step_params<CODE>(t, idx1, nxt1, off1, K0v1, K1v1);
+    uint32_t cw[4];
+    decode_step4_words<CODE>(tw[idx1], tw[nxt1], off1, K0v1, K1v1, cw);
+    int half = lane & 1;
+    float sr = __ldg(s_row + row0 + t) * unit;
+    __half* dst = out + (size_t)(row0 + t) * K + col0 + 8 * half;
+    #pragma unroll
+    for (int p = 0; p < 2; p++)
+      #pragma unroll
+      for (int e2 = 0; e2 < 4; e2++) {
+        uint8_t q = (uint8_t)((cw[2 * half + p] >> (8 * e2)) & 0xFFu);
+        dst[4 * p + e2] = __float2half_rn(((float)q - centre) * sr);
+      }
+  } else if (V == 8) {
+    step_params<CODE>(lane, idx1, nxt1, off1, K0v1, K1v1);
+    uint32_t cw[4];
+    decode_step_words<CODE>(tw[idx1], tw[nxt1], off1, K0v1, K1v1, cw);
+    int r = lane >> 1;
+    int c0 = (lane & 1) * 8;
+    float sr = __ldg(s_row + row0 + r) * unit;
+    __half* dst = out + (size_t)(row0 + r) * K + col0 + c0;
+    #pragma unroll
+    for (int p = 0; p < 2; p++)
+      #pragma unroll
+      for (int e2 = 0; e2 < 4; e2++) {
+        uint8_t q = (uint8_t)((cw[p] >> (8 * e2)) & 0xFFu);
+        dst[4 * p + e2] = __float2half_rn(((float)q - centre) * sr);
+      }
+  } else {
+    step_params<CODE>(lane, idx1, nxt1, off1, K0v1, K1v1);
+    step_params<CODE>(lane + 32, idx2, nxt2, off2, K0v2, K1v2);
+    auto dec_smem = [&](int idx, int nxt, int off, uint32_t k0, uint32_t k1, int t) -> uint32_t {
+      uint32_t cw = decode_quad<CODE>(tw[idx], tw[nxt], off, k0, k1, 0);
+      if (CODE < 8) return cw;
+      constexpr int Wc = (CODE == 8) ? 16 : (CODE == 9) ? 12 : (CODE == 10) ? 16 : (CODE == 11) ? 20 : (CODE == 12) ? 16 : (CODE == 13) ? 12 : 16;
+      constexpr int SC = (CODE == 12) ? 4 : (CODE == 13 || CODE == 14) ? 3 : 1;
+      constexpr int DELTA = (CODE == 8) ? 8 : (CODE == 9) ? 4 : (CODE == 10) ? 4 : (CODE == 11) ? 4 : (CODE == 12) ? 7 : (CODE == 13) ? 4 : 4;
+      uint32_t fw = fine_word<CODE>(tw + Wc, t);
+      uint32_t r = 0;
+      #pragma unroll
+      for (int e = 0; e < 4; e++) {
+        uint32_t qv = SC * ((cw >> (8 * e)) & 0xFFu) + DELTA * ((fw >> (8 * e)) & 0xFFu);
+        r |= qv << (8 * e);
+      }
+      return r;
+    };
+    uint32_t c1 = dec_smem(idx1, nxt1, off1, K0v1, K1v1, lane);
+    uint32_t c2 = dec_smem(idx2, nxt2, off2, K0v2, K1v2, lane + 32);
+    int r1 = lane >> 2, c1_0 = (lane & 3) * 4;
+    int r2 = (lane + 32) >> 2, c2_0 = ((lane + 32) & 3) * 4;
+    float sr1 = __ldg(s_row + row0 + r1) * unit;
+    float sr2 = __ldg(s_row + row0 + r2) * unit;
+    __half* dst1 = out + (size_t)(row0 + r1) * K + col0 + c1_0;
+    __half* dst2 = out + (size_t)(row0 + r2) * K + col0 + c2_0;
+    #pragma unroll
+    for (int e2 = 0; e2 < 4; e2++) {
+      uint8_t q1 = (uint8_t)((c1 >> (8 * e2)) & 0xFFu);
+      uint8_t q2 = (uint8_t)((c2 >> (8 * e2)) & 0xFFu);
+      dst1[e2] = __float2half_rn(((float)q1 - centre) * sr1);
+      dst2[e2] = __float2half_rn(((float)q2 - centre) * sr2);
+    }
+  }
+}
+
+template __global__ void fitq2_dequant_to_f16_kernel<0>(const uint32_t*, const float*, __half*, float, float, int, int, int);
+template __global__ void fitq2_dequant_to_f16_kernel<1>(const uint32_t*, const float*, __half*, float, float, int, int, int);
+template __global__ void fitq2_dequant_to_f16_kernel<2>(const uint32_t*, const float*, __half*, float, float, int, int, int);
+template __global__ void fitq2_dequant_to_f16_kernel<3>(const uint32_t*, const float*, __half*, float, float, int, int, int);
+template __global__ void fitq2_dequant_to_f16_kernel<4>(const uint32_t*, const float*, __half*, float, float, int, int, int);
+template __global__ void fitq2_dequant_to_f16_kernel<5>(const uint32_t*, const float*, __half*, float, float, int, int, int);
+template __global__ void fitq2_dequant_to_f16_kernel<6>(const uint32_t*, const float*, __half*, float, float, int, int, int);
+template __global__ void fitq2_dequant_to_f16_kernel<7>(const uint32_t*, const float*, __half*, float, float, int, int, int);
+template __global__ void fitq2_dequant_to_f16_kernel<8>(const uint32_t*, const float*, __half*, float, float, int, int, int);
+template __global__ void fitq2_dequant_to_f16_kernel<9>(const uint32_t*, const float*, __half*, float, float, int, int, int);
+template __global__ void fitq2_dequant_to_f16_kernel<10>(const uint32_t*, const float*, __half*, float, float, int, int, int);
+template __global__ void fitq2_dequant_to_f16_kernel<11>(const uint32_t*, const float*, __half*, float, float, int, int, int);
+template __global__ void fitq2_dequant_to_f16_kernel<12>(const uint32_t*, const float*, __half*, float, float, int, int, int);
+template __global__ void fitq2_dequant_to_f16_kernel<13>(const uint32_t*, const float*, __half*, float, float, int, int, int);
+template __global__ void fitq2_dequant_to_f16_kernel<14>(const uint32_t*, const float*, __half*, float, float, int, int, int);

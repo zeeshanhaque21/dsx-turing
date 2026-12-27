@@ -1,4 +1,5 @@
 pub mod fitq2_k5;
+pub mod fitq2_k6;
 pub mod iq1s_shadow;
 pub mod moe;
 pub mod pool;
