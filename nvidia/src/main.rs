@@ -90,6 +90,9 @@ enum Cmd {
         /// run Gate 1 coherence check on "The capital of France is" first
         #[arg(long, default_value_t = true)]
         coherence: bool,
+        /// optional dsx-turing tier JSON for hot-expert GPU placement (e.g. tier.mayaxs-warmed.json)
+        #[arg(long)]
+        tier_file: Option<PathBuf>,
     },
     /// FITQ2 throughput: prefill lengths + B=1 / B=8 decode on a FITQ2 checkpoint.
     BenchFitq2 {
@@ -628,9 +631,9 @@ fn main() -> Result<()> {
     }
     match cli.cmd {
         #[cfg(feature = "cuda")]
-        Cmd::BenchFitq216k { model, tokenizer, prompt_file, prompt_len, batches, n, chunk, threads, vram_reserve_mb, coherence } => {
+        Cmd::BenchFitq216k { model, tokenizer, prompt_file, prompt_len, batches, n, chunk, threads, vram_reserve_mb, coherence, tier_file } => {
             let tok = tokenizer.unwrap_or_else(|| model.join("tokenizer.json"));
-            let m = dsx::fitq2_cuda::Fitq2CudaModel::load(&model, &tok, threads, vram_reserve_mb)?;
+            let m = dsx::fitq2_cuda::Fitq2CudaModel::load_with_tier(&model, &tok, threads, vram_reserve_mb, tier_file.as_deref())?;
             println!("loaded: {}", m.vram_summary()?);
             if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
                 for line in s.lines() {

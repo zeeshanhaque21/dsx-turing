@@ -1093,6 +1093,9 @@ extern "C" __global__ void fitq2_scatter_add_rows(const float* __restrict__ src,
 // q[M, nh, hd] against window_kv[win_len, hd] + comp_cache[comp_len, hd] selected by topk[M, max_k]
 // (window rows are included if their absolute index <= pos0 + m and >= pos0 + m + 1 - window_size).
 // One block of 128 threads per (m, h).
+// Fast warp-per-(m, h) sparse attention: ZERO __syncthreads(), float4 vectorized loads!
+// Block: 128 threads = 4 warps -> 4 (m, h) pairs per block.
+// Each lane owns 4 float4s = 16 floats of head_dim=512 (32 lanes * 16 = 512).
 extern "C" __global__ void __launch_bounds__(128)
 fitq2_attn_batch_f32(const float* __restrict__ q,
                      const float* __restrict__ win_kv, int win_cap,
@@ -1101,76 +1104,98 @@ fitq2_attn_batch_f32(const float* __restrict__ q,
                      const float* __restrict__ sinks,
                      float* __restrict__ out,
                      int M, int nh, int hd, int pos0, int win_size, float scale) {
-  int bh = blockIdx.x;
-  int m = bh / nh;
-  int h = bh - m * nh;
-  if (m >= M) return;
-  const int tid = threadIdx.x;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int bh = blockIdx.x * 4 + warp;
+  if (bh >= M * nh) return;
+  const int m = bh / nh;
+  const int h = bh - m * nh;
   const int t = pos0 + m;
-  const float* qh = q + ((size_t)m * nh + h) * hd;
-  float* oh = out + ((size_t)m * nh + h) * hd;
-  // Each thread handles 4 elements of head_dim (512 / 128 = 4)
-  float qv[4], acc[4];
+  const float4* qh4 = reinterpret_cast<const float4*>(q + ((size_t)m * nh + h) * hd);
+  float4* oh4 = reinterpret_cast<float4*>(out + ((size_t)m * nh + h) * hd);
+  const int hd4 = hd >> 2;  // 128 float4s for hd=512
+  float4 qv[4], acc[4];
   #pragma unroll
   for (int e = 0; e < 4; e++) {
-    qv[e] = qh[tid + e * 128];
-    acc[e] = 0.0f;
+    int idx = lane + e * 32;
+    qv[e] = (idx < hd4) ? qh4[idx] : make_float4(0.f, 0.f, 0.f, 0.f);
+    acc[e] = make_float4(0.f, 0.f, 0.f, 0.f);
   }
   float mx = sinks[h];
   float den = 1.0f;
-  __shared__ float sm[4];
-  __shared__ float sh_sc;
+
   // Window tokens: oldest .. current
   int w_start = (t + 1 > win_size) ? (t + 1 - win_size) : 0;
   for (int pos = w_start; pos <= t; pos++) {
-    const float* kv = win_kv + (size_t)(pos % win_cap) * hd;
+    const float4* kv4 = reinterpret_cast<const float4*>(win_kv + (size_t)(pos % win_cap) * hd);
+    float4 kv_r[4];
     float dot = 0.0f;
     #pragma unroll
-    for (int e = 0; e < 4; e++) dot += qv[e] * kv[tid + e * 128];
+    for (int e = 0; e < 4; e++) {
+      int idx = lane + e * 32;
+      kv_r[e] = (idx < hd4) ? __ldg(kv4 + idx) : make_float4(0.f, 0.f, 0.f, 0.f);
+      dot += qv[e].x * kv_r[e].x + qv[e].y * kv_r[e].y + qv[e].z * kv_r[e].z + qv[e].w * kv_r[e].w;
+    }
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
-    if ((tid & 31) == 0) sm[tid >> 5] = dot;
-    __syncthreads();
-    if (tid == 0) sh_sc = (sm[0] + sm[1] + sm[2] + sm[3]) * scale;
-    __syncthreads();
-    float sc = sh_sc;
+    float sc = dot * scale;
     float nmx = fmaxf(mx, sc);
-    float alpha = expf(mx - nmx);
-    float p = expf(sc - nmx);
+    float alpha = __expf(mx - nmx);
+    float p = __expf(sc - nmx);
     den = den * alpha + p;
     #pragma unroll
-    for (int e = 0; e < 4; e++) acc[e] = acc[e] * alpha + p * kv[tid + e * 128];
+    for (int e = 0; e < 4; e++) {
+      acc[e].x = acc[e].x * alpha + p * kv_r[e].x;
+      acc[e].y = acc[e].y * alpha + p * kv_r[e].y;
+      acc[e].z = acc[e].z * alpha + p * kv_r[e].z;
+      acc[e].w = acc[e].w * alpha + p * kv_r[e].w;
+    }
     mx = nmx;
   }
   // Compressed top-k rows (if any)
   if (max_k > 0 && comp_kv != nullptr && topk != nullptr) {
     const int* tk = topk + (size_t)m * max_k;
     for (int ki = 0; ki < max_k; ki++) {
-      int ci = tk[ki];
+      int ci = __ldg(tk + ki);
       if (ci < 0 || ci >= comp_cap) continue;
-      const float* kv = comp_kv + (size_t)ci * hd;
+      const float4* kv4 = reinterpret_cast<const float4*>(comp_kv + (size_t)ci * hd);
+      float4 kv_r[4];
       float dot = 0.0f;
       #pragma unroll
-      for (int e = 0; e < 4; e++) dot += qv[e] * kv[tid + e * 128];
+      for (int e = 0; e < 4; e++) {
+        int idx = lane + e * 32;
+        kv_r[e] = (idx < hd4) ? __ldg(kv4 + idx) : make_float4(0.f, 0.f, 0.f, 0.f);
+        dot += qv[e].x * kv_r[e].x + qv[e].y * kv_r[e].y + qv[e].z * kv_r[e].z + qv[e].w * kv_r[e].w;
+      }
       #pragma unroll
       for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
-      if ((tid & 31) == 0) sm[tid >> 5] = dot;
-      __syncthreads();
-      if (tid == 0) sh_sc = (sm[0] + sm[1] + sm[2] + sm[3]) * scale;
-      __syncthreads();
-      float sc = sh_sc;
+      float sc = dot * scale;
       float nmx = fmaxf(mx, sc);
-      float alpha = expf(mx - nmx);
-      float p = expf(sc - nmx);
+      float alpha = __expf(mx - nmx);
+      float p = __expf(sc - nmx);
       den = den * alpha + p;
       #pragma unroll
-      for (int e = 0; e < 4; e++) acc[e] = acc[e] * alpha + p * kv[tid + e * 128];
+      for (int e = 0; e < 4; e++) {
+        acc[e].x = acc[e].x * alpha + p * kv_r[e].x;
+        acc[e].y = acc[e].y * alpha + p * kv_r[e].y;
+        acc[e].z = acc[e].z * alpha + p * kv_r[e].z;
+        acc[e].w = acc[e].w * alpha + p * kv_r[e].w;
+      }
       mx = nmx;
     }
   }
   float inv = 1.0f / den;
   #pragma unroll
-  for (int e = 0; e < 4; e++) oh[tid + e * 128] = fq2_round_bf16_d(acc[e] * inv);
+  for (int e = 0; e < 4; e++) {
+    int idx = lane + e * 32;
+    if (idx < hd4) {
+      oh4[idx] = make_float4(
+          fq2_round_bf16_d(acc[e].x * inv),
+          fq2_round_bf16_d(acc[e].y * inv),
+          fq2_round_bf16_d(acc[e].z * inv),
+          fq2_round_bf16_d(acc[e].w * inv));
+    }
+  }
 }
 
 // GPU indexer scoring: score[m, s] = sum_h max(0, q[m,h] . k[s]) * round_bf16(wts[m,h] * wscale)
@@ -1407,3 +1432,103 @@ template __global__ void fitq2_dequant_to_f16_kernel<11>(const uint32_t*, const 
 template __global__ void fitq2_dequant_to_f16_kernel<12>(const uint32_t*, const float*, __half*, float, float, int, int, int);
 template __global__ void fitq2_dequant_to_f16_kernel<13>(const uint32_t*, const float*, __half*, float, float, int, int, int);
 template __global__ void fitq2_dequant_to_f16_kernel<14>(const uint32_t*, const float*, __half*, float, float, int, int, int);
+
+// ---------------------------------------------------------------------------
+// On-GPU Hyper-Connection kernels (eliminates 785 s CPU hc_ms & host copies!)
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(768)
+fitq2_hc_mixes(const float* __restrict__ fn, const float* __restrict__ h,
+               const float* __restrict__ scale, const float* __restrict__ base,
+               float* __restrict__ out, int hcd, float eps, float hc_eps, int iters) {
+  __shared__ float sh[32];
+  __shared__ float mix[24];
+  int t = blockIdx.x, wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const float* x = h + (size_t)t * hcd;
+  float ss = 0.0f;
+  for (int i = threadIdx.x; i < hcd; i += blockDim.x) ss += x[i] * x[i];
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+  if (lane == 0) sh[wid] = ss;
+  __syncthreads();
+  if (wid == 0) {
+    float v = (lane < (int)(blockDim.x >> 5)) ? sh[lane] : 0.0f;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    sh[0] = v;
+  }
+  __syncthreads();
+  float r = rsqrtf(sh[0] / (float)hcd + eps);
+  {
+    const float* row = fn + (size_t)wid * hcd;
+    float acc = 0.0f;
+    for (int i = lane * 4; i < hcd; i += 128) {
+      float4 wv = *reinterpret_cast<const float4*>(row + i);
+      float4 xv = *reinterpret_cast<const float4*>(x + i);
+      acc += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) mix[wid] = acc * r;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const int hc = 4;
+    float* o = out + (size_t)t * 24;
+    for (int j = 0; j < hc; j++) o[j] = 1.0f / (1.0f + expf(-(mix[j] * scale[0] + base[j]))) + hc_eps;
+    for (int j = 0; j < hc; j++) o[4 + j] = 2.0f / (1.0f + expf(-(mix[j + hc] * scale[1] + base[j + hc])));
+    float c[16];
+    for (int j = 0; j < 16; j++) c[j] = mix[j + 2 * hc] * scale[2] + base[j + 2 * hc];
+    for (int j = 0; j < hc; j++) {
+      float mx = -INFINITY;
+      for (int k = 0; k < hc; k++) mx = fmaxf(mx, c[j * hc + k]);
+      float s = 0.0f;
+      for (int k = 0; k < hc; k++) { c[j * hc + k] = expf(c[j * hc + k] - mx); s += c[j * hc + k]; }
+      for (int k = 0; k < hc; k++) c[j * hc + k] = c[j * hc + k] / s + hc_eps;
+    }
+    for (int k = 0; k < hc; k++) {
+      float s = 0.0f;
+      for (int j = 0; j < hc; j++) s += c[j * hc + k];
+      for (int j = 0; j < hc; j++) c[j * hc + k] /= s + hc_eps;
+    }
+    for (int it = 0; it < iters - 1; it++) {
+      for (int j = 0; j < hc; j++) {
+        float s = 0.0f;
+        for (int k = 0; k < hc; k++) s += c[j * hc + k];
+        for (int k = 0; k < hc; k++) c[j * hc + k] /= s + hc_eps;
+      }
+      for (int k = 0; k < hc; k++) {
+        float s = 0.0f;
+        for (int j = 0; j < hc; j++) s += c[j * hc + k];
+        for (int j = 0; j < hc; j++) c[j * hc + k] /= s + hc_eps;
+      }
+    }
+    for (int j = 0; j < 16; j++) o[8 + j] = c[j];
+  }
+}
+
+extern "C" __global__ void fitq2_hc_pre(const float* __restrict__ h, const float* __restrict__ mixes,
+                                        int moff, float* __restrict__ y, int d) {
+  int t = blockIdx.x;
+  const float* m = mixes + (size_t)t * 24 + moff;
+  const float* ht = h + (size_t)t * 4 * d;
+  for (int i = threadIdx.x; i < d; i += blockDim.x) {
+    y[(size_t)t * d + i] = fq2_round_bf16_d(
+        m[0] * ht[i] + m[1] * ht[d + i] + m[2] * ht[2 * d + i] + m[3] * ht[3 * d + i]);
+  }
+}
+
+extern "C" __global__ void fitq2_hc_post(float* __restrict__ h, const float* __restrict__ x,
+                                         const float* __restrict__ mixes, int d) {
+  int t = blockIdx.x;
+  const float* m = mixes + (size_t)t * 24;
+  float* ht = h + (size_t)t * 4 * d;
+  for (int i = threadIdx.x; i < d; i += blockDim.x) {
+    float r0 = ht[i], r1 = ht[d + i], r2 = ht[2 * d + i], r3 = ht[3 * d + i];
+    float xv = x[(size_t)t * d + i];
+    #pragma unroll
+    for (int k = 0; k < 4; k++) {
+      ht[k * d + i] = fq2_round_bf16_d(
+          m[4 + k] * xv + m[8 + k] * r0 + m[8 + 4 + k] * r1 + m[8 + 8 + k] * r2 + m[8 + 12 + k] * r3);
+    }
+  }
+}

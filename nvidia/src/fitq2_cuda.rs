@@ -78,6 +78,9 @@ struct Fitq2Mod {
     extract_group_f16: Kernel,
     insert_group_f32: Kernel,
     deq_f16: [Kernel; 15],
+    hc_mixes: Kernel,
+    hc_pre: Kernel,
+    hc_post: Kernel,
 }
 
 unsafe impl Send for Fitq2Mod {}
@@ -151,6 +154,9 @@ impl Fitq2Mod {
             extract_group_f16: get("fitq2_extract_group_f16")?,
             insert_group_f32: get("fitq2_insert_group_f32")?,
             deq_f16,
+            hc_mixes: get("fitq2_hc_mixes")?,
+            hc_pre: get("fitq2_hc_pre")?,
+            hc_post: get("fitq2_hc_post")?,
         })
     }
 }
@@ -239,6 +245,12 @@ struct GpuLayerW {
     sh_w1: GpuMatF16,
     sh_w3: GpuMatF16,
     sh_w2: GpuMatF16,
+    hc_attn_fn_gpu: Buf,
+    hc_attn_scale_gpu: Buf,
+    hc_attn_base_gpu: Buf,
+    hc_ffn_fn_gpu: Buf,
+    hc_ffn_scale_gpu: Buf,
+    hc_ffn_base_gpu: Buf,
     hc_attn_fn: Vec<f32>,
     hc_attn_scale: Vec<f32>,
     hc_attn_base: Vec<f32>,
@@ -300,6 +312,9 @@ struct GpuScratch {
     eng_in: Buf,     // MAX_CHUNK * 24 * engram_dim
     eng_kv: Buf,     // MAX_CHUNK * 2 * hc * dim
     h_buf: Buf,      // MAX_CHUNK * hc * dim
+    hc_mix_a: Buf,   // MAX_CHUNK * 24 (f32)
+    hc_mix_f: Buf,   // MAX_CHUNK * 24 (f32)
+    hc_pre_in: Buf,  // MAX_CHUNK * 24 (f32)
     logits: Buf,     // MAX_CHUNK * vocab (GPU 1 only, allocated as tiny dummy on GPU 0)
     rope_freqs: Buf,
     comp_rope_freqs: Buf,
@@ -369,6 +384,9 @@ impl GpuScratch {
             eng_in: gpu.alloc(mc * (cfg.engram_ngram - 1) * cfg.engram_heads * cfg.engram_dim * 4)?,
             eng_kv: gpu.alloc(mc * (cfg.hc + 1) * cfg.dim * 4)?,
             h_buf: gpu.alloc(mc * cfg.hc * cfg.dim * 4)?,
+            hc_mix_a: gpu.alloc(mc * 24 * 4)?,
+            hc_mix_f: gpu.alloc(mc * 24 * 4)?,
+            hc_pre_in: gpu.alloc(mc * 24 * 4)?,
             logits: gpu.alloc(if is_gpu1 { 8 * cfg.vocab * 4 } else { 16 })?,
             rope_freqs: gpu.upload(&rope.freqs)?,
             comp_rope_freqs: gpu.upload(&comp_rope.freqs)?,
@@ -562,6 +580,10 @@ fn gemm_f32_via_f16(gpu: &Gpu, fm: &Fitq2Mod, sc_x16: u64, x_f32: u64, w: &GpuMa
 
 impl Fitq2CudaModel {
     pub fn load(dir: &Path, tokenizer_path: &Path, threads: usize, vram_reserve_mb: usize) -> Result<Self> {
+        Self::load_with_tier(dir, tokenizer_path, threads, vram_reserve_mb, None)
+    }
+
+    pub fn load_with_tier(dir: &Path, tokenizer_path: &Path, threads: usize, vram_reserve_mb: usize, tier_file: Option<&Path>) -> Result<Self> {
         let t_all = Instant::now();
         let _ = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build_global();
         let cfg_json: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).context("config.json")?)?;
@@ -753,6 +775,12 @@ impl Fitq2CudaModel {
                 sh_w1,
                 sh_w3,
                 sh_w2,
+                hc_attn_fn_gpu: gpu.upload(&decode_exact(&st, &man, &format!("{p}.hc_attn_fn"))?)?,
+                hc_attn_scale_gpu: gpu.upload(&decode_exact(&st, &man, &format!("{p}.hc_attn_scale"))?)?,
+                hc_attn_base_gpu: gpu.upload(&decode_exact(&st, &man, &format!("{p}.hc_attn_base"))?)?,
+                hc_ffn_fn_gpu: gpu.upload(&decode_exact(&st, &man, &format!("{p}.hc_ffn_fn"))?)?,
+                hc_ffn_scale_gpu: gpu.upload(&decode_exact(&st, &man, &format!("{p}.hc_ffn_scale"))?)?,
+                hc_ffn_base_gpu: gpu.upload(&decode_exact(&st, &man, &format!("{p}.hc_ffn_base"))?)?,
                 hc_attn_fn: decode_exact(&st, &man, &format!("{p}.hc_attn_fn"))?,
                 hc_attn_scale: decode_exact(&st, &man, &format!("{p}.hc_attn_scale"))?,
                 hc_attn_base: decode_exact(&st, &man, &format!("{p}.hc_attn_base"))?,
@@ -789,7 +817,10 @@ impl Fitq2CudaModel {
             free1 as f64 / (1u64 << 30) as f64, tot1 as f64 / (1u64 << 30) as f64, budget1 as f64 / (1u64 << 30) as f64,
         );
 
-        // Decide exact GPU vs CPU assignment round-robin by expert index e across each GPU's layers
+        // Decide GPU vs CPU expert assignment:
+        // If --tier-file is supplied (e.g. tier.mayaxs-warmed.json), sort each GPU's (layer, expert)
+        // pairs by learned heat score (usage.score) descending so the hottest experts stay in VRAM!
+        // Otherwise fall back to uniform round-robin by expert index.
         let mut is_gpu: Vec<Vec<bool>> = vec![vec![false; cfg.n_experts]; cfg.n_layers];
         let expert_gpu_bytes = |l: usize, e: usize| -> usize {
             let gu = man.tensors.get(&format!("layers.{l}.ffn.experts.{e}.gate_up")).unwrap();
@@ -800,24 +831,52 @@ impl Fitq2CudaModel {
             let dn_b = (cfg.dim / 16) * (DOWN_PAD_K / 16) * dn_d.w * 4 + cfg.dim * 4 + cfg.inter * 4 + cfg.dim * 4;
             gu_b + dn_b + 512 * 1024
         };
+        let heat_scores: Option<Vec<Vec<f64>>> = tier_file.and_then(|tf| {
+            let raw = std::fs::read(tf).ok()?;
+            let j: Value = serde_json::from_slice(&raw).ok()?;
+            let arr = j["usage"]["score"].as_array()?;
+            let mut out = vec![vec![0.0f64; cfg.n_experts]; cfg.n_layers];
+            for (li, row) in arr.iter().enumerate().take(cfg.n_layers) {
+                if let Some(ra) = row.as_array() {
+                    for (ei, v) in ra.iter().enumerate().take(cfg.n_experts) {
+                        out[li][ei] = v.as_f64().unwrap_or(0.0);
+                    }
+                }
+            }
+            eprintln!("fitq2-cuda: loaded hot-expert heat scores from {}", tf.display());
+            Some(out)
+        });
         let mut gpu0_experts = 0usize;
         let mut gpu1_experts = 0usize;
         let mut cpu_experts = 0usize;
-        for e in 0..cfg.n_experts {
+        if let Some(scores) = &heat_scores {
+            let mut g0_cands: Vec<(f64, usize, usize)> = Vec::new();
+            let mut g1_cands: Vec<(f64, usize, usize)> = Vec::new();
             for l in 0..SPLIT_LAYER {
-                let b = expert_gpu_bytes(l, e);
-                if budget0 >= b {
-                    is_gpu[l][e] = true;
-                    budget0 -= b;
-                    gpu0_experts += 1;
-                }
+                for e in 0..cfg.n_experts { g0_cands.push((scores[l][e], l, e)); }
             }
             for l in SPLIT_LAYER..cfg.n_layers {
+                for e in 0..cfg.n_experts { g1_cands.push((scores[l][e], l, e)); }
+            }
+            g0_cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            g1_cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            for (_, l, e) in g0_cands {
                 let b = expert_gpu_bytes(l, e);
-                if budget1 >= b {
-                    is_gpu[l][e] = true;
-                    budget1 -= b;
-                    gpu1_experts += 1;
+                if budget0 >= b { is_gpu[l][e] = true; budget0 -= b; gpu0_experts += 1; }
+            }
+            for (_, l, e) in g1_cands {
+                let b = expert_gpu_bytes(l, e);
+                if budget1 >= b { is_gpu[l][e] = true; budget1 -= b; gpu1_experts += 1; }
+            }
+        } else {
+            for e in 0..cfg.n_experts {
+                for l in 0..SPLIT_LAYER {
+                    let b = expert_gpu_bytes(l, e);
+                    if budget0 >= b { is_gpu[l][e] = true; budget0 -= b; gpu0_experts += 1; }
+                }
+                for l in SPLIT_LAYER..cfg.n_layers {
+                    let b = expert_gpu_bytes(l, e);
+                    if budget1 >= b { is_gpu[l][e] = true; budget1 -= b; gpu1_experts += 1; }
                 }
             }
         }
@@ -1768,29 +1827,34 @@ impl Fitq2CudaModel {
             st_local.engram_us += t0.elapsed().as_micros();
         }
 
-        // --- 2. HC mixes + pre for attention (CPU, tiny ~50 us) ---
+        // --- 2. ON-GPU HC mixes + pre for attention (ZERO host CPU math!) ---
         let t_hc = Instant::now();
-        let res_batch = h_batch.to_vec();
-        let mut a_pre = vec![0.0f32; m * hc];
-        let mut a_post = vec![0.0f32; m * hc];
-        let mut a_comb = vec![0.0f32; m * hc * hc];
-        let mut x_attn = vec![0.0f32; m * d];
-        for i in 0..m {
-            let hb = &h_batch[i * hc * d..(i + 1) * hc * d];
-            let pm = &pre_mix_batch[i * hc..(i + 1) * hc];
-            let (ap, ao, ac) = hc_mixes_pub(c, hb, &lw.hc_attn_fn, &lw.hc_attn_scale, &lw.hc_attn_base);
-            a_pre[i * hc..(i + 1) * hc].copy_from_slice(&ap);
-            a_post[i * hc..(i + 1) * hc].copy_from_slice(&ao);
-            a_comb[i * hc * hc..(i + 1) * hc * hc].copy_from_slice(&ac);
-            let xv = hc_pre_pub(c, hb, pm);
-            x_attn[i * d..(i + 1) * d].copy_from_slice(&xv);
+        if !lw.is_engram {
+            gpu.htod_sync(sc.h_buf.ptr, h_batch)?;
         }
+        let mut pre_mix_24 = vec![0.0f32; m * 24];
+        for i in 0..m {
+            pre_mix_24[i * 24..i * 24 + hc].copy_from_slice(&pre_mix_batch[i * hc..(i + 1) * hc]);
+        }
+        gpu.htod_sync(sc.hc_pre_in.ptr, &pre_mix_24)?;
+        gpu.launch(
+            fm.hc_mixes, (m as u32, 1, 1), 768, 0,
+            &[
+                Arg::P(lw.hc_attn_fn_gpu.ptr), Arg::P(sc.h_buf.ptr),
+                Arg::P(lw.hc_attn_scale_gpu.ptr), Arg::P(lw.hc_attn_base_gpu.ptr),
+                Arg::P(sc.hc_mix_a.ptr), Arg::I((hc * d) as i32),
+                Arg::F(c.eps), Arg::F(c.hc_eps), Arg::I(c.sinkhorn_iters as i32),
+            ],
+        )?;
+        gpu.launch(
+            fm.hc_pre, (m as u32, 1, 1), 256, 0,
+            &[Arg::P(sc.h_buf.ptr), Arg::P(sc.hc_pre_in.ptr), Arg::I(0), Arg::P(sc.x_f32.ptr), Arg::I(d as i32)],
+        )?;
         st_local.hc_us += t_hc.elapsed().as_micros();
 
-        // --- 3. Attention projections on GPU (FP16 Tensor Cores) ---
+        // --- 3. Attention projections on GPU (FP16 Tensor Cores, x_f32 already on GPU!) ---
         let t_d = Instant::now();
         let (hd, rd, nh) = (c.head_dim, c.rope_dim, c.n_heads);
-        gpu.htod_sync(sc.x_f32.ptr, &x_attn)?;
         gpu.launch(
             fm.rmsnorm_rows,
             (m as u32, 1, 1),
@@ -2212,7 +2276,7 @@ impl Fitq2CudaModel {
             let tk_ptr = if topk_host_k > 0 { sc.topk_i32.ptr } else { 0u64 };
             gpu.launch(
                 fm.attn_batch_f32,
-                ((m * nh) as u32, 1, 1),
+                (((m * nh) as u32).div_ceil(4), 1, 1),
                 128,
                 0,
                 &[
@@ -2240,7 +2304,7 @@ impl Fitq2CudaModel {
                 let tk_ptr = if topk_host_k > 0 { sc.topk_i32.ptr + (si * topk_host_k * 4) as u64 } else { 0u64 };
                 gpu.launch(
                     fm.attn_batch_f32,
-                    (nh as u32, 1, 1),
+                    ((nh as u32).div_ceil(4), 1, 1),
                     128,
                     0,
                     &[
@@ -2362,29 +2426,29 @@ impl Fitq2CudaModel {
         gpu.sync()?;
         st_local.dense_us += t_d2.elapsed().as_micros();
 
-        // --- 6. HC post (attn) + HC mixes/pre (ffn) ---
+        // --- 6. ON-GPU HC post (attn, in-place on h_buf) + HC mixes/pre (ffn) ---
         let t_hc2 = Instant::now();
-        let mut f_pre = vec![0.0f32; m * hc];
-        let mut f_post = vec![0.0f32; m * hc];
-        let mut f_comb = vec![0.0f32; m * hc * hc];
-        let mut x_ffn = vec![0.0f32; m * d];
-        for i in 0..m {
-            let ao = &attn_out_h[i * d..(i + 1) * d];
-            let res = &res_batch[i * hc * d..(i + 1) * hc * d];
-            let h_new = hc_post_pub(c, ao, res, &a_post[i * hc..(i + 1) * hc], &a_comb[i * hc * hc..(i + 1) * hc * hc]);
-            let (fp, fo, fc) = hc_mixes_pub(c, &h_new, &lw.hc_ffn_fn, &lw.hc_ffn_scale, &lw.hc_ffn_base);
-            f_pre[i * hc..(i + 1) * hc].copy_from_slice(&fp);
-            f_post[i * hc..(i + 1) * hc].copy_from_slice(&fo);
-            f_comb[i * hc * hc..(i + 1) * hc * hc].copy_from_slice(&fc);
-            let xv = hc_pre_pub(c, &h_new, &a_pre[i * hc..(i + 1) * hc]);
-            x_ffn[i * d..(i + 1) * d].copy_from_slice(&xv);
-            h_batch[i * hc * d..(i + 1) * hc * d].copy_from_slice(&h_new);
-        }
+        gpu.launch(
+            fm.hc_post, (m as u32, 1, 1), 256, 0,
+            &[Arg::P(sc.h_buf.ptr), Arg::P(sc.attn_out.ptr), Arg::P(sc.hc_mix_a.ptr), Arg::I(d as i32)],
+        )?;
+        gpu.launch(
+            fm.hc_mixes, (m as u32, 1, 1), 768, 0,
+            &[
+                Arg::P(lw.hc_ffn_fn_gpu.ptr), Arg::P(sc.h_buf.ptr),
+                Arg::P(lw.hc_ffn_scale_gpu.ptr), Arg::P(lw.hc_ffn_base_gpu.ptr),
+                Arg::P(sc.hc_mix_f.ptr), Arg::I((hc * d) as i32),
+                Arg::F(c.eps), Arg::F(c.hc_eps), Arg::I(c.sinkhorn_iters as i32),
+            ],
+        )?;
+        gpu.launch(
+            fm.hc_pre, (m as u32, 1, 1), 256, 0,
+            &[Arg::P(sc.h_buf.ptr), Arg::P(sc.hc_mix_a.ptr), Arg::I(0), Arg::P(sc.x_f32.ptr), Arg::I(d as i32)],
+        )?;
         st_local.hc_us += t_hc2.elapsed().as_micros();
 
-        // --- 7. FFN norm + Shared expert + Router on GPU (FP16 TC) ---
+        // --- 7. FFN norm + Shared expert + Router on GPU (FP16 TC, x_f32 already on GPU!) ---
         let t_d3 = Instant::now();
-        gpu.htod_sync(sc.x_f32.ptr, &x_ffn)?;
         gpu.launch(
             fm.rmsnorm_rows,
             (m as u32, 1, 1),
@@ -2518,7 +2582,7 @@ impl Fitq2CudaModel {
         st_local.expert_gpu_us += gpu_us;
         st_local.expert_cpu_us += cpu_us;
 
-        // Combine GPU (routed + shared) + CPU (routed), round BF16, HC post (ffn)
+        // Combine GPU (routed + shared) + CPU (routed), round BF16, ON-GPU HC post (ffn)
         let mut moe_y_h = vec![0.0f32; m * d];
         gpu.dtoh(&mut moe_y_h, sc.moe_y.ptr)?;
         gpu.sync()?;
@@ -2528,13 +2592,18 @@ impl Fitq2CudaModel {
         round_bf16_slice(&mut moe_y_h);
 
         let t_hc3 = Instant::now();
+        gpu.htod_sync(sc.moe_y.ptr, &moe_y_h)?;
+        gpu.launch(
+            fm.hc_post, (m as u32, 1, 1), 256, 0,
+            &[Arg::P(sc.h_buf.ptr), Arg::P(sc.moe_y.ptr), Arg::P(sc.hc_mix_f.ptr), Arg::I(d as i32)],
+        )?;
+        let mut f_mix_24 = vec![0.0f32; m * 24];
+        gpu.dtoh(h_batch, sc.h_buf.ptr)?;
+        gpu.dtoh(&mut f_mix_24, sc.hc_mix_f.ptr)?;
+        gpu.sync()?;
         for i in 0..m {
-            let res = &h_batch[i * hc * d..(i + 1) * hc * d];
-            let fo = &moe_y_h[i * d..(i + 1) * d];
-            let h_new = hc_post_pub(c, fo, res, &f_post[i * hc..(i + 1) * hc], &f_comb[i * hc * hc..(i + 1) * hc * hc]);
-            h_batch[i * hc * d..(i + 1) * hc * d].copy_from_slice(&h_new);
+            pre_mix_batch[i * hc..(i + 1) * hc].copy_from_slice(&f_mix_24[i * 24..i * 24 + hc]);
         }
-        pre_mix_batch.copy_from_slice(&f_pre);
         st_local.hc_us += t_hc3.elapsed().as_micros();
 
         // Commit stats delta
@@ -2752,35 +2821,43 @@ impl Fitq2CudaModel {
             st_local.engram_us += t0.elapsed().as_micros();
         }
 
-        // 2. HC mixes + pre for attn
+        // 2. ON-GPU HC mixes + pre for attn (eliminates CPU hc_ms & h_chunk copies!)
         let t_hc = Instant::now();
-        let res_chunk = h_chunk.to_vec();
-        let mut a_pre = vec![0.0f32; m * hc];
-        let mut a_post = vec![0.0f32; m * hc];
-        let mut a_comb = vec![0.0f32; m * hc * hc];
-        let mut x_attn = vec![0.0f32; m * d];
-        let (hc_afn, hc_asc, hc_abs) = (lw.hc_attn_fn.as_slice(), lw.hc_attn_scale.as_slice(), lw.hc_attn_base.as_slice());
-        x_attn
-            .par_chunks_mut(d)
-            .zip(a_pre.par_chunks_mut(hc))
-            .zip(a_post.par_chunks_mut(hc))
-            .zip(a_comb.par_chunks_mut(hc * hc))
-            .enumerate()
-            .for_each(|(i, (((xa, ap), ao), ac))| {
-                let hb = &h_chunk[i * hc * d..(i + 1) * hc * d];
-                let pm = &pre_mix_chunk[i * hc..(i + 1) * hc];
-                let (p, o, cm) = hc_mixes_pub(c, hb, hc_afn, hc_asc, hc_abs);
-                ap.copy_from_slice(&p);
-                ao.copy_from_slice(&o);
-                ac.copy_from_slice(&cm);
-                xa.copy_from_slice(&hc_pre_pub(c, hb, pm));
-            });
+        if !lw.is_engram {
+            gpu.htod_sync(sc.h_buf.ptr, h_chunk)?;
+        }
+        let mut pre_mix_24 = vec![0.0f32; m * 24];
+        for i in 0..m {
+            pre_mix_24[i * 24..i * 24 + hc].copy_from_slice(&pre_mix_chunk[i * hc..(i + 1) * hc]);
+        }
+        gpu.htod_sync(sc.hc_pre_in.ptr, &pre_mix_24)?;
+        gpu.launch(
+            fm.hc_mixes,
+            (m as u32, 1, 1),
+            768,
+            0,
+            &[
+                Arg::P(lw.hc_attn_fn_gpu.ptr), Arg::P(sc.h_buf.ptr),
+                Arg::P(lw.hc_attn_scale_gpu.ptr), Arg::P(lw.hc_attn_base_gpu.ptr),
+                Arg::P(sc.hc_mix_a.ptr), Arg::I((hc * d) as i32),
+                Arg::F(c.eps), Arg::F(c.hc_eps), Arg::I(c.sinkhorn_iters as i32),
+            ],
+        )?;
+        gpu.launch(
+            fm.hc_pre,
+            (m as u32, 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(sc.h_buf.ptr), Arg::P(sc.hc_pre_in.ptr),
+                Arg::I(0), Arg::P(sc.x_f32.ptr), Arg::I(d as i32),
+            ],
+        )?;
         st_local.hc_us += t_hc.elapsed().as_micros();
 
-        // 3. Attention projections on GPU
+        // 3. Attention projections on GPU (x_f32 already on GPU!)
         let t_d = Instant::now();
         let (hd, rd, nh) = (c.head_dim, c.rope_dim, c.n_heads);
-        gpu.htod_sync(sc.x_f32.ptr, &x_attn)?;
         gpu.launch(fm.rmsnorm_rows, (m as u32, 1, 1), 256, 0, &[
             Arg::P(sc.x_f32.ptr), Arg::P(lw.attn_norm_f32.ptr), Arg::P(sc.x_f32.ptr),
             Arg::I(m as i32), Arg::I(d as i32), Arg::F(c.eps), Arg::I(1),
@@ -2984,7 +3061,7 @@ impl Fitq2CudaModel {
         let cs = st.comp_src;
         let comp_ptr = if topk_host_k > 0 { st.layers[cs].comp_kv.as_ref().unwrap().ptr } else { 0u64 };
         let tk_ptr = if topk_host_k > 0 { sc.topk_i32.ptr } else { 0u64 };
-        gpu.launch(fm.attn_batch_f32, ((m * nh) as u32, 1, 1), 128, 0, &[
+        gpu.launch(fm.attn_batch_f32, (((m * nh) as u32).div_ceil(4), 1, 1), 128, 0, &[
             Arg::P(sc.q.ptr), Arg::P(st.layers[l].win_kv.ptr), Arg::I(WIN_CAP as i32),
             Arg::P(comp_ptr), Arg::I(active_comp_len as i32), Arg::P(tk_ptr), Arg::I(topk_host_k as i32),
             Arg::P(lw.attn_sink_f32.ptr), Arg::P(sc.o.ptr),
@@ -3019,41 +3096,60 @@ impl Fitq2CudaModel {
             Arg::P(sc.r.ptr), Arg::I((m * full_r) as i32),
         ])?;
         gemm_f32_via_f16(gpu, fm, sc.x_f16.ptr, sc.r.ptr, &lw.wo_b, sc.attn_out.ptr, m)?;
-        let mut attn_out_h = vec![0.0f32; m * d];
-        gpu.dtoh(&mut attn_out_h, sc.attn_out.ptr)?;
-        gpu.sync()?;
         st_local.dense_us += t_d2.elapsed().as_micros();
 
-        // 6. HC post (attn) + mixes/pre (ffn) in parallel
+        // 6. ON-GPU HC post (attn, in-place on h_buf!) + mixes/pre (ffn) — ZERO host copies!
         let t_hc2 = Instant::now();
+        gpu.launch(
+            fm.hc_post,
+            (m as u32, 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(sc.h_buf.ptr), Arg::P(sc.attn_out.ptr),
+                Arg::P(sc.hc_mix_a.ptr), Arg::I(d as i32),
+            ],
+        )?;
+        gpu.launch(
+            fm.hc_mixes,
+            (m as u32, 1, 1),
+            768,
+            0,
+            &[
+                Arg::P(lw.hc_ffn_fn_gpu.ptr), Arg::P(sc.h_buf.ptr),
+                Arg::P(lw.hc_ffn_scale_gpu.ptr), Arg::P(lw.hc_ffn_base_gpu.ptr),
+                Arg::P(sc.hc_mix_f.ptr), Arg::I((hc * d) as i32),
+                Arg::F(c.eps), Arg::F(c.hc_eps), Arg::I(c.sinkhorn_iters as i32),
+            ],
+        )?;
+        gpu.launch(
+            fm.hc_pre,
+            (m as u32, 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(sc.h_buf.ptr), Arg::P(sc.hc_mix_a.ptr),
+                Arg::I(0), Arg::P(sc.x_f32.ptr), Arg::I(d as i32),
+            ],
+        )?;
+        // Download updated h_chunk & tiny hc_mix_f [m * 24] once for Phase B/D
+        let mut f_mix_24 = vec![0.0f32; m * 24];
+        gpu.dtoh(h_chunk, sc.h_buf.ptr)?;
+        gpu.dtoh(&mut f_mix_24, sc.hc_mix_f.ptr)?;
+        gpu.sync()?;
         let mut f_pre = vec![0.0f32; m * hc];
         let mut f_post = vec![0.0f32; m * hc];
         let mut f_comb = vec![0.0f32; m * hc * hc];
-        let mut x_ffn = vec![0.0f32; m * d];
-        let (hc_ffn, hc_fsc, hc_fbs) = (lw.hc_ffn_fn.as_slice(), lw.hc_ffn_scale.as_slice(), lw.hc_ffn_base.as_slice());
-        h_chunk
-            .par_chunks_mut(hc * d)
-            .zip(x_ffn.par_chunks_mut(d))
-            .zip(f_pre.par_chunks_mut(hc))
-            .zip(f_post.par_chunks_mut(hc))
-            .zip(f_comb.par_chunks_mut(hc * hc))
-            .enumerate()
-            .for_each(|(i, ((((hb, xf), fp), fo), fc))| {
-                let ao = &attn_out_h[i * d..(i + 1) * d];
-                let res = &res_chunk[i * hc * d..(i + 1) * hc * d];
-                let h_new = hc_post_pub(c, ao, res, &a_post[i * hc..(i + 1) * hc], &a_comb[i * hc * hc..(i + 1) * hc * hc]);
-                let (p, o, cm) = hc_mixes_pub(c, &h_new, hc_ffn, hc_fsc, hc_fbs);
-                fp.copy_from_slice(&p);
-                fo.copy_from_slice(&o);
-                fc.copy_from_slice(&cm);
-                xf.copy_from_slice(&hc_pre_pub(c, &h_new, &a_pre[i * hc..(i + 1) * hc]));
-                hb.copy_from_slice(&h_new);
-            });
+        for i in 0..m {
+            let row = &f_mix_24[i * 24..(i + 1) * 24];
+            f_pre[i * hc..(i + 1) * hc].copy_from_slice(&row[0..4]);
+            f_post[i * hc..(i + 1) * hc].copy_from_slice(&row[4..8]);
+            f_comb[i * hc * hc..(i + 1) * hc * hc].copy_from_slice(&row[8..24]);
+        }
         st_local.hc_us += t_hc2.elapsed().as_micros();
 
-        // 7. FFN norm + shared expert + router logits on GPU
+        // 7. FFN norm + shared expert + router logits on GPU (x_f32 already on GPU!)
         let t_d3 = Instant::now();
-        gpu.htod_sync(sc.x_f32.ptr, &x_ffn)?;
         gpu.launch(fm.rmsnorm_rows, (m as u32, 1, 1), 256, 0, &[
             Arg::P(sc.x_f32.ptr), Arg::P(lw.ffn_norm_f32.ptr), Arg::P(sc.x_f32.ptr),
             Arg::I(m as i32), Arg::I(d as i32), Arg::F(c.eps), Arg::I(1),
