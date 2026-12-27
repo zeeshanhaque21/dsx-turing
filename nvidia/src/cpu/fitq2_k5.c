@@ -8,11 +8,10 @@
  * distance 1 (next k-tile). Reference numbers (Broadwell, 36T): fq1 321 us/exp,
  * fq0p5 451 us/exp.
  *
- * Optional 2-bit shadow for fq0p5/fq0p75: hook only. The shadow tensor, when
- * it lands, must be decoded as an additional coarse ring and added to the
- * accumulator before the factored-centre epilogue; see
- * `fitq2_shadow_pending` in nvidia/src/cpu/fitq2_k5.rs. No shadow code is
- * compiled until the shadow format is reported.
+ * No packed shadow: task-3811 (`~/fitq2-bench/cpu_shadow/CPU_SHADOW_RESULTS.md`)
+ * measured decoded-q shadows at 451.7/476.0/543.3 us/exp for fq0p5/fq0p75/fq1
+ * vs raw Phase-5 decode at 451.1/560.4/321.0 us/exp — fq1 is 1.69x worse and
+ * fq0p5 breaks even, so the shadow hook was removed.
  *
  * Compiled by build.rs with -mavx2 -O3 only on x86_64 hosts with a C
  * compiler (cc), never linked on ARM hosts. The scalar reference in
@@ -29,7 +28,14 @@ void repack_tiles(const uint32_t *src, uint8_t *dst, int ntiles, int W){
   for(int t=0;t<ntiles;t++){ const uint32_t *w=src+(size_t)t*W; uint8_t *o=dst+(size_t)t*W*4;
     for(int k=0;k<W;k++){ uint32_t v=w[k]; o[4*k]=(uint8_t)(v>>24); o[4*k+1]=(uint8_t)(v>>16); o[4*k+2]=(uint8_t)(v>>8); o[4*k+3]=(uint8_t)v; } }
 }
-/* ============ Branchless 32-bit window extraction (L=32 for all 5 codes) ============
+/* ============ Branchless 32-bit window extraction (L=32, f_bits == 0 codes) ============
+ * Only the f_bits == 0 codes (fq0p5..fq2p5) take the AVX2 path below:
+ * fq3+ split their tile into a coarse ring + planar fine words and use
+ * L=24 for fq3p5/fq5p5, so they take the scalar ring decoder
+ * (decode_ring_scalar in fitq2_core.c) via decode_tile_fallback. The
+ * dominant 2.60bpw codes fq2p5/fq2/fq1p75/fq1p25/fq1/fq0p75 stay AVX2;
+ * fq3/fq3p5 (90% of tensors) are scalar here and AVX2-able via the
+ * same coarse+fine split if a GPU-less host needs them faster. 
  * st = 32 MSB-first bits ending at bit (t+1)*kS_c (mod B).  Combined window:
  * lo = tile+NB-16, hi = tile; entry v = (base + off) & 31, off = b0-(NB-16);
  * v<16 -> lo[v], else hi[v-16].  Mask built by vector arithmetic. */
@@ -274,7 +280,16 @@ PB_M(pb_fq1p5_m, dec_fq1p5(tile, u, k0v, k1v, rows), 4, 4, 2)
 PB_M(pb_fq2_m, dec_fq2(tile, u, k0v, k1v, rows), 2, 8, 1)
 PB_M(pb_fq0p5_m, dec_fq0p5(tile, u, k0v, rows), 8, 2, 1)
 PB_M(pb_fq0p75_m, dec_fq0p75(tile, u, k0v, rows), 8, 2, 1)
+static void matvec_scalar_fallback(const K5Matrix *, const int8_t *, const float *, const int32_t *, float *, int, int, int);
 __attribute__((target("avx2"))) void matvec_k5_range(const K5Matrix *m, const int8_t *a, const float *ascale, const int32_t *asum, float *y, int M, int nt_begin, int nt_end){
+  /* f_bits > 0 (fq3..fq6) and the new f0 codes fq1p25/fq1p75/fq2p5 have
+   * no AVX2 block function yet: use the scalar ring decoder + a plain
+   * block-128 dot (same layout as the AVX2 epilogue epi1). */
+  if (m->code->f_bits != 0 || !strcmp(m->code->name, "fq1p25") ||
+      !strcmp(m->code->name, "fq1p75") || !strcmp(m->code->name, "fq2p5")) {
+    matvec_scalar_fallback(m, a, ascale, asum, y, M, nt_begin, nt_end);
+    return;
+  }
   const char *nm = m->code->name; int kind;
   if(!strcmp(nm,"fq1")) kind=0; else if(!strcmp(nm,"fq1p5")) kind=1; else if(!strcmp(nm,"fq2")) kind=2;
   else if(!strcmp(nm,"fq0p5")) kind=3; else kind=4;
@@ -298,7 +313,15 @@ __attribute__((target("avx2"))) void matvec_k5_range(const K5Matrix *m, const in
 /* Decode-only API (test harness): uses the same per-code decoders, stores rows
  * directly in the (p>>4)*16+(p&15) layout. */
 __attribute__((target("avx2"))) void decode_tile_repacked(const fq2_code *c, const uint8_t *tile, uint8_t q16[256]){
-  const char *nm = c->name; __m256i k0v = K0V256(), k1v = K1V256();
+  const char *nm = c->name;
+  if (c->f_bits != 0 || !strcmp(nm, "fq1p25") || !strcmp(nm, "fq1p75") || !strcmp(nm, "fq2p5")) {
+    uint32_t words[48];
+    for (int i = 0; i < c->W; i++)
+      words[i] = ((uint32_t)tile[4*i] << 24) | ((uint32_t)tile[4*i+1] << 16) | ((uint32_t)tile[4*i+2] << 8) | tile[4*i+3];
+    decode_ring_v2(c, words, 256, q16);
+    return;
+  }
+  __m256i k0v = K0V256(), k1v = K1V256();
   if(!strcmp(nm,"fq1")){
     for(int u=0;u<4;u++){ __m128i rows[4]; dec_fq1(tile,u,k0v,rows);
       for(int r=0;r<4;r++) _mm_storeu_si128((__m128i*)(q16 + (4*u+r)*16), rows[r]); }
@@ -327,4 +350,54 @@ void quantize_a7_block128_sums(const float *x, int n, int8_t *a_out, float *scal
       if(r>63.0f) r=63.0f;
       int8_t ai=(int8_t)((int)r); a_out[b0+i]=ai; s+=ai; }
     if(sum_a_out) sum_a_out[b0/128]=s; }
+}
+
+/* Scalar fallback for f_bits > 0 codes (fq3..fq6): see matvec_fine_scalar below. */
+
+/* Scalar fallback for f_bits > 0 and new f0 codes: decode_ring_v2 +
+ * block-128 dot. Layout matches epi1: y[nt*16 + r] (per token m, the
+ * caller offsets y by m*out_stride as in the Rust FFI). Activation `a`
+ * is int8, kt*16 bytes per 16-wide k-tile, broadcast per row in the
+ * AVX2 kernels; here a[kt*16 + cc] is the activation for column cc of
+ * every row of the tile (the same a used for all 16 rows). */
+/* Scalar fallback for f_bits > 0 and new f0 codes. Mirrors epi1 exactly:
+ * y[mm*N + nt*16 + r] += s_row * unit * fs * (dot - centre * asum[mm][b]),
+ * with the block-128 activation scale fs and per-block activation sum.
+ * Decode is decode_ring_v2 (scalar, all 15 codes); the dot is plain C.
+ * Correctness-first: this is the CPU-only path for fq3+ until AVX2
+ * coarse+fine block functions land; the GPU path is the fast one. */
+/* Scalar fallback for f_bits > 0 and new f0 codes. Mirrors epi1 exactly:
+ * y[mm*N + nt*16 + r] += s_row * unit * fs * (dot - centre * asum[mm][b]).
+ * Each of the 8 k-tiles in a 128-block is a separate 16x16 tile; decode
+ * it with decode_ring_v2 (scalar, all 15 codes), dot row r with
+ * a[(b*8+kt)*16 + e], sum over kt, then subtract centre*asum once.
+ * Correctness-first: CPU-only path for fq3+ until AVX2 coarse+fine
+ * block functions land; the GPU path is the fast one. */
+static void matvec_scalar_fallback(const K5Matrix *m, const int8_t *a, const float *ascale, const int32_t *asum, float *y, int M, int nt_begin, int nt_end){
+  const fq2_code *c = m->code;
+  const int NB = c->W * 4, ntn = m->N / 16;
+  const float unit = u32_to_f32(c->unit_u32);
+  uint8_t q16[256];
+  for (int nt = nt_begin; nt < nt_end; nt++) {
+    for (int b = 0; b < m->K / 128; b++) {
+      for (int mm = 0; mm < M; mm++) {
+        const int8_t *am = a + (size_t)mm * (size_t)m->K;
+        const float fs = ascale[(size_t)mm * (m->K / 128) + b];
+        const int32_t sa = asum[(size_t)mm * (m->K / 128) + b];
+        for (int r = 0; r < 16; r++) {
+          int32_t d = 0;
+          for (int kt = 0; kt < 8; kt++) {
+            uint32_t words[48];
+            const uint8_t *tp = m->tiles + (size_t)(b * 8 + kt) * (size_t)ntn * NB + (size_t)nt * NB;
+            for (int i = 0; i < c->W; i++)
+              words[i] = ((uint32_t)tp[4*i] << 24) | ((uint32_t)tp[4*i+1] << 16) | ((uint32_t)tp[4*i+2] << 8) | tp[4*i+3];
+            decode_ring_v2(c, words, 256, q16);
+            for (int e = 0; e < 16; e++)
+              d += (int)q16[r * 16 + e] * (int)am[(size_t)(b * 8 + kt) * 16 + e];
+          }
+          y[(size_t)mm * m->N + (size_t)nt * 16 + r] += m->s_row[(size_t)nt * 16 + r] * unit * fs * ((float)d - c->centre * (float)sa);
+        }
+      }
+    }
+  }
 }

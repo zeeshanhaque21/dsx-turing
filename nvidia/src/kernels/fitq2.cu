@@ -1,4 +1,10 @@
-// FITQ 2.0.1 sm_75 kernels: fq0p5, fq0p75, fq1, fq1p5, fq2.
+// FITQ 2.0.1 sm_75 kernels: all 15 fq codes (fq0p5..fq6).
+// CODE indices are ladder order: 0 fq0p5, 1 fq0p75, 2 fq1, 3 fq1p25,
+// 4 fq1p5, 5 fq1p75, 6 fq2, 7 fq2p5, 8 fq3, 9 fq3p5, 10 fq4, 11 fq4p5,
+// 12 fq5, 13 fq5p5, 14 fq6. f_bits > 0 iff CODE >= 8; the tile is
+// [Wc coarse words][Wf planar fine words]. q > 127 (fq5/fq5p5/fq6)
+// decodes through the signed-s8 xor lowering (decode_quad) with
+// centre - 128 in the factored epilogue.
 // Ported from the winning Phase-4 reference kernels (fitq_gpu_opt_v4.cu):
 //   * decode_quad: single-quad decode (one quad per lane per step)
 //   * fitq2_m8_xnv_kernel<CODE, WARPS, 4>: M=8, 4 row-tiles per warp, no __shfl,
@@ -18,10 +24,19 @@
 template <int CODE>
 __device__ __forceinline__ void step_params(int t, int& idx, int& nxt, int& off,
                                             uint32_t& K0v, uint32_t& K1v) {
-  constexpr int kS = (CODE == 0) ? 8 : (CODE == 1) ? 12 : (CODE == 2) ? 8 : (CODE == 3) ? 12 : 8;
-  constexpr int W  = (CODE == 0) ? 4 : (CODE == 1) ? 6 : (CODE == 2) ? 8 : (CODE == 3) ? 12 : 16;
+  constexpr int kS = (CODE == 0) ? 8 : (CODE == 1) ? 12 : (CODE == 2) ? 8 : (CODE == 3) ? 10
+                   : (CODE == 4) ? 12 : (CODE == 5) ? 7 : (CODE == 6) ? 8 : (CODE == 7) ? 10
+                   : (CODE == 8) ? 8 : (CODE == 9) ? 6 : (CODE == 10) ? 8 : (CODE == 11) ? 10
+                   : (CODE == 12) ? 8 : (CODE == 13) ? 6 : 8;
+  // Coarse words Wc (256-value ring). Window indices wrap over Wc, not
+  // the total W: fine words follow the coarse ring in the tile.
+  constexpr int W  = (CODE == 0) ? 4 : (CODE == 1) ? 6 : (CODE == 2) ? 8 : (CODE == 3) ? 10
+                   : (CODE == 4) ? 12 : (CODE == 5) ? 14 : (CODE == 6) ? 16 : (CODE == 7) ? 20
+                   : (CODE == 8) ? 16 : (CODE == 9) ? 12 : (CODE == 10) ? 16 : (CODE == 11) ? 20
+                   : (CODE == 12) ? 16 : (CODE == 13) ? 12 : 16;
   static const uint32_t K0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
   static const uint32_t K1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
+  constexpr int L = (CODE == 9 || CODE == 13) ? 24 : 32;
   int e = kS * (t + 1);
   off = e & 31;
   idx = ((e >> 5) + W - 1) % W;
@@ -35,6 +50,11 @@ __device__ __forceinline__ void decode_step_words(uint32_t w_idx, uint32_t w_nxt
                                                   uint32_t K0v, uint32_t K1v, uint32_t cw[4]) {
   uint32_t st = (off == 0) ? w_idx
                            : __funnelshift_l(w_nxt, w_idx, (unsigned)off);
+  if (CODE == 9 || CODE == 13) st &= 0x00FFFFFFu;  // L = 24
+  // Coarse families (FORMAT.md §2.1), dispatched on the ladder mode:
+  // 19=V16_LIN, 17=V16_TERN, 16=U4_V8, 1=Q2, 2=Q3, 3=Q4. Fine words
+  // are applied by the caller (decode_quad_fine); cw[] holds coarse
+  // values only. V=16 codes have 4 quads, V=8 have 2, V=4 have 1.
   if (CODE == 0) {  // fq0p5 V16_LIN
     uint32_t A = st * K0v;
     cw[0] = (A >> 0) & 0x03030303u;
@@ -52,14 +72,20 @@ __device__ __forceinline__ void decode_step_words(uint32_t w_idx, uint32_t w_nxt
     uint32_t A = st * K0v;
     cw[0] = A & 0x0F0F0F0Fu;
     cw[1] = (A >> 4) & 0x0F0F0F0Fu;
-  } else if (CODE == 3) {  // fq1p5 Q2
+    cw[2] = cw[3] = 0;
+  } else if (CODE == 3 || CODE == 4 || CODE == 5 || CODE == 8 || CODE == 9) {  // Q2
     uint32_t A = st * K0v, B = st * K1v;
     cw[0] = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
     cw[1] = B - 15u * ((B >> 4) & 0x0F0F0F0Fu);
-  } else {  // fq2 Q3
+    cw[2] = cw[3] = 0;
+  } else if (CODE == 6 || CODE == 7 || CODE == 10 || CODE == 11 || CODE == 12 || CODE == 13) {  // Q3
     uint32_t A = st * K0v, B = st * K1v;
     cw[0] = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (B & 0x0F0F0F0Fu);
-    cw[1] = 0;
+    cw[1] = cw[2] = cw[3] = 0;
+  } else {  // fq6 Q4
+    uint32_t A = st * K0v, B = st * K1v;
+    cw[0] = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (B - 15u * ((B >> 4) & 0x0F0F0F0Fu));
+    cw[1] = cw[2] = cw[3] = 0;
   }
 }
 
@@ -75,7 +101,7 @@ __device__ __forceinline__ void decode_step4_words(uint32_t w_idx, uint32_t w_nx
   uint32_t st = (off == 0) ? w_idx
                            : __funnelshift_l(w_nxt, w_idx, (unsigned)off);
   uint32_t A = st * K0v;
-  if (CODE == 1) A = A - ((A >> 1) & 0x55555555u);  // V16_TERN
+  if (CODE == 1) A = A - ((A >> 1) & 0x55555555u);  // V16_TERN (CODE 0/1 only)
   #pragma unroll
   for (int qi = 0; qi < 4; qi++) cw[qi] = (A >> (2 * qi)) & 0x03030303u;
 }
@@ -102,7 +128,7 @@ __device__ __forceinline__ void decode_pair(uint32_t w_idx1, uint32_t w_nxt1, in
                                             uint32_t K0v2, uint32_t K1v2,
                                             int lane, int qi_lo, int qi_hi,
                                             uint32_t& a_lo, uint32_t& a_hi) {
-  constexpr int V = (CODE == 0 || CODE == 1) ? 16 : (CODE == 2 || CODE == 3) ? 8 : 4;
+  constexpr int V = (CODE == 0 || CODE == 1) ? 16 : (CODE == 2 || CODE == 3 || CODE == 4) ? 8 : 4;
   const int tid = lane & 3;
   if (SHFL && V == 16) {
     uint32_t cw[4] = {0u, 0u, 0u, 0u};
@@ -152,7 +178,7 @@ __device__ __forceinline__ void mma_m8n8k16(int32_t d[2], uint32_t a, uint32_t b
 }
 template <int CODE>
 __device__ __forceinline__ void row_tid_to_step(int row, int tid, int& t, int& qi) {
-  constexpr int V = (CODE == 0 || CODE == 1) ? 16 : (CODE == 2 || CODE == 3) ? 8 : 4;
+  constexpr int V = (CODE == 0 || CODE == 1) ? 16 : (CODE == 2 || CODE == 3 || CODE == 4) ? 8 : 4;
   if (V == 16)      { t = row;         qi = tid; }
   else if (V == 8)  { t = 2 * row + (tid >> 1); qi = tid & 1; }
   else              { t = 4 * row + tid; qi = 0; }
@@ -214,16 +240,84 @@ template <int CODE>
 __device__ __forceinline__ uint32_t decode_quad(uint32_t w_idx, uint32_t w_nxt, int off,
                                                  uint32_t K0v, uint32_t K1v, int qi) {
   uint32_t st = __funnelshift_l(w_nxt, w_idx, (unsigned)off);
+  if (CODE == 9 || CODE == 13) st &= 0x00FFFFFFu;  // L = 24
   if (CODE == 0) { uint32_t A = st * K0v; return (A >> (2 * qi)) & 0x03030303u; }
   if (CODE == 1) { uint32_t S = st * K0v; S = S - ((S >> 1) & 0x55555555u);
                    return (S >> (2 * qi)) & 0x03030303u; }
   if (CODE == 2) { uint32_t A = st * K0v; return (A >> (4 * qi)) & 0x0F0F0F0Fu; }
-  if (CODE == 3) { if (qi == 0) { uint32_t A = st * K0v; return A - 15u * ((A >> 4) & 0x0F0F0F0Fu); }
-                   uint32_t B = st * K1v; return B - 15u * ((B >> 4) & 0x0F0F0F0Fu); }
-  uint32_t A = st * K0v, B = st * K1v;
-  return (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (B & 0x0F0F0F0Fu);
+  if (CODE == 3 || CODE == 4 || CODE == 5 || CODE == 8 || CODE == 9) {  // Q2
+    if (qi == 0) { uint32_t A = st * K0v; return A - 15u * ((A >> 4) & 0x0F0F0F0Fu); }
+    uint32_t B = st * K1v; return B - 15u * ((B >> 4) & 0x0F0F0F0Fu);
+  }
+  if (CODE == 6 || CODE == 7 || CODE == 10 || CODE == 11 || CODE == 12 || CODE == 13) {  // Q3
+    uint32_t A = st * K0v, B = st * K1v;
+    return (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (B & 0x0F0F0F0Fu);
+  }
+  uint32_t A = st * K0v, B = st * K1v;  // fq6 Q4
+  return (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (B - 15u * ((B >> 4) & 0x0F0F0F0Fu));
 }
 
+// Planar fine word for step t, byte v = lane v (FORMAT.md \u00a72.2). Reads
+// the fine words at `pw + Wc` (coarse ring first in the tile).
+template <int CODE>
+__device__ __forceinline__ uint32_t fine_word(const uint32_t* __restrict__ pw, int t) {
+  if (CODE == 8) {  // f_bits=1
+    return (pw[t >> 3] >> (t & 7)) & 0x01010101u;
+  }
+  if (CODE == 9 || CODE == 10 || CODE == 11) {  // f_bits=2
+    return (pw[t >> 2] >> (2 * (t & 3))) & 0x03030303u;
+  }
+  if (CODE == 12) {  // f_bits=3, 3 words per 8 steps
+    const int g = t >> 3, s = t & 7;
+    if (s == 0) return pw[3 * g] & 0x07070707u;
+    if (s == 1) return (pw[3 * g] >> 3) & 0x07070707u;
+    if (s == 2) return pw[3 * g + 1] & 0x07070707u;
+    if (s == 3) return (pw[3 * g + 1] >> 3) & 0x07070707u;
+    if (s == 4) return pw[3 * g + 2] & 0x07070707u;
+    if (s == 5) return (pw[3 * g + 2] >> 3) & 0x07070707u;
+    if (s == 6) return ((pw[3 * g] >> 6) & 0x03030303u) | ((pw[3 * g + 1] >> 4) & 0x04040404u);
+    return ((pw[3 * g + 1] >> 7) & 0x01010101u) | ((pw[3 * g + 2] >> 5) & 0x06060606u);
+  }
+  return (pw[t >> 1] >> (4 * (t & 1))) & 0x0F0F0F0Fu;  // f_bits=4 (fq5p5, fq6)
+}
+
+// Coarse quad + fine epilogue. sc/delta are code constants (see table in
+// header); for f_bits == 0 codes this is exactly decode_quad. Byte v of the
+// result is q = sc * coarse + delta * fine for V=4 codes (qi == 0 only).
+// For V=8/V=16 codes (all f_bits == 0) the fine term is absent.
+template <int CODE>
+__device__ __forceinline__ uint32_t decode_quad_fine(const uint32_t* __restrict__ w,
+                                                     int idx, int nxt, int off,
+                                                     uint32_t K0v, uint32_t K1v, int qi, int t) {
+  uint32_t cw = decode_quad<CODE>(__ldg(w + idx), __ldg(w + nxt), off, K0v, K1v, qi);
+  if (CODE < 8) return cw;
+  constexpr int Wc = (CODE == 8) ? 16 : (CODE == 9) ? 12 : (CODE == 10) ? 16 : (CODE == 11) ? 20 : (CODE == 12) ? 16 : (CODE == 13) ? 12 : 16;
+  constexpr int SC = (CODE == 12) ? 4 : (CODE == 13) ? 3 : 1;
+  constexpr int DELTA = (CODE == 8) ? 8 : (CODE == 9) ? 4 : (CODE == 10) ? 4 : (CODE == 11) ? 4 : (CODE == 12) ? 7 : (CODE == 13) ? 4 : 4;
+  uint32_t fw = fine_word<CODE>(w + Wc, t);
+  // Per-byte combine: q_byte = SC * c_byte + DELTA * f_byte.
+  uint32_t r = 0;
+  #pragma unroll
+  for (int e = 0; e < 4; e++) {
+    uint32_t qv = SC * ((cw >> (8 * e)) & 0xFFu) + DELTA * ((fw >> (8 * e)) & 0xFFu);
+    r |= qv << (8 * e);
+  }
+  return r;
+}
+
+// Signed-s8 lowering for q > 127 (fq5/fq5p5/fq6): dp4a/mma need s8 inputs.
+// (q ^ 0x80) reinterpreted as int8 is exactly q - 128 for every q, so
+// sum_s8 = sum_q - 128 * sum(a8) = sum_q - 128 * centre_term[tok], and
+// the factored epilogue is exact with centre_eff = centre - 128:
+//   sum_q - centre*ct == sum_s8 - (centre - 128)*ct.
+template <int CODE>
+__device__ __forceinline__ uint32_t decode_quad_s8(const uint32_t* __restrict__ w,
+                                                   int idx, int nxt, int off,
+                                                   uint32_t K0v, uint32_t K1v, int qi, int t) {
+  if (CODE >= 12) return decode_quad_fine<CODE>(w, idx, nxt, off, K0v, K1v, qi, t) ^ 0x80808080u;
+  if (CODE >= 8) return decode_quad_fine<CODE>(w, idx, nxt, off, K0v, K1v, qi, t);
+  return decode_quad<CODE>(__ldg(w + idx), __ldg(w + nxt), off, K0v, K1v, qi);
+}
 
 // ---------- M=8 xN no-shfl (winner: XTILES=4) ----------
 template <int CODE, int WARPS, int XTILES>
@@ -233,7 +327,8 @@ fitq2_m8_xnv_kernel(const uint32_t* __restrict__ streams, const float* __restric
                     const double* __restrict__ centre_term, float unit, float centre,
                     int N, int K, size_t streams_expert_stride, size_t srow_expert_stride,
                     size_t out_expert_stride, float* __restrict__ out) {
-  constexpr int W = (CODE == 0) ? 4 : (CODE == 1) ? 6 : (CODE == 2) ? 8 : (CODE == 3) ? 12 : 16;
+  constexpr int W = (CODE == 0) ? 4 : (CODE == 1) ? 6 : (CODE == 2) ? 8 : (CODE == 3) ? 10 : (CODE == 4) ? 12 : (CODE == 5) ? 14 : (CODE == 6) ? 16 : (CODE == 7) ? 20 : (CODE == 8) ? 24 : (CODE == 9) ? 28 : (CODE == 10) ? 32 : (CODE == 11) ? 36 : (CODE == 12) ? 40 : (CODE == 13) ? 44 : 48;
+  const float centre_eff = (CODE >= 12) ? (centre - 128.0f) : centre;  // s8 xor lowering
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int i = blockIdx.x * XTILES;
@@ -258,9 +353,14 @@ fitq2_m8_xnv_kernel(const uint32_t* __restrict__ streams, const float* __restric
   const size_t stride_j = (size_t)num_ntiles * W;
   uint32_t cur[XTILES][4];  // [tile][idx1,nxt1,idx2,nxt2]
   uint32_t nxt_buf[XTILES][4];
+  // Fine words are loaded per (tile, step) on demand inside decode_quad_fine
+  // via the tile base pointer; keep the base for the current ktile.
+  const uint32_t* tile_base[XTILES];
+  const uint32_t* tile_base_next[XTILES];
   #pragma unroll
   for (int s = 0; s < XTILES; s++) {
     const uint32_t* wp = wtiles + (size_t)(j0 >> 3) * (8 * num_ntiles * W) + (size_t)(i + s) * W;
+    tile_base[s] = wp;
     cur[s][0] = __ldg(wp + idx1); cur[s][1] = __ldg(wp + nxt1);
     cur[s][2] = __ldg(wp + idx2); cur[s][3] = __ldg(wp + nxt2);
     if (j0 + 1 < j0 + per) {
@@ -280,8 +380,8 @@ fitq2_m8_xnv_kernel(const uint32_t* __restrict__ streams, const float* __restric
       uint32_t b = __ldg(bpp); bpp += 32;
       #pragma unroll
       for (int s = 0; s < XTILES; s++) {
-        uint32_t a_lo = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, qi_lo);
-        uint32_t a_hi = decode_quad<CODE>(cur[s][2], cur[s][3], off2, K0v2, K1v2, qi_hi);
+        uint32_t a_lo = decode_quad_s8<CODE>(tile_base[s], idx1, nxt1, off1, K0v1, K1v1, qi_lo, t_lo);
+        uint32_t a_hi = decode_quad_s8<CODE>(tile_base[s], idx2, nxt2, off2, K0v2, K1v2, qi_hi, t_hi);
         int32_t lo[2] = {d[s][0], d[s][1]}, hi[2] = {d[s][2], d[s][3]};
         mma_m8n8k16(lo, b, a_lo, lo);
         mma_m8n8k16(hi, b, a_hi, hi);
@@ -294,11 +394,15 @@ if (abs_kt + 2 < j0 + per) {
                                + (size_t)((abs_kt + 2) & 7) * num_ntiles * W + (size_t)(i + s) * W;
           p[0] = __ldg(wp + idx1); p[1] = __ldg(wp + nxt1);
           p[2] = __ldg(wp + idx2); p[3] = __ldg(wp + nxt2);
+          tile_base_next[s] = wp;
+        } else {
+          tile_base_next[s] = tile_base[s];
         }
         cur[s][0] = nxt_buf[s][0]; cur[s][1] = nxt_buf[s][1];
         cur[s][2] = nxt_buf[s][2]; cur[s][3] = nxt_buf[s][3];
         nxt_buf[s][0] = p[0]; nxt_buf[s][1] = p[1];
         nxt_buf[s][2] = p[2]; nxt_buf[s][3] = p[3];
+        tile_base[s] = tile_base_next[s];
       }
     }
     double sc = (double)scales[(size_t)g * num_kb + kb];
@@ -323,7 +427,7 @@ if (abs_kt + 2 < j0 + per) {
     for (int w2 = 0; w2 < WARPS; w2++) sum += smem[w2][s][r][tok];
     float sr = __ldg(s_row + (size_t)e * srow_expert_stride + (size_t)(i + s) * 16 + r);
     out[((size_t)e * 8 + tok) * out_expert_stride + (size_t)(i + s) * 16 + r] =
-        (float)(sr * unit * (sum - (double)centre * centre_term[tok]));
+        (float)(sr * unit * (sum - (double)centre_eff * centre_term[tok]));
   }
 }
 
@@ -338,8 +442,9 @@ fitq2_m1_x2_kernel(const uint32_t* __restrict__ streams, const float* __restrict
                    const double* __restrict__ centre_term, float unit, float centre,
                    int N, int K, size_t streams_expert_stride, size_t srow_expert_stride,
                    size_t out_expert_stride, float* __restrict__ out) {
-  constexpr int W = (CODE == 0) ? 4 : (CODE == 1) ? 6 : (CODE == 2) ? 8 : (CODE == 3) ? 12 : 16;
-  constexpr int V = (CODE == 0 || CODE == 1) ? 16 : (CODE == 2 || CODE == 3) ? 8 : 4;
+  constexpr int W = (CODE == 0) ? 4 : (CODE == 1) ? 6 : (CODE == 2) ? 8 : (CODE == 3) ? 10 : (CODE == 4) ? 12 : (CODE == 5) ? 14 : (CODE == 6) ? 16 : (CODE == 7) ? 20 : (CODE == 8) ? 24 : (CODE == 9) ? 28 : (CODE == 10) ? 32 : (CODE == 11) ? 36 : (CODE == 12) ? 40 : (CODE == 13) ? 44 : 48;
+  constexpr int V = (CODE == 0 || CODE == 1) ? 16 : (CODE == 2 || CODE == 3 || CODE == 4) ? 8 : 4;
+  const float centre_eff = (CODE >= 12) ? (centre - 128.0f) : centre;  // s8 xor lowering
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int i = (blockIdx.x << 1), e = blockIdx.y;
@@ -367,9 +472,11 @@ fitq2_m1_x2_kernel(const uint32_t* __restrict__ streams, const float* __restrict
   __syncthreads();
   const size_t stride_j = (size_t)num_ntiles * W;
   uint32_t cur[2][4], nxtb[2][4];
+  const uint32_t* tb[2]; const uint32_t* tb_next[2];
   #pragma unroll
   for (int s = 0; s < 2; s++) {
     const uint32_t* wp = wtiles + (size_t)(j0 >> 3) * (8 * num_ntiles * W) + (size_t)(i + s) * W;
+    tb[s] = wp;
     cur[s][0] = __ldg(wp + idx1); cur[s][1] = __ldg(wp + nxt1);
     if (V == 4) { cur[s][2] = __ldg(wp + idx2); cur[s][3] = __ldg(wp + nxt2); }
     if (j0 + 1 < j0 + per) {
@@ -392,7 +499,10 @@ if (abs_kt + 2 < j0 + per) {
                                + (size_t)((abs_kt + 2) & 7) * num_ntiles * W + (size_t)(i + s) * W;
           p[0] = __ldg(wp + idx1); p[1] = __ldg(wp + nxt1);
           if (V == 4) { p[2] = __ldg(wp + idx2); p[3] = __ldg(wp + nxt2); }
-        }
+          tb_next[s] = wp;
+        } else { tb_next[s] = tb[s]; }
+        // V=16/8 never have f_bits; V=4 (fine codes) use the s8 epilogue
+        // with centre shifted by 128 in the kernel epilogue below.
         if (V == 16) {
           int half = lane & 1;
           uint32_t q1 = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, 2 * half);
@@ -407,14 +517,15 @@ if (abs_kt + 2 < j0 + per) {
           acc[s][0] = __dp4a((int)q2, (int)__ldg(ap + 2 * half + 1), acc[s][0]);
         } else {
           int aw = lane & 3;
-          uint32_t q1 = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, 0);
-          uint32_t q2 = decode_quad<CODE>(cur[s][2], cur[s][3], off2, K0v2, K1v2, 0);
+          uint32_t q1 = decode_quad_s8<CODE>(tb[s], idx1, nxt1, off1, K0v1, K1v1, 0, lane);
+          uint32_t q2 = decode_quad_s8<CODE>(tb[s], idx2, nxt2, off2, K0v2, K1v2, 0, lane + 32);
           acc[s][0] = __dp4a((int)q1, (int)__ldg(ap + aw), acc[s][0]);
           acc[s][1] = __dp4a((int)q2, (int)__ldg(ap + aw), acc[s][1]);
         }
         cur[s][0] = nxtb[s][0]; cur[s][1] = nxtb[s][1];
         cur[s][2] = nxtb[s][2]; cur[s][3] = nxtb[s][3];
         nxtb[s][0] = p[0]; nxtb[s][1] = p[1]; nxtb[s][2] = p[2]; nxtb[s][3] = p[3];
+        tb[s] = tb_next[s];
       }
       ap += 4;
     }
@@ -459,7 +570,7 @@ if (abs_kt + 2 < j0 + per) {
         sum += (V == 4) ? smem[w2][r & 7][2 * s + ((r >> 3) & 1)] : smem[w2][r][s];
       float sr = __ldg(s_row + (size_t)e * srow_expert_stride + (size_t)(i + s) * 16 + r);
       out[(size_t)e * out_expert_stride + (size_t)(i + s) * 16 + r] =
-          (float)(sr * unit * (sum - (double)centre * centre_term[0]));
+          (float)(sr * unit * (sum - (double)centre_eff * centre_term[0]));
     }
   }
 }
@@ -476,8 +587,9 @@ fitq2_m4_kernel(const uint32_t* __restrict__ streams, const float* __restrict__ 
                 const double* __restrict__ centre_term, float unit, float centre,
                 int N, int K, size_t streams_expert_stride, size_t srow_expert_stride,
                 size_t out_expert_stride, float* __restrict__ out) {
-  constexpr int W = (CODE == 0) ? 4 : (CODE == 1) ? 6 : (CODE == 2) ? 8 : (CODE == 3) ? 12 : 16;
-  constexpr int V = (CODE == 0 || CODE == 1) ? 16 : (CODE == 2 || CODE == 3) ? 8 : 4;
+  constexpr int W = (CODE == 0) ? 4 : (CODE == 1) ? 6 : (CODE == 2) ? 8 : (CODE == 3) ? 10 : (CODE == 4) ? 12 : (CODE == 5) ? 14 : (CODE == 6) ? 16 : (CODE == 7) ? 20 : (CODE == 8) ? 24 : (CODE == 9) ? 28 : (CODE == 10) ? 32 : (CODE == 11) ? 36 : (CODE == 12) ? 40 : (CODE == 13) ? 44 : 48;
+  constexpr int V = (CODE == 0 || CODE == 1) ? 16 : (CODE == 2 || CODE == 3 || CODE == 4) ? 8 : 4;
+  const float centre_eff = (CODE >= 12) ? (centre - 128.0f) : centre;  // s8 xor lowering
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int i = blockIdx.x, e = blockIdx.y;
@@ -591,7 +703,7 @@ fitq2_m4_kernel(const uint32_t* __restrict__ streams, const float* __restrict__ 
     for (int w2 = 0; w2 < WARPS; w2++) s += smem[w2][r][tok];
     float sr = __ldg(s_row + (size_t)e * srow_expert_stride + (size_t)i * 16 + r);
     out[((size_t)e * 4 + tok) * out_expert_stride + (size_t)i * 16 + r] =
-        (float)(sr * unit * (s - (double)centre * centre_term[tok]));
+        (float)(sr * unit * (s - (double)centre_eff * centre_term[tok]));
   }
 }
 
@@ -599,8 +711,8 @@ fitq2_m4_kernel(const uint32_t* __restrict__ streams, const float* __restrict__ 
 template <int CODE>
 __global__ void decode_kernel(const uint32_t* __restrict__ streams, uint8_t* __restrict__ qout,
                               int ntiles) {
-  constexpr int W = (CODE == 0) ? 4 : (CODE == 1) ? 6 : (CODE == 2) ? 8 : (CODE == 3) ? 12 : 16;
-  constexpr int V = (CODE == 0 || CODE == 1) ? 16 : (CODE == 2 || CODE == 3) ? 8 : 4;
+  constexpr int W = (CODE == 0) ? 4 : (CODE == 1) ? 6 : (CODE == 2) ? 8 : (CODE == 3) ? 10 : (CODE == 4) ? 12 : (CODE == 5) ? 14 : (CODE == 6) ? 16 : (CODE == 7) ? 20 : (CODE == 8) ? 24 : (CODE == 9) ? 28 : (CODE == 10) ? 32 : (CODE == 11) ? 36 : (CODE == 12) ? 40 : (CODE == 13) ? 44 : 48;
+  constexpr int V = (CODE == 0 || CODE == 1) ? 16 : (CODE == 2 || CODE == 3 || CODE == 4) ? 8 : 4;
   const int tile = blockIdx.x;
   const int lane = threadIdx.x;
   if (tile >= ntiles) return;
@@ -631,12 +743,79 @@ __global__ void decode_kernel(const uint32_t* __restrict__ streams, uint8_t* __r
   } else {
     step_params<CODE>(lane, idx1, nxt1, off1, K0v1, K1v1);
     step_params<CODE>(lane + 32, idx2, nxt2, off2, K0v2, K1v2);
-    uint32_t cw[4];
-    decode_step<CODE>(w, idx1, nxt1, off1, K0v1, K1v1, cw);
+    uint32_t c1 = decode_quad_fine<CODE>(w, idx1, nxt1, off1, K0v1, K1v1, 0, lane);
+    uint32_t c2 = decode_quad_fine<CODE>(w, idx2, nxt2, off2, K0v2, K1v2, 0, lane + 32);
     #pragma unroll
-    for (int e2 = 0; e2 < 4; e2++) out[lane * 4 + e2] = (uint8_t)(cw[0] >> (8 * e2)) & 0xFFu;
-    decode_step<CODE>(w, idx2, nxt2, off2, K0v2, K1v2, cw);
+    for (int e2 = 0; e2 < 4; e2++) out[lane * 4 + e2] = (uint8_t)(c1 >> (8 * e2)) & 0xFFu;
     #pragma unroll
-    for (int e2 = 0; e2 < 4; e2++) out[(lane + 32) * 4 + e2] = (uint8_t)(cw[0] >> (8 * e2)) & 0xFFu;
+    for (int e2 = 0; e2 < 4; e2++) out[(lane + 32) * 4 + e2] = (uint8_t)(c2 >> (8 * e2)) & 0xFFu;
   }
 }
+
+// Explicit instantiations: templates emit no code until instantiated, so
+// without these the fatbin carried only quantize_kernel and the driver
+// lookup for decode_kernel / fitq2_m8_xnv_kernel / fitq2_m1_x2_kernel /
+// fitq2_m4_kernel failed at load. WARPS=4 matches fitq2_gpu::default_warps;
+// CODE 0..14 = fq0p5..fq6 (fitq2_gpu::code_index). All 13 codes used by
+// the 2.60bpw checkpoint are instantiated; fq4p5 (11) is included for
+// completeness even though the checkpoint does not use it.
+template __global__ void decode_kernel<0>(const uint32_t*, uint8_t*, int);
+template __global__ void decode_kernel<1>(const uint32_t*, uint8_t*, int);
+template __global__ void decode_kernel<2>(const uint32_t*, uint8_t*, int);
+template __global__ void decode_kernel<3>(const uint32_t*, uint8_t*, int);
+template __global__ void decode_kernel<4>(const uint32_t*, uint8_t*, int);
+template __global__ void decode_kernel<5>(const uint32_t*, uint8_t*, int);
+template __global__ void decode_kernel<6>(const uint32_t*, uint8_t*, int);
+template __global__ void decode_kernel<7>(const uint32_t*, uint8_t*, int);
+template __global__ void decode_kernel<8>(const uint32_t*, uint8_t*, int);
+template __global__ void decode_kernel<9>(const uint32_t*, uint8_t*, int);
+template __global__ void decode_kernel<10>(const uint32_t*, uint8_t*, int);
+template __global__ void decode_kernel<11>(const uint32_t*, uint8_t*, int);
+template __global__ void decode_kernel<12>(const uint32_t*, uint8_t*, int);
+template __global__ void decode_kernel<13>(const uint32_t*, uint8_t*, int);
+template __global__ void decode_kernel<14>(const uint32_t*, uint8_t*, int);
+template __global__ void fitq2_m8_xnv_kernel<0, 4, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m8_xnv_kernel<1, 4, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m8_xnv_kernel<2, 4, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m8_xnv_kernel<3, 4, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m8_xnv_kernel<4, 4, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m8_xnv_kernel<5, 4, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m8_xnv_kernel<6, 4, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m8_xnv_kernel<7, 4, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m8_xnv_kernel<8, 4, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m8_xnv_kernel<9, 4, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m8_xnv_kernel<10, 4, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m8_xnv_kernel<11, 4, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m8_xnv_kernel<12, 4, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m8_xnv_kernel<13, 4, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m8_xnv_kernel<14, 4, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m1_x2_kernel<0, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m1_x2_kernel<1, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m1_x2_kernel<2, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m1_x2_kernel<3, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m1_x2_kernel<4, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m1_x2_kernel<5, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m1_x2_kernel<6, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m1_x2_kernel<7, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m1_x2_kernel<8, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m1_x2_kernel<9, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m1_x2_kernel<10, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m1_x2_kernel<11, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m1_x2_kernel<12, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m1_x2_kernel<13, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m1_x2_kernel<14, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m4_kernel<0, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m4_kernel<1, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m4_kernel<2, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m4_kernel<3, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m4_kernel<4, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m4_kernel<5, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m4_kernel<6, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m4_kernel<7, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m4_kernel<8, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m4_kernel<9, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m4_kernel<10, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m4_kernel<11, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m4_kernel<12, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m4_kernel<13, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+template __global__ void fitq2_m4_kernel<14, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);

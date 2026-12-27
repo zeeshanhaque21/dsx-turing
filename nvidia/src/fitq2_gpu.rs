@@ -34,14 +34,26 @@ pub const KERNEL_M8_XNV: &str = "fitq2_m8_xnv_kernel";
 pub const KERNEL_M1_X2: &str = "fitq2_m1_x2_kernel";
 pub const KERNEL_M4: &str = "fitq2_m4_kernel";
 
-/// Code indices in the `.cu` (`CODE` template parameter).
+/// Code indices in the `.cu` (`CODE` template parameter): the 15-code
+/// FORMAT.md §2 ladder. All 13 codes used by the 2.60bpw checkpoint are
+/// instantiated (fq4p5 included for completeness).
 pub fn code_index(desc: CodeDesc) -> Option<i32> {
     match desc.name {
         "fq0p5" => Some(0),
         "fq0p75" => Some(1),
         "fq1" => Some(2),
-        "fq1p5" => Some(3),
-        "fq2" => Some(4),
+        "fq1p25" => Some(3),
+        "fq1p5" => Some(4),
+        "fq1p75" => Some(5),
+        "fq2" => Some(6),
+        "fq2p5" => Some(7),
+        "fq3" => Some(8),
+        "fq3p5" => Some(9),
+        "fq4" => Some(10),
+        "fq4p5" => Some(11),
+        "fq5" => Some(12),
+        "fq5p5" => Some(13),
+        "fq6" => Some(14),
         _ => None,
     }
 }

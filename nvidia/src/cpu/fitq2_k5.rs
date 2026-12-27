@@ -44,8 +44,20 @@ pub const LINKED: bool = cfg!(fitq2_cpu);
 
 /// Build the C-side code descriptor for a Rust [`CodeDesc`].
 pub fn fq2_code_c(desc: CodeDesc) -> Fq2Code {
+    // `desc.name` is a Rust `&str` (not NUL-terminated); the C kernels
+    // dispatch on `strcmp(name, ...)`, so use NUL-terminated `c"..."`
+    // literals here. Without this, `matvec_k5_range`/`decode_tile_repacked`
+    // fell through to the last (fq0p75) branch.
+    let name: *const std::os::raw::c_char = match desc.name {
+        "fq0p5" => c"fq0p5".as_ptr(),
+        "fq0p75" => c"fq0p75".as_ptr(),
+        "fq1" => c"fq1".as_ptr(),
+        "fq1p5" => c"fq1p5".as_ptr(),
+        "fq2" => c"fq2".as_ptr(),
+        _ => c"fq0p75".as_ptr(),
+    };
     Fq2Code {
-        name: desc.name.as_ptr() as *const std::os::raw::c_char,
+        name,
         mode_id: desc.mode_id as i32,
         v: desc.v as i32,
         l: desc.l as i32,
@@ -62,7 +74,7 @@ pub fn fq2_code_c(desc: CodeDesc) -> Fq2Code {
 #[cfg(fitq2_cpu)]
 mod ffi {
     use super::*;
-    extern "C" {
+    unsafe extern "C" {
         pub fn repack_tiles(src: *const u32, dst: *mut u8, ntiles: i32, w: i32);
         pub fn decode_tile_repacked(c: *const Fq2Code, tile: *const u8, q16: *mut u8);
         pub fn matvec_k5_range(
@@ -79,14 +91,6 @@ mod ffi {
         pub fn quantize_a7_block128_sums(x: *const f32, n: i32, a_out: *mut i8, scale_out: *mut f32, sum_a_out: *mut i32);
         pub fn decode_ring_v2(c: *const Fq2Code, w: *const u32, ring_vals: i32, out_q: *mut u8);
     }
-}
-
-/// Whether a 2-bit shadow for `fq0p5`/`fq0p75` is pending. The shadow
-/// format is not yet reported; this stays `false` and the kernels run
-/// without it. When it lands, decode the shadow ring into the same
-/// accumulator before the factored-centre epilogue and flip this flag.
-pub fn fitq2_shadow_pending(code: CodeDesc) -> bool {
-    matches!(code.name, "fq0p5" | "fq0p75")
 }
 
 /// Repack `streams` tiles (`u32` words, `input_major` order) to the
@@ -293,26 +297,24 @@ mod tests {
         // Reference: decode each ktile ring, dot, factored-centre epilogue.
         let mut expected = vec![0.0f32; n];
         let mut q = vec![0u8; 256];
-        for kt in 0..(k / 16) {
-            dsx_core::fitq2::decode_ring_v2(desc, &streams[kt * desc.w..(kt + 1) * desc.w], 256, &mut q);
-            for r in 0..16 {
-                let mut dot = 0i32;
+        // Accumulate the integer dot over all 8 k-tiles of the 128-block
+        // first, then apply the factored-centre epilogue ONCE (epi1 does
+        // this per block, not per k-tile).
+        for r in 0..16 {
+            let mut dot = 0i32;
+            for kt in 0..(k / 16) {
+                // Tile-major (row, col) layout, as matvec_k5_range expects:
+                // decode_ring_v2 writes ring order out_q[t*V+v], so use
+                // decode_tile_q (the (p>>4, p&15) remap), not the raw ring.
+                q.copy_from_slice(&fitq2::decode_tile_q(desc, &streams[kt * desc.w..(kt + 1) * desc.w]));
                 for j in 0..16 {
                     dot += q[r * 16 + j] as i32 * a[kt * 16 + j] as i32;
                 }
-                expected[r] += fitq2::epilogue_f32(desc, s_row[r], ascale[0], dot, asum[0]);
             }
+            expected[r] += fitq2::epilogue_f32(desc, s_row[r], ascale[0], dot, asum[0]);
         }
         for (got, exp) in y.iter().zip(&expected) {
             assert!((got - exp).abs() <= 1e-6 * exp.abs().max(1.0), "{got} vs {exp}");
         }
-    }
-
-    #[test]
-    fn shadow_hook_only_for_low_codes() {
-        assert!(fitq2_shadow_pending(code_by_name("fq0p5").unwrap()));
-        assert!(fitq2_shadow_pending(code_by_name("fq0p75").unwrap()));
-        assert!(!fitq2_shadow_pending(code_by_name("fq1").unwrap()));
-        assert!(CODES.iter().all(|c| fitq2_shadow_pending(*c) == matches!(c.name, "fq0p5" | "fq0p75")));
     }
 }

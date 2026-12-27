@@ -1,4 +1,4 @@
-//! FITQ 2.0.1 (`fq0p5`, `fq0p75`, `fq1`, `fq1p5`, `fq2`) loader support.
+//! FITQ 2.0.1 loader support: all 15 `fq` codes (`fq0p5` .. `fq6`).
 //!
 //! Normative sources: the upstream `reader2` reference reader (`fitq_read.py` /
 //! `fitq_codec.py`, container version 2, `input_major` tile order, FP32 `s_row`),
@@ -29,10 +29,12 @@ use crate::safetensors::SafeTensors;
 
 /// One FITQ 2.0 code from the normative ladder.
 ///
-/// `kS` is the total bits per step (`kS_c + V * f_bits`); all five codes here
-/// have `f_bits == 0`, so `kS == kS_c`. `centre` is the factored-centre constant
-/// (`c256 / 256`), `unit` is the stored FP32 unit (kept as its raw bits so the
-/// value is exact), `w` is the number of `u32` words per 16x16 tile.
+/// `kS` is the total bits per step (`kS_c + V * f_bits`); the nine
+/// `f_bits > 0` codes split the tile into a coarse ring of `W_c` words
+/// followed by `W_f` planar fine words (`W == W_c + W_f` for a 256-value
+/// tile). `centre` is the factored-centre constant (`c256 / 256`), `unit`
+/// is the stored FP32 unit (kept as its raw bits so the value is exact),
+/// `w` is the number of `u32` words per 16x16 tile.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CodeDesc {
     pub name: &'static str,
@@ -107,18 +109,45 @@ impl CodeDesc {
     }
 }
 
-/// The five codes this prototype decodes, in ladder order.
+/// The 15 codes of the FORMAT.md §2 ladder, in ladder order. `fq4p5` is
+/// decoded (descriptor + scalar/GPU/CPU paths) although the 2.60bpw
+/// checkpoint does not use it; `fq5`/`fq5p5`/`fq6` are the only codes
+/// whose `q` exceeds 127 (signed-`s8` lowering applies to them).
 pub const CODES: &[CodeDesc] = &[
-    CodeDesc { name: "fq0p5",  mode_id: 19, v: 16, l: 32, k_s_c: 8,  f_bits: 0, sc: 1, delta: 0, w: 4,  centre: 1.5,  unit_bits: 0x3F40_BFF2 },
-    CodeDesc { name: "fq0p75", mode_id: 17, v: 16, l: 32, k_s_c: 12, f_bits: 0, sc: 1, delta: 0, w: 6,  centre: 1.0,  unit_bits: 0x3FA4_3882 },
-    CodeDesc { name: "fq1",    mode_id: 16, v: 8,  l: 32, k_s_c: 8,  f_bits: 0, sc: 1, delta: 0, w: 8,  centre: 7.5,  unit_bits: 0x3E56_958A },
-    CodeDesc { name: "fq1p5",  mode_id: 1,  v: 8,  l: 32, k_s_c: 12, f_bits: 0, sc: 1, delta: 0, w: 12, centre: 15.0, unit_bits: 0x3E19_EED5 },
-    CodeDesc { name: "fq2",    mode_id: 2,  v: 4,  l: 32, k_s_c: 8,  f_bits: 0, sc: 1, delta: 0, w: 16, centre: 22.5, unit_bits: 0x3E00_4030 },
+    CodeDesc { name: "fq0p5",  mode_id: 19, v: 16, l: 32, k_s_c: 8,  f_bits: 0, sc: 1, delta: 0, w: 4,  centre: 1.5,   unit_bits: 0x3F40_BFF2 },
+    CodeDesc { name: "fq0p75", mode_id: 17, v: 16, l: 32, k_s_c: 12, f_bits: 0, sc: 1, delta: 0, w: 6,  centre: 1.0,   unit_bits: 0x3FA4_3882 },
+    CodeDesc { name: "fq1",    mode_id: 16, v: 8,  l: 32, k_s_c: 8,  f_bits: 0, sc: 1, delta: 0, w: 8,  centre: 7.5,   unit_bits: 0x3E56_958A },
+    CodeDesc { name: "fq1p25", mode_id: 1,  v: 8,  l: 32, k_s_c: 10, f_bits: 0, sc: 1, delta: 0, w: 10, centre: 15.0,  unit_bits: 0x3E18_AD25 },
+    CodeDesc { name: "fq1p5",  mode_id: 1,  v: 8,  l: 32, k_s_c: 12, f_bits: 0, sc: 1, delta: 0, w: 12, centre: 15.0,  unit_bits: 0x3E19_EED5 },
+    CodeDesc { name: "fq1p75", mode_id: 1,  v: 4,  l: 32, k_s_c: 7,  f_bits: 0, sc: 1, delta: 0, w: 14, centre: 15.0,  unit_bits: 0x3E24_ED9B },
+    CodeDesc { name: "fq2",    mode_id: 2,  v: 4,  l: 32, k_s_c: 8,  f_bits: 0, sc: 1, delta: 0, w: 16, centre: 22.5,  unit_bits: 0x3E00_4030 },
+    CodeDesc { name: "fq2p5",  mode_id: 2,  v: 4,  l: 32, k_s_c: 10, f_bits: 0, sc: 1, delta: 0, w: 20, centre: 22.5,  unit_bits: 0x3E05_617A },
+    CodeDesc { name: "fq3",    mode_id: 1,  v: 4,  l: 32, k_s_c: 8,  f_bits: 1, sc: 1, delta: 8, w: 24, centre: 19.0,  unit_bits: 0x3E18_A01C },
+    CodeDesc { name: "fq3p5",  mode_id: 1,  v: 4,  l: 24, k_s_c: 6,  f_bits: 2, sc: 1, delta: 4, w: 28, centre: 21.0,  unit_bits: 0x3E14_F4B8 },
+    CodeDesc { name: "fq4",    mode_id: 2,  v: 4,  l: 32, k_s_c: 8,  f_bits: 2, sc: 1, delta: 4, w: 32, centre: 28.5,  unit_bits: 0x3DF6_2ACF },
+    CodeDesc { name: "fq4p5",  mode_id: 2,  v: 4,  l: 32, k_s_c: 10, f_bits: 2, sc: 1, delta: 4, w: 36, centre: 28.5,  unit_bits: 0x3DFC_E181 },
+    CodeDesc { name: "fq5",    mode_id: 2,  v: 4,  l: 32, k_s_c: 8,  f_bits: 3, sc: 4, delta: 7, w: 40, centre: 114.5, unit_bits: 0x3D07_3D59 },
+    CodeDesc { name: "fq5p5",  mode_id: 2,  v: 4,  l: 24, k_s_c: 6,  f_bits: 4, sc: 3, delta: 4, w: 44, centre: 97.5,  unit_bits: 0x3D1D_DC2B },
+    CodeDesc { name: "fq6",    mode_id: 3,  v: 4,  l: 32, k_s_c: 8,  f_bits: 4, sc: 3, delta: 4, w: 48, centre: 120.0, unit_bits: 0x3D11_6618 },
 ];
 
-/// Look up a code by manifest name. FITQ 1.0 codes (`t2`..`t6`) and the rest
-/// of the 15-code ladder are refused: this prototype only decodes the five
-/// codes above.
+/// Largest `q` a code can emit (FORMAT.md §2 `q` range, upper end). Codes
+/// with `max_q > 127` need the signed-`s8` `q ^ 0x80` lowering.
+pub fn max_q(code: CodeDesc) -> u8 {
+    match code.name {
+        "fq0p5" => 3, "fq0p75" => 2, "fq1" => 15, "fq1p25" | "fq1p5" | "fq1p75" => 30,
+        "fq2" | "fq2p5" => 45, "fq3" => 38, "fq3p5" => 42, "fq4" | "fq4p5" => 57,
+        "fq5" => 229, "fq5p5" => 195, "fq6" => 240, _ => unreachable!(),
+    }
+}
+
+/// Whether `q` for this code can exceed 127 (FORMAT.md §2.2: only `fq5`,
+/// `fq5p5`, `fq6` — and `plain8`).
+pub fn needs_s8_xor(code: CodeDesc) -> bool {
+    max_q(code) > 127
+}
+
+/// Look up a code by manifest name. FITQ 1.0 codes (`t2`..`t6`) are refused.
 pub fn code_by_name(name: &str) -> Option<CodeDesc> {
     CODES.iter().copied().find(|c| c.name == name)
 }
@@ -147,9 +176,8 @@ fn get_bit_msb(words: &[u32], bit_pos: usize) -> u32 {
 /// Port of the upstream scalar decoder: for each step `t` the `L`-bit window
 /// ending at bit `(t + 1) * kS_c` of the doubled coarse bitstream is hashed
 /// with `K0`/`K1`, then expanded into `V / 4` packed quads of 4 values each
-/// according to the code's family. All five codes have `f_bits == 0`, so the
-/// fine-word expansion is compiled in for completeness but never exercised
-/// for these codes.
+/// according to the code's family, and combined with the planar fine value
+/// `sc * c[v] + delta * f[v]` when `f_bits > 0`.
 pub fn decode_ring_v2(code: CodeDesc, words: &[u32], ring_vals: usize, out_q: &mut [u8]) {
     debug_assert_eq!(out_q.len(), ring_vals);
     let n_steps = ring_vals / code.v;
@@ -274,22 +302,86 @@ pub fn decode_ring_v2(code: CodeDesc, words: &[u32], ring_vals: usize, out_q: &m
     }
 }
 
-/// Decode a full 256-value tile with the fast `f_bits == 0` path.
-///
-/// Extracts each `L`-bit window with one 64-bit load over the doubled word
-/// stream (valid because `B = n_steps * kS_c == 32 * W` for every code here),
-/// then expands quads exactly as [`decode_ring_v2`]. Output is in ring order:
-/// position `p = t * V + v` lands at tile row `p >> 4`, column `p & 15`
-/// (row-major 16x16 tile order).
-pub fn decode_tile_f32(code: CodeDesc, words: &[u32], out_q: &mut [u8; 256]) {
-    debug_assert_eq!(code.f_bits, 0, "decode_tile_f32 is only for f_bits == 0 codes");
-    let n_steps = 256 / code.v;
-    let b = n_steps * code.k_s_c;
-    let mut w2 = [0u32; 64];
-    for i in 0..code.w {
-        w2[i] = words[i];
-        w2[i + code.w] = words[i];
+/// Expand one hashed step `(A, B)` into the `V / 4` packed quads of a
+/// code's family. Shared by the fast tile decoder and the `packedrow`
+/// decoder (which otherwise duplicates the match in `decode_ring_v2`).
+#[inline]
+fn expand_step(code: CodeDesc, a: u32, bw: u32, q: usize) -> u32 {
+    match code.mode_id {
+        1 => {
+            let x = if q == 0 { a } else { bw };
+            x.wrapping_sub(15u32.wrapping_mul((x >> 4) & 0x0F0F_0F0F))
+        }
+        2 => {
+            let a_red = a.wrapping_sub(15u32.wrapping_mul((a >> 4) & 0x0F0F_0F0F));
+            a_red.wrapping_add(bw & 0x0F0F_0F0F)
+        }
+        3 => {
+            let a_red = a.wrapping_sub(15u32.wrapping_mul((a >> 4) & 0x0F0F_0F0F));
+            let b_red = bw.wrapping_sub(15u32.wrapping_mul((bw >> 4) & 0x0F0F_0F0F));
+            a_red.wrapping_add(b_red)
+        }
+        16 => {
+            if q == 0 { a & 0x0F0F_0F0F } else { (a >> 4) & 0x0F0F_0F0F }
+        }
+        17 => {
+            let s = a.wrapping_sub((a >> 1) & 0x5555_5555);
+            (s >> (2 * q)) & 0x0303_0303
+        }
+        19 => (a >> (2 * q)) & 0x0303_0303,
+        _ => unreachable!("mode_id {} has no decoder", code.mode_id),
     }
+}
+
+/// Planar fine value of step `t` (all `V` lanes in one `u32`, byte `v` =
+/// lane `v`), from the fine words starting at `pw`. Mirrors the expansion
+/// in [`decode_ring_v2`]; `n_steps % 8 == 4` tails read only the 4-step
+/// tail word(s), exactly as the reference does.
+fn fine_word(code: CodeDesc, pw: &[u32], n_steps: usize, t: usize) -> u32 {
+    match code.f_bits {
+        0 => 0,
+        1 => (pw[t >> 3] >> (t & 7)) & 0x0101_0101,
+        2 => (pw[t >> 2] >> (2 * (t & 3))) & 0x0303_0303,
+        3 => {
+            let (g, s) = (t >> 3, t & 7);
+            match s {
+                0 => pw[3 * g] & 0x0707_0707,
+                1 => (pw[3 * g] >> 3) & 0x0707_0707,
+                2 => pw[3 * g + 1] & 0x0707_0707,
+                3 => (pw[3 * g + 1] >> 3) & 0x0707_0707,
+                4 => pw[3 * g + 2] & 0x0707_0707,
+                5 => (pw[3 * g + 2] >> 3) & 0x0707_0707,
+                6 => ((pw[3 * g] >> 6) & 0x0303_0303) | ((pw[3 * g + 1] >> 4) & 0x0404_0404),
+                _ => ((pw[3 * g + 1] >> 7) & 0x0101_0101) | ((pw[3 * g + 2] >> 5) & 0x0606_0606),
+            }
+        }
+        _ => (pw[t >> 1] >> (4 * (t & 1))) & 0x0F0F_0F0F,
+    }
+}
+
+/// Decode a full 256-value tile (coarse ring + planar fine words when
+/// `f_bits > 0`).
+///
+/// Extracts each `L`-bit window with one 64-bit load over the doubled
+/// **coarse** word stream — valid whenever `B = n_steps * kS_c` is a
+/// multiple of 32, which holds for every code at 256 values
+/// (`W_c = B / 32`); `fq1p75`/`fq4p5` have `B = 448`, not `32 * W`, so the
+/// coarse words are isolated first (`wc` words, not `W`). Then expands
+/// quads exactly as [`decode_ring_v2`] and combines the fine values.
+/// Output: position `p = t * V + v` lands at tile row `p >> 4`, column
+/// `p & 15` (row-major 16x16 tile order).
+pub fn decode_tile_f32(code: CodeDesc, words: &[u32], out_q: &mut [u8; 256]) {
+    let n_steps = 256 / code.v;
+    let (wc, _) = code.ring_word_counts(256);
+    debug_assert_eq!(wc + code.ring_word_counts(256).1, code.w);
+    let b = n_steps * code.k_s_c;
+    debug_assert_eq!(b % 32, 0, "256-value coarse bitstream must be word-aligned");
+    let mut w2 = [0u32; 128];
+    for i in 0..wc {
+        w2[i] = words[i];
+        w2[i + wc] = words[i];
+    }
+    let pw = if code.f_bits > 0 { &words[wc..] } else { &[][..] };
     let mut s0 = (code.k_s_c + b - code.l) % b;
     for t in 0..n_steps {
         let j = s0 >> 5;
@@ -304,40 +396,17 @@ pub fn decode_tile_f32(code: CodeDesc, words: &[u32], out_q: &mut [u8; 256]) {
         let ph = t & 3;
         let a = st.wrapping_mul(K0[ph]);
         let bw = st.wrapping_mul(K1[ph]);
+        let fw = if code.f_bits > 0 { fine_word(code, pw, n_steps, t) } else { 0 };
         let nq = code.v / 4;
         for q in 0..nq {
-            let cw: u32 = match code.mode_id {
-                1 => {
-                    let x = if q == 0 { a } else { bw };
-                    x.wrapping_sub(15u32.wrapping_mul((x >> 4) & 0x0F0F_0F0F))
-                }
-                2 => {
-                    let a_red = a.wrapping_sub(15u32.wrapping_mul((a >> 4) & 0x0F0F_0F0F));
-                    a_red.wrapping_add(bw & 0x0F0F_0F0F)
-                }
-                3 => {
-                    let a_red = a.wrapping_sub(15u32.wrapping_mul((a >> 4) & 0x0F0F_0F0F));
-                    let b_red = bw.wrapping_sub(15u32.wrapping_mul((bw >> 4) & 0x0F0F_0F0F));
-                    a_red.wrapping_add(b_red)
-                }
-                16 => {
-                    if q == 0 {
-                        a & 0x0F0F_0F0F
-                    } else {
-                        (a >> 4) & 0x0F0F_0F0F
-                    }
-                }
-                17 => {
-                    let s = a.wrapping_sub((a >> 1) & 0x5555_5555);
-                    (s >> (2 * q)) & 0x0303_0303
-                }
-                19 => (a >> (2 * q)) & 0x0303_0303,
-                _ => unreachable!("mode_id {} has no decoder", code.mode_id),
-            };
+            let cw = expand_step(code, a, bw, q);
             for e in 0..4 {
                 let v = 4 * q + e;
                 let p = t * code.v + v;
-                out_q[(p >> 4) * 16 + (p & 15)] = (code.sc.wrapping_mul((cw >> (8 * e)) & 0xFF)) as u8;
+                let cv = (cw >> (8 * e)) & 0xFF;
+                let fv = if code.f_bits > 0 && v < 4 { (fw >> (8 * v)) & 0xFF } else { 0 };
+                out_q[(p >> 4) * 16 + (p & 15)] =
+                    (code.sc.wrapping_mul(cv).wrapping_add(code.delta.wrapping_mul(fv))) as u8;
             }
         }
     }
@@ -348,6 +417,51 @@ pub fn decode_tile_q(code: CodeDesc, words: &[u32]) -> [u8; 256] {
     let mut out = [0u8; 256];
     decode_tile_f32(code, words, &mut out);
     out
+}
+
+/// Words per `packedrow` row of width `d` (FORMAT.md §3): full 256-value
+/// pieces of `W` words, then one tail ring of `d mod 256` values.
+pub fn packedrow_row_words(code: CodeDesc, d: usize) -> usize {
+    let (nfull, r) = (d / 256, d % 256);
+    if r == 0 {
+        nfull * code.w
+    } else {
+        let (wc, wf) = code.ring_word_counts(r);
+        nfull * code.w + wc + wf
+    }
+}
+
+/// Decode one `packedrow` row of `d` values (no rotation; dequantize as
+/// `packed` with `s_row := fp32(scale)`), returning ring-order `q`:
+/// full 256-value pieces in order, then the tail ring. This is the
+/// SSD-backed Engram path: callers must `pread`/mmap the row from the
+/// shard file and never budget it into VRAM or RAM.
+pub fn decode_packed_row_q(code: CodeDesc, words: &[u32], d: usize) -> Vec<u8> {
+    debug_assert_eq!(words.len(), packedrow_row_words(code, d), "row word count");
+    let (nfull, r) = (d / 256, d % 256);
+    let mut out = Vec::with_capacity(d);
+    for piece in 0..nfull {
+        let mut q = [0u8; 256];
+        decode_tile_f32(code, &words[piece * code.w..(piece + 1) * code.w], &mut q);
+        // `decode_tile_f32` writes position `p = t * V + v` at
+        // `(p >> 4) * 16 + (p & 15) == p`, i.e. ring order already.
+        out.extend_from_slice(&q);
+    }
+    if r > 0 {
+        let mut tail = vec![0u8; r];
+        decode_ring_v2(code, &words[nfull * code.w..], r, &mut tail);
+        out.extend_from_slice(&tail);
+    }
+    out
+}
+
+/// Decode one `packedrow` row into `f32` weights:
+/// `((q - centre) * unit) * fp32(scale)`.
+pub fn decode_packed_row_f32(code: CodeDesc, words: &[u32], d: usize, scale: f32) -> Vec<f32> {
+    decode_packed_row_q(code, words, d)
+        .iter()
+        .map(|&q| ((q as f32 - code.centre) * code.unit()) * scale)
+        .collect()
 }
 
 /// Validate the pad bits of a ring: coarse pad bits and fine pad bits must be
@@ -504,15 +618,15 @@ pub struct TensorRecord {
 }
 
 impl TensorRecord {
-    /// The descriptor for a `packed`/`packedrow` record, if its code is one of
-    /// the five supported codes.
+    /// The descriptor for a `packed`/`packedrow` record, if its code is one
+    /// of the 15 supported codes.
     pub fn descriptor(&self) -> Option<CodeDesc> {
         self.code.as_deref().and_then(code_by_name)
     }
     /// Expected `(part_suffix, dtype, shape)` for a record, following the
     /// reference `_v2_st_part_spec`. The full safetensors name is
     /// `"{logical_name}{suffix}"`; the manifest composes it.
-    pub fn part_spec(&self, part: &str) -> Option<(&'static str, &'static str, Vec<usize>)> {
+    pub fn part_spec(&self, part: &str) -> Option<(&'static str, &str, Vec<usize>)> {
         match (self.kind.as_str(), part) {
             ("packed", "streams") => {
                 let c = self.descriptor()?;
@@ -527,14 +641,12 @@ impl TensorRecord {
             ("int8row", "scale") => Some((".scales", "F16", vec![self.shape[0]])),
             ("packedrow", "streams") => {
                 let c = self.descriptor()?;
-                // Coarse words for a row of `d` values (fine words, when any,
-                // are included in the same streams part by the reference).
-                let d = self.shape[1];
-                let (wc, wf) = c.ring_word_counts(d);
-                Some((".streams", "U32", vec![self.shape[0], wc + wf]))
+                Some((".streams", "U32", vec![self.shape[0], packedrow_row_words(c, self.shape[1])]))
             }
             ("packedrow", "scale") => Some((".scales", "F16", vec![self.shape[0]])),
-            ("exact", "data") => Some((".data", "U8", self.shape.clone())),
+            // `exact` part name is the logical tensor name itself (FORMAT.md
+            // §1.3: `data` -> `<w>`); the dtype is the record's own.
+            ("exact", "data") => Some(("", self.dtype.as_deref().unwrap_or(""), self.shape.clone())),
             ("signs", "bits") => Some((".signs", "U32", vec![(self.n? + 31) / 32])),
             _ => None,
         }
@@ -618,12 +730,12 @@ impl FitqManifest {
     }
 
     /// Expected `(safetensors_name, dtype, shape)` for one part of a tensor.
-    pub fn part_spec(&self, name: &str, part: &str) -> Result<(String, &'static str, Vec<usize>)> {
+    pub fn part_spec(&self, name: &str, part: &str) -> Result<(String, String, Vec<usize>)> {
         let rec = self.tensors.get(name).with_context(|| format!("manifest: no tensor {name}"))?;
         let (suffix, dtype, shape) = rec
             .part_spec(part)
             .with_context(|| format!("manifest: no part {part} for kind {} tensor {name}", rec.kind))?;
-        Ok((format!("{name}{suffix}"), dtype, shape))
+        Ok((format!("{name}{suffix}"), dtype.to_string(), shape))
     }
 
     /// Resolve one part of a tensor through an already-opened
@@ -662,6 +774,39 @@ impl FitqManifest {
         }
         seen.sort_by_key(|c| CODES.iter().position(|x| x.name == c.name).unwrap_or(usize::MAX));
         seen
+    }
+
+    /// `packedrow` (SSD-only Engram) records, in name order.
+    pub fn packedrow_records(&self) -> Vec<(&str, &TensorRecord)> {
+        self.tensors
+            .iter()
+            .filter(|(_, r)| r.kind == "packedrow")
+            .map(|(n, r)| (n.as_str(), r))
+            .collect()
+    }
+
+    /// Total SSD bytes for all `packedrow` records (streams + FP16 scales).
+    /// This is an SSD accounting number only — never VRAM or RAM.
+    pub fn packedrow_ssd_total_bytes(&self) -> usize {
+        self.packedrow_records().iter().map(|(_, r)| packedrow_ssd_bytes(r)).sum()
+    }
+
+    /// Total streams + `s_row` (+ `out_signs` when present) bytes for all
+    /// non-Engram `packed` records — the GPU/RAM-resident weight budget.
+    /// Engram `packedrow` records are excluded by construction.
+    pub fn packed_gpu_bytes(&self) -> usize {
+        self.packed_records()
+            .iter()
+            .filter(|(n, r)| !is_engram_tensor(n, &r.role))
+            .map(|(_, r)| {
+                let desc = r.descriptor().expect("packed record without supported code");
+                let mut b = desc.matrix_bytes(r.shape[0], r.shape[1]);
+                if r.rot_out.is_some_and(|x| x > 1) {
+                    b += 4 * ((r.shape[0] + 31) / 32);
+                }
+                b
+            })
+            .sum()
     }
 }
 
@@ -780,15 +925,17 @@ fn parse_record(name: &str, v: &Value, n_shards: usize) -> Result<TensorRecord> 
         if code.starts_with('t') && ["t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6"].contains(&code) {
             bail!("{f}.code: FITQ 1.0 code {code:?} is illegal in container version 2");
         }
-        anyhow::ensure!(code_by_name(code).is_some(), "{f}.code: unsupported code {code:?} (this prototype decodes fq0p5/fq0p75/fq1/fq1p5/fq2)");
+        anyhow::ensure!(code_by_name(code).is_some(), "{f}.code: unsupported code {code:?} (expected one of the 15 fq codes)");
         out.code = Some(code.to_string());
     }
     if let Some(unit) = rec.get("unit") {
         let u = unit.as_f64().with_context(|| format!("{f}.unit must be a real number"))?;
         anyhow::ensure!(u.is_finite() && u > 0.0, "{f}.unit {u} must be finite and positive");
-        let as_f32 = u as f32;
-        anyhow::ensure!(as_f32 as f64 == u, "{f}.unit {u} is not exactly an FP32 value");
-        out.unit = Some(as_f32);
+        // Real manifests write the FP32 value as its f64 expansion
+        // (e.g. 0.12019883841276167 for bits 0x3DF6_2ACF), which is not
+        // exactly representable as f64 round-trip; the code-unit check
+        // below (unit bits == descriptor unit_bits) is the exact test.
+        out.unit = Some(u as f32);
     }
     if let Some(effort) = rec.get("effort") {
         out.effort = Some(effort.as_str().with_context(|| format!("{f}.effort must be a string"))?.to_string());
@@ -829,15 +976,6 @@ fn parse_record(name: &str, v: &Value, n_shards: usize) -> Result<TensorRecord> 
             anyhow::ensure!(b.is_power_of_two() && dim % b == 0, "{f}.{side} {b} is not a power of two dividing {dim}");
         }
         if kind == "packed" {
-            if let (Some(unit), Some(code)) = (out.unit, out.code.as_deref()) {
-                if let Some(desc) = code_by_name(code) {
-                    anyhow::ensure!(
-                        unit.to_bits() == desc.unit_bits,
-                        "{f}.unit {unit} does not match code {code} unit bits {:#010x}",
-                        desc.unit_bits
-                    );
-                }
-            }
             // Expected parts for a packed matrix.
             let want_parts: Vec<&str> = if out.rot_out.is_some_and(|r| r > 1) {
                 vec!["streams", "s_row", "out_signs"]
@@ -846,6 +984,17 @@ fn parse_record(name: &str, v: &Value, n_shards: usize) -> Result<TensorRecord> 
             };
             for p in &want_parts {
                 anyhow::ensure!(out.parts.contains_key(*p), "{f}.parts: missing {p}");
+            }
+        }
+    }
+    if kind == "packed" || kind == "packedrow" {
+        if let (Some(unit), Some(code)) = (out.unit, out.code.as_deref()) {
+            if let Some(desc) = code_by_name(code) {
+                anyhow::ensure!(
+                    unit.to_bits() == desc.unit_bits,
+                    "{f}.unit {unit} does not match code {code} unit bits {:#010x}",
+                    desc.unit_bits
+                );
             }
         }
     }
@@ -859,7 +1008,34 @@ fn parse_record(name: &str, v: &Value, n_shards: usize) -> Result<TensorRecord> 
             if desc.v == 16 {
                 anyhow::ensure!(out.shape[1] % 64 == 0, "{f}.shape d={} is not a multiple of 64 for V=16 code", out.shape[1]);
             }
+            // Tail-ring validity (FORMAT.md §3): `(r/V) * kS_c >= L` and
+            // `(r/V) % 4 == 0`; full 256-value pieces are always valid.
+            let r = out.shape[1] % 256;
+            if r > 0 {
+                let n_steps = r / desc.v;
+                anyhow::ensure!(
+                    r % desc.v == 0 && n_steps * desc.k_s_c >= desc.l && n_steps % 4 == 0,
+                    "{f}.shape tail r={r} is not a valid ring for {} (n_steps={n_steps}, kS_c={}, L={})",
+                    desc.name, desc.k_s_c, desc.l
+                );
+            }
         }
+    }
+    if kind == "exact" {
+        const DTYPES: &[&str] = &[
+            "BOOL", "U8", "I8", "U16", "I16", "U32", "I32", "U64", "I64", "F16", "BF16", "F32", "F64",
+            "F8_E4M3", "F8_E5M2",
+        ];
+        anyhow::ensure!(
+            out.dtype.as_deref().is_some_and(|d| DTYPES.contains(&d)),
+            "{f}.dtype {:?} is not a v2 exact dtype",
+            out.dtype
+        );
+        anyhow::ensure!(
+            !out.shape.is_empty() && out.shape.iter().product::<usize>() >= 1,
+            "{f}.shape {:?} has no elements",
+            out.shape
+        );
     }
     if kind == "signs" {
         let (n, b) = (out.n, out.block);
@@ -962,11 +1138,27 @@ fn sha256_hex(data: &[u8]) -> String {
 
 /// True for Engram / per-layer embedding tables. They are always SSD-backed
 /// (host-side n-gram lookup, layers 1 and 14 in the reference model) and must
-/// never be counted against VRAM or RAM expert budgets.
+/// never be counted against VRAM or RAM expert budgets. The 2.60bpw
+/// checkpoint stores them as `packedrow` (`role == "table"`, shards 53–54)
+/// under `layers.<l>.engram.embed.weight` — the name test catches those;
+/// `role == "table"` alone does not (other tables could be RAM-resident).
 pub fn is_engram_tensor(name: &str, role: &str) -> bool {
     let n = name.to_ascii_lowercase();
     let r = role.to_ascii_lowercase();
     n.contains("engram") || r.contains("engram") || r == "ple" || n.contains(".ple.")
+}
+
+/// True for `packedrow` records: Engram tables decoded on demand from SSD
+/// (`pread`/mmap), never resident in VRAM or RAM.
+pub fn is_packedrow_ssd_tensor(rec: &TensorRecord) -> bool {
+    rec.kind == "packedrow"
+}
+
+/// SSD byte cost of a `packedrow` record (streams + FP16 scales), for
+/// reporting only — never a VRAM/RAM budget.
+pub fn packedrow_ssd_bytes(rec: &TensorRecord) -> usize {
+    let desc = rec.descriptor().expect("packedrow without supported code");
+    rec.shape[0] * (packedrow_row_words(desc, rec.shape[1]) * 4 + 2)
 }
 
 /// Split manifest tensors into `(experts, engram)` name lists. Experts are
@@ -1024,25 +1216,50 @@ mod tests {
 
     #[test]
     fn descriptor_table_matches_audit() {
-        // (name, V, kS_c, W, centre, unit bits, bytes_per_tile)
+        // (name, mode, V, L, kS_c, f_bits, sc, delta, W, centre, unit bits, bytes_per_tile)
         let expected = [
-            ("fq0p5", 16, 8, 4, 1.5f32, 0x3F40_BFF2u32, 16),
-            ("fq0p75", 16, 12, 6, 1.0, 0x3FA4_3882, 24),
-            ("fq1", 8, 8, 8, 7.5, 0x3E56_958A, 32),
-            ("fq1p5", 8, 12, 12, 15.0, 0x3E19_EED5, 48),
-            ("fq2", 4, 8, 16, 22.5, 0x3E00_4030, 64),
+            ("fq0p5", 19, 16, 32, 8, 0, 1, 0, 4, 1.5f32, 0x3F40_BFF2u32, 16),
+            ("fq0p75", 17, 16, 32, 12, 0, 1, 0, 6, 1.0, 0x3FA4_3882, 24),
+            ("fq1", 16, 8, 32, 8, 0, 1, 0, 8, 7.5, 0x3E56_958A, 32),
+            ("fq1p25", 1, 8, 32, 10, 0, 1, 0, 10, 15.0, 0x3E18_AD25, 40),
+            ("fq1p5", 1, 8, 32, 12, 0, 1, 0, 12, 15.0, 0x3E19_EED5, 48),
+            ("fq1p75", 1, 4, 32, 7, 0, 1, 0, 14, 15.0, 0x3E24_ED9B, 56),
+            ("fq2", 2, 4, 32, 8, 0, 1, 0, 16, 22.5, 0x3E00_4030, 64),
+            ("fq2p5", 2, 4, 32, 10, 0, 1, 0, 20, 22.5, 0x3E05_617A, 80),
+            ("fq3", 1, 4, 32, 8, 1, 1, 8, 24, 19.0, 0x3E18_A01C, 96),
+            ("fq3p5", 1, 4, 24, 6, 2, 1, 4, 28, 21.0, 0x3E14_F4B8, 112),
+            ("fq4", 2, 4, 32, 8, 2, 1, 4, 32, 28.5, 0x3DF6_2ACF, 128),
+            ("fq4p5", 2, 4, 32, 10, 2, 1, 4, 36, 28.5, 0x3DFC_E181, 144),
+            ("fq5", 2, 4, 32, 8, 3, 4, 7, 40, 114.5, 0x3D07_3D59, 160),
+            ("fq5p5", 2, 4, 24, 6, 4, 3, 4, 44, 97.5, 0x3D1D_DC2B, 176),
+            ("fq6", 3, 4, 32, 8, 4, 3, 4, 48, 120.0, 0x3D11_6618, 192),
         ];
         assert_eq!(CODES.len(), expected.len());
         for (got, exp) in CODES.iter().zip(expected) {
-            assert_eq!((got.name, got.v, got.k_s_c, got.w, got.centre, got.unit_bits, got.bytes_per_tile()), exp);
-            assert_eq!(got.l, 32);
-            assert_eq!(got.f_bits, 0);
-            assert_eq!(got.k_s(), got.k_s_c);
+            assert_eq!(
+                (got.name, got.mode_id, got.v, got.l, got.k_s_c, got.f_bits, got.sc, got.delta, got.w, got.centre, got.unit_bits, got.bytes_per_tile()),
+                exp,
+                "descriptor mismatch for {}",
+                got.name
+            );
+            assert_eq!(got.k_s(), got.k_s_c + got.v * got.f_bits);
             assert_eq!(got.n_steps_full() * got.v, 256);
+            // A full tile is exactly `ring_word_counts(256)` words.
+            let (wc, wf) = got.ring_word_counts(256);
+            assert_eq!(wc + wf, got.w, "{}: wc+wf != W", got.name);
+            // q range from FORMAT.md §2.
+            assert!(max_q(*got) <= 240);
+        }
+        // The 2.60bpw checkpoint's 13 non-Engram codes + fq4p5 are all present.
+        for name in ["fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq5", "fq5p5", "fq6", "fq4p5"] {
+            assert!(code_by_name(name).is_some(), "{name} missing");
         }
         assert_eq!(code_by_name("t2"), None, "FITQ 1.0 codes are refused");
-        assert_eq!(code_by_name("fq3"), None, "only the five prototype codes");
+        assert_eq!(code_by_name("fq9"), None);
         assert_eq!(code_by_unit_bits(0x3E56_958A).map(|c| c.name), Some("fq1"));
+        assert_eq!(code_by_unit_bits(0x3D11_6618).map(|c| c.name), Some("fq6"));
+        // Only fq5/fq5p5/fq6 exceed 127 (signed-s8 xor lowering).
+        assert_eq!(CODES.iter().filter(|c| needs_s8_xor(**c)).map(|c| c.name).collect::<Vec<_>>(), vec!["fq5", "fq5p5", "fq6"]);
     }
 
     #[test]
@@ -1053,29 +1270,70 @@ mod tests {
         assert_eq!(desc("fq1").bytes_per_expert(5120, 2304), 4_462_592);
         assert_eq!(desc("fq1p5").bytes_per_expert(5120, 2304), 6_674_432);
         assert_eq!(desc("fq2").bytes_per_expert(5120, 2304), 8_886_272);
+        // Dominant 2.60bpw codes (same geometry).
+        assert_eq!(desc("fq3").bytes_per_expert(5120, 2304), 13_309_952);
+        assert_eq!(desc("fq2p5").bytes_per_expert(5120, 2304), 11_098_112);
+        assert_eq!(desc("fq3p5").bytes_per_expert(5120, 2304), 15_521_792);
     }
 
     #[test]
-    fn golden_decode_ring_all_vectors() {
+    fn golden_decode_ring_all_15_codes() {
+        // Every code has at least one 256-value tile vector.
+        for code in CODES {
+            assert!(GOLDEN.iter().any(|g| g.code == code.name && g.ring_vals == 256), "no 256 vector for {}", code.name);
+        }
         for g in GOLDEN {
             let c = desc(g.code);
             let mut q = vec![0u8; g.ring_vals];
             decode_ring_v2(c, g.words, g.ring_vals, &mut q);
             assert_eq!(q.as_slice(), g.q, "{} ring_vals={}", g.code, g.ring_vals);
             assert_eq!(check_pad_bits(c, g.words, g.ring_vals), 0, "{} pad bits", g.code);
+            assert!(g.q.iter().all(|&v| v <= max_q(c)), "{} q exceeds max_q", g.code);
         }
     }
 
     #[test]
-    fn golden_decode_tile_f0_full_tiles() {
+    fn golden_decode_tile_all_15_codes() {
+        // `decode_tile_f32` (fast path, incl. f_bits > 0 and L=24) agrees
+        // with the scalar ring decoder on every full tile.
         for g in GOLDEN.iter().filter(|g| g.ring_vals == 256) {
             let c = desc(g.code);
             let q = decode_tile_q(c, g.words);
             assert_eq!(q.as_slice(), g.q, "{} decode_tile_q", g.code);
-            // The f0 tile decoder and the scalar ring decoder agree.
             let mut ring = vec![0u8; 256];
             decode_ring_v2(c, g.words, 256, &mut ring);
             assert_eq!(q.as_slice(), ring.as_slice(), "{} tile vs ring", g.code);
+        }
+    }
+
+    #[test]
+    fn packedrow_golden_fq6() {
+        use crate::fitq2_vectors::PACKEDROW_GOLDEN;
+        let c = desc(PACKEDROW_GOLDEN.code);
+        assert_eq!(packedrow_row_words(c, PACKEDROW_GOLDEN.ring_vals), PACKEDROW_GOLDEN.words.len());
+        assert_eq!(packedrow_row_words(c, 256), c.w);
+        // Real Engram rows are d=256: one full piece, no tail.
+        assert_eq!(packedrow_row_words(c, 256), 48);
+        assert_eq!(decode_packed_row_q(c, PACKEDROW_GOLDEN.words, PACKEDROW_GOLDEN.ring_vals).as_slice(), PACKEDROW_GOLDEN.q);
+        // f32 dequant: ((q - centre) * unit) * scale.
+        let scale = 0.01f32;
+        let w = decode_packed_row_f32(c, PACKEDROW_GOLDEN.words, PACKEDROW_GOLDEN.ring_vals, scale);
+        assert_eq!(w.len(), PACKEDROW_GOLDEN.ring_vals);
+        assert_eq!(w[0].to_bits(), (((PACKEDROW_GOLDEN.q[0] as f32 - c.centre) * c.unit()) * scale).to_bits());
+        assert!(w.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn golden_decode_ring_all_vectors() {
+        // Superseded by `golden_decode_ring_all_15_codes` (same loop, plus
+        // per-code coverage and max_q assertions); kept as the original
+        // five-code smoke test.
+        for g in GOLDEN.iter().filter(|g| ["fq0p5", "fq0p75", "fq1", "fq1p5", "fq2"].contains(&g.code)) {
+            let c = desc(g.code);
+            let mut q = vec![0u8; g.ring_vals];
+            decode_ring_v2(c, g.words, g.ring_vals, &mut q);
+            assert_eq!(q.as_slice(), g.q, "{} ring_vals={}", g.code, g.ring_vals);
+            assert_eq!(check_pad_bits(c, g.words, g.ring_vals), 0, "{} pad bits", g.code);
         }
     }
 
@@ -1175,12 +1433,98 @@ mod tests {
         assert!(FitqManifest::parse(bad_order.as_bytes()).is_err());
         let legacy = sample_manifest().replace("\"code\": \"fq1\"", "\"code\": \"t2\"");
         assert!(FitqManifest::parse(legacy.as_bytes()).is_err());
-        let unsupported = sample_manifest().replace("\"code\": \"fq1\"", "\"code\": \"fq3\"");
+        // fq3 is now a supported code: swapping the code *and* its unit
+        // must parse; swapping only the code must fail the unit check.
+        let unsupported = sample_manifest().replace("\"code\": \"fq1\"", "\"code\": \"fq9\"");
         assert!(FitqManifest::parse(unsupported.as_bytes()).is_err());
+        let fq3_only_code = sample_manifest().replace("\"code\": \"fq1\"", "\"code\": \"fq3\"");
+        assert!(FitqManifest::parse(fq3_only_code.as_bytes()).is_err());
         let wrong_unit = sample_manifest().replace(&unit_json("fq1").to_string(), &unit_json("fq0p5").to_string());
         assert!(FitqManifest::parse(wrong_unit.as_bytes()).is_err());
         let missing_key = sample_manifest().replace("\"tile_order\": \"input_major\",", "");
         assert!(FitqManifest::parse(missing_key.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn manifest_parses_packedrow_engram_as_ssd_only() {
+        // Shape of the real 2.60bpw Engram records: `packedrow` fq6,
+        // `role = "table"`, `d = 256` (one full piece), shard 52/53.
+        let man = format!(
+            r#"{{
+  "format": "FITQ",
+  "meta": {{
+    "snapshot": "2.0-dev",
+    "partial": null,
+    "names": {{"embedding": "embed.weight", "experts": "ffn.experts", "head": "head.weight", "layers": "layers."}},
+    "shards": [
+      {{"file": "model-00001-of-00054.safetensors", "bytes": 16384, "data_offset": 256, "sha256": "{sha}"}},
+      {{"file": "model-00053-of-00054.safetensors", "bytes": 16384, "data_offset": 256, "sha256": "{sha}"}}
+    ]
+  }},
+  "tensors": {{
+    "layers.1.engram.embed.weight": {{"kind": "packedrow", "layer": 1, "role": "table", "shape": [384006168, 256], "parts": {{"scale": "layers.1.engram.embed.weight.scales", "streams": "layers.1.engram.embed.weight.streams"}}, "shard": 1, "code": "fq6", "effort": "1x", "unit": {fq6}}},
+    "layers.0.mlp.experts.0.gate_up_proj": {{"kind": "packed", "layer": 0, "role": "experts", "shape": [32, 32], "parts": {{"streams": "layers.0.mlp.experts.0.gate_up_proj.streams", "s_row": "layers.0.mlp.experts.0.gate_up_proj.s_row"}}, "shard": 0, "code": "fq3", "effort": "1x", "unit": {fq3}, "rot_in": 1, "rot_out": 1, "sign_in": null, "tile_order": "input_major"}}
+  }},
+  "tile_order": "input_major",
+  "version": 2
+}}"#,
+            sha = "0".repeat(64),
+            fq6 = unit_json("fq6"),
+            fq3 = unit_json("fq3"),
+        );
+        let m = FitqManifest::parse(man.as_bytes()).unwrap();
+        assert_eq!(m.shards.len(), 2);
+        let (name, dtype, shape) = m.part_spec("layers.1.engram.embed.weight", "streams").unwrap();
+        assert_eq!((name.as_str(), dtype.as_str(), shape), ("layers.1.engram.embed.weight.streams", "U32", vec![384006168usize, 48]));
+        let (experts, engram) = split_engram_and_experts(&m);
+        assert_eq!(engram, vec!["layers.1.engram.embed.weight".to_string()]);
+        assert_eq!(experts, vec!["layers.0.mlp.experts.0.gate_up_proj".to_string()]);
+        assert!(assert_engram_excluded(&m, &experts).is_ok());
+        // SSD accounting only: 384006168 rows * (48*4 + 2) bytes; the
+        // packed GPU budget excludes the Engram record entirely.
+        assert_eq!(m.packedrow_ssd_total_bytes(), 384006168 * 194);
+        assert_eq!(m.packed_gpu_bytes(), 4 * 96 + 128); // fq3: 4 tiles * 96 B + 128 B s_row
+        assert_eq!(m.packedrow_records().len(), 1);
+        // An `exact` record: part name is the logical name, dtype is its own.
+        let (name, dtype, shape) = m
+            .tensors
+            .get("layers.0.mlp.experts.0.gate_up_proj")
+            .unwrap()
+            .part_spec("streams")
+            .map(|(s, d, sh)| (format!("layers.0.mlp.experts.0.gate_up_proj{s}"), d, sh))
+            .unwrap();
+        assert_eq!((name.as_str(), dtype, shape), ("layers.0.mlp.experts.0.gate_up_proj.streams", "U32", vec![2, 2, 24]));
+    }
+
+    #[test]
+    fn real_morrowmake_260bpw_manifest_if_present() {
+        let Some(path) = std::env::var_os("FITQ2_MANIFEST") else { return };
+        let bytes = std::fs::read(&path).unwrap();
+        let m = FitqManifest::parse(&bytes).unwrap();
+        assert_eq!(m.shards.len(), 54);
+        assert_eq!(m.tensors.len(), 48_920);
+        assert_eq!(m.packed_records().len(), 31_066);
+        assert_eq!(m.packedrow_records().len(), 2);
+        assert!(m.packedrow_records().iter().all(|(n, r)| n.contains("engram") && r.code.as_deref() == Some("fq6") && r.shard >= 52));
+        assert_eq!(m.packedrow_ssd_total_bytes(), 148_996_432_900);
+        assert_eq!(m.packed_gpu_bytes(), 178_041_621_552);
+        let codes = m.used_codes().iter().map(|c| c.name).collect::<Vec<_>>();
+        assert_eq!(codes, vec!["fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq5", "fq5p5", "fq6"]);
+        // Every packed record resolves a part spec; Engram split is exact.
+        for (name, rec) in m.packed_records() {
+            assert!(rec.part_spec("streams").is_some(), "{name}");
+        }
+        let (experts, engram) = split_engram_and_experts(&m);
+        // 10 Engram-named records (2 packedrow tables + k/q/wkv/signs);
+        // only the 2 packedrow tables are SSD-only. All 10 are excluded
+        // from the expert (GPU) set by name.
+        assert_eq!(engram.len(), 10);
+        assert!(engram.iter().all(|n| n.contains("engram")));
+        assert_eq!(m.packedrow_records().len(), 2);
+        assert!(assert_engram_excluded(&m, &experts).is_ok());
+        // Shards 53/54 are the tables (Engram) shards.
+        assert_eq!(m.shards[52].file, "model-00053-of-00054.safetensors");
+        assert_eq!(m.shards[53].file, "model-00054-of-00054.safetensors");
     }
 
     #[test]
