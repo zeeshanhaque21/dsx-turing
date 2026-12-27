@@ -914,6 +914,40 @@ impl Gpu {
         unsafe { check(cu::cuStreamSynchronize(self.side), "cuStreamSynchronize") }
     }
 
+    /// Capture the calls queued on `self.stream` inside `f` into a reusable `CudaGraph`.
+    /// Note: `f` must enqueue only stream-capture-safe GPU work (no `sync`, no `dtoh`/`htod_sync`,
+    /// no lazy handle creation). Warm up cuBLAS handles before calling.
+    pub fn capture_graph<F: FnOnce() -> Result<()>>(&self, f: F) -> Result<CudaGraph> {
+        self.bind();
+        unsafe {
+            check(
+                cu::cuStreamBeginCapture_v2(
+                    self.stream,
+                    cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                ),
+                "cuStreamBeginCapture_v2",
+            )?;
+        }
+        let body_res = f();
+        let mut graph: cu::CUgraph = std::ptr::null_mut();
+        let end_res = unsafe { cu::cuStreamEndCapture(self.stream, &mut graph) };
+        body_res?;
+        unsafe { check(end_res, "cuStreamEndCapture")? };
+        let mut exec: cu::CUgraphExec = std::ptr::null_mut();
+        unsafe {
+            let r = cu::cuGraphInstantiateWithFlags(&mut exec, graph, 0);
+            let _ = cu::cuGraphDestroy(graph);
+            check(r, "cuGraphInstantiateWithFlags")?;
+        }
+        Ok(CudaGraph(exec))
+    }
+
+    /// Replay a previously captured `CudaGraph` on `self.stream` (single driver call!).
+    pub fn launch_graph(&self, g: &CudaGraph) -> Result<()> {
+        self.bind();
+        unsafe { check(cu::cuGraphLaunch(g.0, self.stream), "cuGraphLaunch") }
+    }
+
     fn launch_on(&self, stream: cu::CUstream, k: Kernel, grid: (u32, u32, u32), block: u32, smem: u32, args: &[Arg]) -> Result<()> {
         let mut vals = [0u64; 32];
         let mut ptrs = [std::ptr::null_mut::<c_void>(); 32];
@@ -937,6 +971,19 @@ impl Gpu {
                 cu::cuLaunchKernel(k.0, grid.0, grid.1, grid.2, block, 1, 1, smem, stream, ptrs.as_mut_ptr(), std::ptr::null_mut()),
                 "cuLaunchKernel",
             )
+        }
+    }
+}
+
+/// Reusable instantiated CUDA Graph (`CUgraphExec`).
+pub struct CudaGraph(cu::CUgraphExec);
+
+unsafe impl Send for CudaGraph {}
+
+impl Drop for CudaGraph {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { let _ = cu::cuGraphExecDestroy(self.0); }
         }
     }
 }

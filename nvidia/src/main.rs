@@ -93,6 +93,9 @@ enum Cmd {
         /// optional dsx-turing tier JSON for hot-expert GPU placement (e.g. tier.mayaxs-warmed.json)
         #[arg(long)]
         tier_file: Option<PathBuf>,
+        /// optional output path to save measured hot-expert routing counts (tier JSON)
+        #[arg(long)]
+        dump_tier: Option<PathBuf>,
     },
     /// FITQ2 throughput: prefill lengths + B=1 / B=8 decode on a FITQ2 checkpoint.
     BenchFitq2 {
@@ -631,7 +634,7 @@ fn main() -> Result<()> {
     }
     match cli.cmd {
         #[cfg(feature = "cuda")]
-        Cmd::BenchFitq216k { model, tokenizer, prompt_file, prompt_len, batches, n, chunk, threads, vram_reserve_mb, coherence, tier_file } => {
+        Cmd::BenchFitq216k { model, tokenizer, prompt_file, prompt_len, batches, n, chunk, threads, vram_reserve_mb, coherence, tier_file, dump_tier } => {
             let tok = tokenizer.unwrap_or_else(|| model.join("tokenizer.json"));
             let m = dsx::fitq2_cuda::Fitq2CudaModel::load_with_tier(&model, &tok, threads, vram_reserve_mb, tier_file.as_deref())?;
             println!("loaded: {}", m.vram_summary()?);
@@ -688,6 +691,10 @@ fn main() -> Result<()> {
                     st.hc_us as f64 / 1000.0,
                 );
                 eprintln!("after B={b}: {} | engram_rows={}", m.vram_summary()?, st.engram_rows);
+                if let Some(ref dt) = dump_tier {
+                    m.save_tier_json(dt)?;
+                    eprintln!("saved measured tier JSON to {}", dt.display());
+                }
             }
         }
         Cmd::GenFitq2 { model, tokenizer, ids, text, n, threads } => {

@@ -48,7 +48,7 @@ impl SafeTensors {
         }
         let mut st = SafeTensors { files: vec![], maps: vec![], tensors: HashMap::new() };
         for f in &files {
-            st.add_file(&dir.join(f))?;
+            st.add_file_filtered(&dir.join(f), Some((f.as_str(), wm)))?;
         }
         Ok(st)
     }
@@ -56,11 +56,15 @@ impl SafeTensors {
     /// One standalone .safetensors file.
     pub fn open_file(path: &Path) -> Result<SafeTensors> {
         let mut st = SafeTensors { files: vec![], maps: vec![], tensors: HashMap::new() };
-        st.add_file(path)?;
+        st.add_file_filtered(path, None)?;
         Ok(st)
     }
 
-    fn add_file(&mut self, p: &Path) -> Result<()> {
+    fn add_file_filtered(
+        &mut self,
+        p: &Path,
+        owner: Option<(&str, &serde_json::Map<String, serde_json::Value>)>,
+    ) -> Result<()> {
         let fi = self.files.len();
         let file = File::open(p).with_context(|| format!("open {}", p.display()))?;
         let map = unsafe { Mmap::map(&file)? };
@@ -69,6 +73,13 @@ impl SafeTensors {
         for (name, v) in hdr.as_object().context("header")? {
             if name == "__metadata__" {
                 continue;
+            }
+            // Honor model.safetensors.index.json weight_map ownership so
+            // composed/overridden shards cannot be shadowed by base shards.
+            if let Some((cur_file, wm)) = owner {
+                if wm.get(name).and_then(|s| s.as_str()) != Some(cur_file) {
+                    continue;
+                }
             }
             let off = v["data_offsets"].as_array().context("offsets")?;
             let t = StTensor {
