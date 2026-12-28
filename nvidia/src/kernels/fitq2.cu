@@ -1714,30 +1714,32 @@ fitq2_hc_mixes(const float* __restrict__ fn, const float* __restrict__ h,
   }
 }
 
-extern "C" __global__ void fitq2_hc_pre(const float* __restrict__ h, const float* __restrict__ mixes,
-                                        int moff, float* __restrict__ y, int d) {
-  int t = blockIdx.x;
+extern "C" __global__ void __launch_bounds__(256)
+fitq2_hc_pre(const float* __restrict__ h, const float* __restrict__ mixes,
+             int moff, float* __restrict__ y, int d) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  int t = blockIdx.y;
+  if (i >= d) return;
   const float* m = mixes + (size_t)t * 24 + moff;
   const float* ht = h + (size_t)t * 4 * d;
-  for (int i = threadIdx.x; i < d; i += blockDim.x) {
-    y[(size_t)t * d + i] = fq2_round_bf16_d(
-        m[0] * ht[i] + m[1] * ht[d + i] + m[2] * ht[2 * d + i] + m[3] * ht[3 * d + i]);
-  }
+  y[(size_t)t * d + i] = fq2_round_bf16_d(
+      m[0] * ht[i] + m[1] * ht[d + i] + m[2] * ht[2 * d + i] + m[3] * ht[3 * d + i]);
 }
 
-extern "C" __global__ void fitq2_hc_post(float* __restrict__ h, const float* __restrict__ x,
-                                         const float* __restrict__ mixes, int d) {
-  int t = blockIdx.x;
+extern "C" __global__ void __launch_bounds__(256)
+fitq2_hc_post(float* __restrict__ h, const float* __restrict__ x,
+              const float* __restrict__ mixes, int d) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  int t = blockIdx.y;
+  if (i >= d) return;
   const float* m = mixes + (size_t)t * 24;
   float* ht = h + (size_t)t * 4 * d;
-  for (int i = threadIdx.x; i < d; i += blockDim.x) {
-    float r0 = ht[i], r1 = ht[d + i], r2 = ht[2 * d + i], r3 = ht[3 * d + i];
-    float xv = x[(size_t)t * d + i];
-    #pragma unroll
-    for (int k = 0; k < 4; k++) {
-      ht[k * d + i] = fq2_round_bf16_d(
-          m[4 + k] * xv + m[8 + k] * r0 + m[8 + 4 + k] * r1 + m[8 + 8 + k] * r2 + m[8 + 12 + k] * r3);
-    }
+  float r0 = ht[i], r1 = ht[d + i], r2 = ht[2 * d + i], r3 = ht[3 * d + i];
+  float xv = x[(size_t)t * d + i];
+  #pragma unroll
+  for (int k = 0; k < 4; k++) {
+    ht[k * d + i] = fq2_round_bf16_d(
+        m[4 + k] * xv + m[8 + k] * r0 + m[8 + 4 + k] * r1 + m[8 + 8 + k] * r2 + m[8 + 12 + k] * r3);
   }
 }
 
@@ -3414,6 +3416,83 @@ fitq2_gemv_i8_dp4a_1r(const signed char* __restrict__ w,
       uint4 xi = __ldg(reinterpret_cast<const uint4*>(x_q + (size_t)r * inp) + idx);
       int dot = __dp4a((int)wi.x,(int)xi.x,__dp4a((int)wi.y,(int)xi.y,__dp4a((int)wi.z,(int)xi.z,__dp4a((int)wi.w,(int)xi.w,0))));
       acc[r] = fmaf((float)dot, ws * __ldg(x_s + (size_t)r * n_groups + g), acc[r]);
+    }
+  }
+  for (int r = 0; r < rows; r++) {
+    float v = acc[r];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if (lane == 0) y[(size_t)r * y_stride + row] = v;
+  }
+}
+
+// opt28: 1-warp/row dp4a GEMV with explicit x_stride & xs_stride (enables 1 quant_x_i8 for B=2..8 wo_a!)
+extern "C" __global__ void __launch_bounds__(32)
+fitq2_gemv_i8_dp4a_1r_xstr(const signed char* __restrict__ w,
+                           const __half* __restrict__ w_scale,
+                           const signed char* __restrict__ x_q,
+                           const float* __restrict__ x_s,
+                           float* __restrict__ y,
+                           int out, int inp, int rows, int n_groups, int y_stride,
+                           int x_stride, int xs_stride) {
+  const int lane = threadIdx.x;
+  const int row = blockIdx.x;
+  if (row >= out) return;
+  const uint4* w16 = reinterpret_cast<const uint4*>(w + (size_t)row * inp);
+  const __half* ws_row = w_scale + (size_t)row * n_groups;
+  const int grp_off = lane >> 3;
+  const int sub = lane & 7;
+  if (rows == 8) {
+    float a0=0,a1=0,a2=0,a3=0,a4=0,a5=0,a6=0,a7=0;
+    for (int g = grp_off; g < n_groups; g += 4) {
+      int idx = g * 8 + sub;
+      uint4 wi = __ldg(w16 + idx);
+      float ws = __half2float(__ldg(ws_row + g));
+      {
+        uint4 i0=__ldg(reinterpret_cast<const uint4*>(x_q + 0*(size_t)x_stride)+idx);
+        uint4 i1=__ldg(reinterpret_cast<const uint4*>(x_q + 1*(size_t)x_stride)+idx);
+        uint4 i2=__ldg(reinterpret_cast<const uint4*>(x_q + 2*(size_t)x_stride)+idx);
+        uint4 i3=__ldg(reinterpret_cast<const uint4*>(x_q + 3*(size_t)x_stride)+idx);
+        a0=fmaf((float)__dp4a((int)wi.x,(int)i0.x,__dp4a((int)wi.y,(int)i0.y,__dp4a((int)wi.z,(int)i0.z,__dp4a((int)wi.w,(int)i0.w,0)))),ws*__ldg(x_s+0*xs_stride+g),a0);
+        a1=fmaf((float)__dp4a((int)wi.x,(int)i1.x,__dp4a((int)wi.y,(int)i1.y,__dp4a((int)wi.z,(int)i1.z,__dp4a((int)wi.w,(int)i1.w,0)))),ws*__ldg(x_s+1*xs_stride+g),a1);
+        a2=fmaf((float)__dp4a((int)wi.x,(int)i2.x,__dp4a((int)wi.y,(int)i2.y,__dp4a((int)wi.z,(int)i2.z,__dp4a((int)wi.w,(int)i2.w,0)))),ws*__ldg(x_s+2*xs_stride+g),a2);
+        a3=fmaf((float)__dp4a((int)wi.x,(int)i3.x,__dp4a((int)wi.y,(int)i3.y,__dp4a((int)wi.z,(int)i3.z,__dp4a((int)wi.w,(int)i3.w,0)))),ws*__ldg(x_s+3*xs_stride+g),a3);
+      }
+      {
+        uint4 i4=__ldg(reinterpret_cast<const uint4*>(x_q + 4*(size_t)x_stride)+idx);
+        uint4 i5=__ldg(reinterpret_cast<const uint4*>(x_q + 5*(size_t)x_stride)+idx);
+        uint4 i6=__ldg(reinterpret_cast<const uint4*>(x_q + 6*(size_t)x_stride)+idx);
+        uint4 i7=__ldg(reinterpret_cast<const uint4*>(x_q + 7*(size_t)x_stride)+idx);
+        a4=fmaf((float)__dp4a((int)wi.x,(int)i4.x,__dp4a((int)wi.y,(int)i4.y,__dp4a((int)wi.z,(int)i4.z,__dp4a((int)wi.w,(int)i4.w,0)))),ws*__ldg(x_s+4*xs_stride+g),a4);
+        a5=fmaf((float)__dp4a((int)wi.x,(int)i5.x,__dp4a((int)wi.y,(int)i5.y,__dp4a((int)wi.z,(int)i5.z,__dp4a((int)wi.w,(int)i5.w,0)))),ws*__ldg(x_s+5*xs_stride+g),a5);
+        a6=fmaf((float)__dp4a((int)wi.x,(int)i6.x,__dp4a((int)wi.y,(int)i6.y,__dp4a((int)wi.z,(int)i6.z,__dp4a((int)wi.w,(int)i6.w,0)))),ws*__ldg(x_s+6*xs_stride+g),a6);
+        a7=fmaf((float)__dp4a((int)wi.x,(int)i7.x,__dp4a((int)wi.y,(int)i7.y,__dp4a((int)wi.z,(int)i7.z,__dp4a((int)wi.w,(int)i7.w,0)))),ws*__ldg(x_s+7*xs_stride+g),a7);
+      }
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      a0+=__shfl_xor_sync(0xffffffffu,a0,o); a1+=__shfl_xor_sync(0xffffffffu,a1,o);
+      a2+=__shfl_xor_sync(0xffffffffu,a2,o); a3+=__shfl_xor_sync(0xffffffffu,a3,o);
+      a4+=__shfl_xor_sync(0xffffffffu,a4,o); a5+=__shfl_xor_sync(0xffffffffu,a5,o);
+      a6+=__shfl_xor_sync(0xffffffffu,a6,o); a7+=__shfl_xor_sync(0xffffffffu,a7,o);
+    }
+    if (lane == 0) {
+      y[0*y_stride+row]=a0; y[1*y_stride+row]=a1; y[2*y_stride+row]=a2; y[3*y_stride+row]=a3;
+      y[4*y_stride+row]=a4; y[5*y_stride+row]=a5; y[6*y_stride+row]=a6; y[7*y_stride+row]=a7;
+    }
+    return;
+  }
+  float acc[8];
+  #pragma unroll
+  for (int r = 0; r < 8; r++) acc[r] = 0.0f;
+  for (int g = grp_off; g < n_groups; g += 4) {
+    int idx = g * 8 + sub;
+    uint4 wi = __ldg(w16 + idx);
+    float ws = __half2float(__ldg(ws_row + g));
+    for (int r = 0; r < rows; r++) {
+      uint4 xi = __ldg(reinterpret_cast<const uint4*>(x_q + (size_t)r * x_stride) + idx);
+      int dot = __dp4a((int)wi.x,(int)xi.x,__dp4a((int)wi.y,(int)xi.y,__dp4a((int)wi.z,(int)xi.z,__dp4a((int)wi.w,(int)xi.w,0))));
+      acc[r] = fmaf((float)dot, ws * __ldg(x_s + (size_t)r * xs_stride + g), acc[r]);
     }
   }
   for (int r = 0; r < rows; r++) {
