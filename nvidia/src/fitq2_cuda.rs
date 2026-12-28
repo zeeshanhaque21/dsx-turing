@@ -801,6 +801,13 @@ fn gemm_f32_via_f16(gpu: &Gpu, fm: &Fitq2Mod, sc: &GpuScratch, x_f32: u64, w: &G
 // Load model onto 2× RTX 2080 Ti + host RAM + SSD Engram
 // ---------------------------------------------------------------------------
 
+struct PrefillSplitIn {
+    h_bf16: Vec<u16>,
+    h_f32: Vec<f32>,
+    pre_mix: Vec<f32>,
+    use_gpu_res: bool,
+}
+
 impl Fitq2CudaModel {
     pub fn load(dir: &Path, tokenizer_path: &Path, threads: usize, vram_reserve_mb: usize) -> Result<Self> {
         Self::load_with_tier(dir, tokenizer_path, threads, vram_reserve_mb, None)
@@ -4229,6 +4236,7 @@ impl Fitq2CudaModel {
     /// Each expert weight matrix (`152 GB` total) crosses PCIe Gen3 x16 **EXACTLY ONCE** across ALL
     /// `B * L` tokens in the super-batch (vs 64–512× before -> **50–100× faster prefill!**),
     /// decoded directly on GPU into FP16 scratch and executed on Turing Tensor Cores (`cuBLAS gemm_f16`).
+    /// For `B >= 2`, pipelines microbatches across `GPU 0` (`L0..19`) and `GPU 1` (`L20..39`) simultaneously!
     pub fn prefill_one_pass(
         &self,
         states: &mut [CudaState],
@@ -4238,13 +4246,132 @@ impl Fitq2CudaModel {
         let b = states.len();
         let seq_len = prompt.len();
         let total_tok = b * seq_len;
+        let before = *self.stats.lock().unwrap();
+        let pp_mb = std::env::var("FITQ2_PP_MB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(if b >= 4 { b / 2 } else { 1 });
+        if b < 2 || pp_mb == 0 || pp_mb >= b {
+            let (_, logits, delta) = self.prefill_one_pass_range(states, prompt, chunk, 0, self.cfg.n_layers, None)?;
+            return Ok((logits, delta));
+        }
+
+        let mb = pp_mb.clamp(1, b);
+        let t_pp = Instant::now();
+        // Safety: Stage 0 exclusively accesses g0 + layers[0..SPLIT_LAYER];
+        // Stage 1 exclusively accesses g1 + layers[SPLIT_LAYER..n_layers].
+        // Each microbatch slice is handed off sequentially from Stage 0 -> Stage 1 via sync_channel.
+        #[derive(Clone, Copy)]
+        struct ModelPtr(*const Fitq2CudaModel);
+        unsafe impl Send for ModelPtr {}
+        unsafe impl Sync for ModelPtr {}
+        struct StateSlice(*mut CudaState, usize);
+        unsafe impl Send for StateSlice {}
+        let mp = ModelPtr(self);
+        let slices: Vec<StateSlice> = states
+            .chunks_mut(mb)
+            .map(|c| StateSlice(c.as_mut_ptr(), c.len()))
+            .collect();
+        let n_mb = slices.len();
+        let mut results: Vec<(usize, Vec<Vec<f32>>)> = Vec::with_capacity(n_mb);
+        {
+            let (tx_mid, rx_mid) = std::sync::mpsc::sync_channel::<Result<(usize, StateSlice, PrefillSplitIn)>>(1);
+            let (tx_out, rx_out) = std::sync::mpsc::sync_channel::<Result<(usize, Vec<Vec<f32>>)>>(n_mb);
+            let n_layers = self.cfg.n_layers;
+            std::thread::scope(|sc| -> Result<()> {
+                let mp0 = mp;
+                let s0 = sc.spawn(move || {
+                    let mp_ref = mp0;
+                    let m = unsafe { &*mp_ref.0 };
+                    for (idx, ss) in slices.into_iter().enumerate() {
+                        let st_chunk = unsafe { std::slice::from_raw_parts_mut(ss.0, ss.1) };
+                        match m.prefill_one_pass_range(st_chunk, prompt, chunk, 0, SPLIT_LAYER, None) {
+                            Ok((Some(handoff), _, _)) => {
+                                if tx_mid.send(Ok((idx, ss, handoff))).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok((None, _, _)) => {
+                                let _ = tx_mid.send(Err(anyhow::anyhow!("pipeline stage 0 missing handoff")));
+                                break;
+                            }
+                            Err(e) => {
+                                let _ = tx_mid.send(Err(e));
+                                break;
+                            }
+                        }
+                    }
+                });
+                let mp1 = mp;
+                let s1 = sc.spawn(move || {
+                    let mp_ref = mp1;
+                    let m = unsafe { &*mp_ref.0 };
+                    for msg in rx_mid {
+                        let (idx, ss, handoff) = match msg {
+                            Ok(v) => v,
+                            Err(e) => { let _ = tx_out.send(Err(e)); break; }
+                        };
+                        let st_chunk = unsafe { std::slice::from_raw_parts_mut(ss.0, ss.1) };
+                        match m.prefill_one_pass_range(st_chunk, prompt, chunk, SPLIT_LAYER, n_layers, Some(handoff)) {
+                            Ok((_, logits, _)) => { let _ = tx_out.send(Ok((idx, logits))); }
+                            Err(e) => { let _ = tx_out.send(Err(e)); break; }
+                        }
+                    }
+                });
+                for _ in 0..n_mb {
+                    results.push(rx_out.recv().context("pipeline receiver closed")??);
+                }
+                s0.join().expect("pipeline stage 0 panicked");
+                s1.join().expect("pipeline stage 1 panicked");
+                Ok(())
+            })?;
+        }
+        results.sort_by_key(|(idx, _)| *idx);
+        let mut logits = Vec::with_capacity(b);
+        for (_, l) in results {
+            logits.extend(l);
+        }
+        eprintln!(
+            "prefill B={b} L={total_tok} PIPELINE (mb={mb}, {n_mb} mbs) COMPLETE in {:.1} s ({:.1} tok/s)",
+            t_pp.elapsed().as_secs_f32(),
+            total_tok as f64 / t_pp.elapsed().as_secs_f64().max(1e-9),
+        );
+        let after = *self.stats.lock().unwrap();
+        let delta = Fitq2CudaStats {
+            steps: after.steps - before.steps,
+            prefill_tokens: total_tok as u64,
+            gpu_expert_hits: after.gpu_expert_hits - before.gpu_expert_hits,
+            cpu_expert_hits: after.cpu_expert_hits - before.cpu_expert_hits,
+            engram_rows: after.engram_rows - before.engram_rows,
+            dense_us: after.dense_us - before.dense_us,
+            attn_us: after.attn_us - before.attn_us,
+            expert_gpu_us: after.expert_gpu_us - before.expert_gpu_us,
+            expert_cpu_us: after.expert_cpu_us - before.expert_cpu_us,
+            engram_us: after.engram_us - before.engram_us,
+            hc_us: after.hc_us - before.hc_us,
+        };
+        Ok((logits, delta))
+    }
+
+    fn prefill_one_pass_range(
+        &self,
+        states: &mut [CudaState],
+        prompt: &[u32],
+        chunk: usize,
+        l_start: usize,
+        l_end: usize,
+        split_in: Option<PrefillSplitIn>,
+    ) -> Result<(Option<PrefillSplitIn>, Vec<Vec<f32>>, Fitq2CudaStats)> {
+        let b = states.len();
+        let seq_len = prompt.len();
+        let total_tok = b * seq_len;
         let c = &self.cfg;
         let d = c.dim;
         let hc = c.hc;
         let ch = chunk.clamp(1, MAX_CHUNK);
         let before = *self.stats.lock().unwrap();
 
-        // Decide whether the ENTIRE super-batch fits losslessly in BF16 (h_all + x_norm_all) + F32 (moe_y_all) on BOTH GPUs!
+        // Decide whether the ENTIRE super-batch fits losslessly in BF16 (h_all + x_norm_all) + F32 (moe_y_all) on GPU(s)!
         let h_bf16_bytes = total_tok * hc * d * 2;
         let x_bf16_bytes = total_tok * d * 2;
         let y_f32_bytes = total_tok * d * 4;
@@ -4252,10 +4379,14 @@ impl Fitq2CudaModel {
         let gl_f32_bytes = total_tok * c.n_experts * 4;
         let pre_f32_bytes = total_tok * hc * 4;
         let need_gpu_res = h_bf16_bytes + x_bf16_bytes + y_f32_bytes + mix_f32_bytes + gl_f32_bytes + pre_f32_bytes + MAX_EXP_TOK * 4;
-        let (free0, _) = self.g0.gpu.mem_info().unwrap_or((0, 0));
-        let (free1, _) = self.g1.gpu.mem_info().unwrap_or((0, 0));
+        let (free0, _) = if l_start < SPLIT_LAYER { self.g0.gpu.mem_info().unwrap_or((0, 0)) } else { (usize::MAX, 0) };
+        let (free1, _) = if l_end > SPLIT_LAYER { self.g1.gpu.mem_info().unwrap_or((0, 0)) } else { (usize::MAX, 0) };
         let margin = 64 * 1024 * 1024usize;
-        let use_gpu_res = hc == 4 && free0 >= need_gpu_res + margin && free1 >= need_gpu_res + margin;
+        let use_gpu_res = if let Some(ref si) = split_in {
+            si.use_gpu_res
+        } else {
+            hc == 4 && free0 >= need_gpu_res + margin && free1 >= need_gpu_res + margin
+        };
         let alloc_gpu_res = |gpu: &Gpu| -> Result<GpuResBufs> {
             Ok(GpuResBufs {
                 h_all: gpu.alloc(h_bf16_bytes)?,
@@ -4268,67 +4399,79 @@ impl Fitq2CudaModel {
             })
         };
 
-        // Populate Engram token history + initial h_all (BF16 on GPU for opt10, F32 on host fallback)
-        let mut h_all = if use_gpu_res { Vec::new() } else { vec![0.0f32; total_tok * hc * d] };
-        let mut h_all_bf16_init = if use_gpu_res { vec![0u16; total_tok * hc * d] } else { Vec::new() };
-        let mut pre_mix_all = vec![0.0f32; total_tok * hc];
-        let embed_slice = self.embed.as_slice();
-        for si in 0..b {
-            for &tok in prompt {
-                states[si].engram_hist.push(self.token_map[tok as usize] as i64);
+        // Populate Engram token history + initial h_all (or accept handoff from stage 0)
+        let mut h_all = Vec::new();
+        let mut pre_mix_all = Vec::new();
+        let mut gpu_res_bufs: Option<GpuResBufs> = if let Some(si) = split_in {
+            if si.use_gpu_res {
+                let gr1 = alloc_gpu_res(&self.g1.gpu)?;
+                self.g1.gpu.htod_sync(gr1.h_all.ptr, &si.h_bf16)?;
+                self.g1.gpu.htod_sync(gr1.pre_mix_all.ptr, &si.pre_mix)?;
+                pre_mix_all = si.pre_mix;
+                Some(gr1)
+            } else {
+                h_all = si.h_f32;
+                pre_mix_all = si.pre_mix;
+                None
+            }
+        } else {
+            h_all = if use_gpu_res { Vec::new() } else { vec![0.0f32; total_tok * hc * d] };
+            let mut h_all_bf16_init = if use_gpu_res { vec![0u16; total_tok * hc * d] } else { Vec::new() };
+            pre_mix_all = vec![0.0f32; total_tok * hc];
+            let embed_slice = self.embed.as_slice();
+            for si in 0..b {
+                for &tok in prompt {
+                    states[si].engram_hist.push(self.token_map[tok as usize] as i64);
+                }
+                if use_gpu_res {
+                    h_all_bf16_init[si * seq_len * hc * d..(si + 1) * seq_len * hc * d]
+                        .par_chunks_mut(hc * d)
+                        .enumerate()
+                        .for_each(|(ti, hdst)| {
+                            let tok = prompt[ti] as usize;
+                            let mut e = embed_slice[tok * d..(tok + 1) * d].to_vec();
+                            round_bf16_slice(&mut e);
+                            for j in 0..d {
+                                let u = (e[j].to_bits() >> 16) as u16;
+                                for k in 0..hc {
+                                    hdst[k * d + j] = u;
+                                }
+                            }
+                        });
+                } else {
+                    h_all[si * seq_len * hc * d..(si + 1) * seq_len * hc * d]
+                        .par_chunks_mut(hc * d)
+                        .enumerate()
+                        .for_each(|(ti, hdst)| {
+                            let tok = prompt[ti] as usize;
+                            let mut e = embed_slice[tok * d..(tok + 1) * d].to_vec();
+                            round_bf16_slice(&mut e);
+                            for k in 0..hc {
+                                hdst[k * d..(k + 1) * d].copy_from_slice(&e);
+                            }
+                        });
+                }
+                for ti in 0..seq_len {
+                    pre_mix_all[(si * seq_len + ti) * hc] = 1.0;
+                }
             }
             if use_gpu_res {
-                h_all_bf16_init[si * seq_len * hc * d..(si + 1) * seq_len * hc * d]
-                    .par_chunks_mut(hc * d)
-                    .enumerate()
-                    .for_each(|(ti, hdst)| {
-                        let tok = prompt[ti] as usize;
-                        let mut e = embed_slice[tok * d..(tok + 1) * d].to_vec();
-                        round_bf16_slice(&mut e);
-                        for j in 0..d {
-                            let u = (e[j].to_bits() >> 16) as u16;
-                            for k in 0..hc {
-                                hdst[k * d + j] = u;
-                            }
-                        }
-                    });
+                let gr = alloc_gpu_res(&self.g0.gpu)?;
+                self.g0.gpu.htod_sync(gr.h_all.ptr, &h_all_bf16_init)?;
+                self.g0.gpu.htod_sync(gr.pre_mix_all.ptr, &pre_mix_all)?;
+                drop(h_all_bf16_init);
+                eprintln!(
+                    "prefill B={b} L={total_tok} [L{l_start}..{l_end}]: opt10 GPU-RESIDENT BF16 super-batch ON ({:.0} MiB/GPU)",
+                    need_gpu_res as f64 / (1024.0 * 1024.0),
+                );
+                Some(gr)
             } else {
-                h_all[si * seq_len * hc * d..(si + 1) * seq_len * hc * d]
-                    .par_chunks_mut(hc * d)
-                    .enumerate()
-                    .for_each(|(ti, hdst)| {
-                        let tok = prompt[ti] as usize;
-                        let mut e = embed_slice[tok * d..(tok + 1) * d].to_vec();
-                        round_bf16_slice(&mut e);
-                        for k in 0..hc {
-                            hdst[k * d..(k + 1) * d].copy_from_slice(&e);
-                        }
-                    });
+                eprintln!(
+                    "prefill B={b} L={total_tok} [L{l_start}..{l_end}]: opt10 GPU-resident skipped (need {:.0} MiB) -> host fallback",
+                    (need_gpu_res + margin) as f64 / (1024.0 * 1024.0),
+                );
+                None
             }
-            for ti in 0..seq_len {
-                pre_mix_all[(si * seq_len + ti) * hc] = 1.0;
-            }
-        }
-        let mut gpu_res_bufs: Option<GpuResBufs> = if use_gpu_res {
-            let gr = alloc_gpu_res(&self.g0.gpu)?;
-            self.g0.gpu.htod_sync(gr.h_all.ptr, &h_all_bf16_init)?;
-            self.g0.gpu.htod_sync(gr.pre_mix_all.ptr, &pre_mix_all)?;
-            drop(h_all_bf16_init);
-            eprintln!(
-                "prefill B={b} L={total_tok}: opt10 GPU-RESIDENT BF16 super-batch ON ({:.0} MiB/GPU, free0={:.0} free1={:.0} MiB)",
-                need_gpu_res as f64 / (1024.0 * 1024.0),
-                free0 as f64 / (1024.0 * 1024.0),
-                free1 as f64 / (1024.0 * 1024.0),
-            );
-            Some(gr)
-        } else {
-            eprintln!(
-                "prefill B={b} L={total_tok}: opt10 GPU-resident skipped (need {:.0} MiB, free0={:.0} free1={:.0} MiB) -> host fallback",
-                (need_gpu_res + margin) as f64 / (1024.0 * 1024.0),
-                free0 as f64 / (1024.0 * 1024.0),
-                free1 as f64 / (1024.0 * 1024.0),
-            );
-            None
         };
 
         // Reuse flattened layer scratch buffers across layers (skip unused host bufs when GPU-resident!)
@@ -4343,45 +4486,49 @@ impl Fitq2CudaModel {
         let t_pref = Instant::now();
         // Precompute unique sorted Engram row IDs for ALL Engram layers (L1, L14) straight from input tokens
         // and prefetch them asynchronously on a background thread (SlackTier / RowGather idea)!
-        let hist0 = states[0].engram_hist.clone();
-        let engram_prefetch_ids: Vec<(usize, Vec<u64>)> = c
-            .engram_layers
-            .iter()
-            .enumerate()
-            .filter_map(|(li, &el)| {
-                let _ = self.engram_tables.get(&el)?;
-                let n = c.engram_ngram;
-                let mult = &self.engram_multipliers[li];
-                let per_layer = (n - 1) * c.engram_heads;
-                let primes_flat: Vec<u64> = self.engram_primes[li].iter().flatten().copied().collect();
-                let mut offsets = vec![0u64; per_layer];
-                for i in 1..per_layer {
-                    offsets[i] = offsets[i - 1] + primes_flat[i - 1];
-                }
-                let start_t = hist0.len().saturating_sub(seq_len);
-                let mut ids = Vec::with_capacity(seq_len * per_layer);
-                for t_idx in start_t..hist0.len() {
-                    let mut toks = [0i64; 8];
-                    let mut blocked = false;
-                    for s in 0..n {
-                        let src = if t_idx >= s { hist0[t_idx - s] } else { -1 };
-                        blocked = blocked || t_idx < s || src == -1;
-                        toks[s] = if blocked { c.engram_pad } else { src };
+        let engram_prefetch_ids: Vec<(usize, Vec<u64>)> = if l_start < SPLIT_LAYER {
+            let hist0 = states[0].engram_hist.clone();
+            c.engram_layers
+                .iter()
+                .enumerate()
+                .filter_map(|(li, &el)| {
+                    if el < l_start || el >= l_end { return None; }
+                    let _ = self.engram_tables.get(&el)?;
+                    let n = c.engram_ngram;
+                    let mult = &self.engram_multipliers[li];
+                    let per_layer = (n - 1) * c.engram_heads;
+                    let primes_flat: Vec<u64> = self.engram_primes[li].iter().flatten().copied().collect();
+                    let mut offsets = vec![0u64; per_layer];
+                    for i in 1..per_layer {
+                        offsets[i] = offsets[i - 1] + primes_flat[i - 1];
                     }
-                    let mut rolling: i128 = (toks[0] as i128).wrapping_mul(mult[0] as i128);
-                    for i in 1..n {
-                        rolling ^= (toks[i] as i128).wrapping_mul(mult[i] as i128);
-                        for hd in 0..c.engram_heads {
-                            let col = (i - 1) * c.engram_heads + hd;
-                            ids.push(rolling.rem_euclid(primes_flat[col] as i128) as u64 + offsets[col]);
+                    let start_t = hist0.len().saturating_sub(seq_len);
+                    let mut ids = Vec::with_capacity(seq_len * per_layer);
+                    for t_idx in start_t..hist0.len() {
+                        let mut toks = [0i64; 8];
+                        let mut blocked = false;
+                        for s in 0..n {
+                            let src = if t_idx >= s { hist0[t_idx - s] } else { -1 };
+                            blocked = blocked || t_idx < s || src == -1;
+                            toks[s] = if blocked { c.engram_pad } else { src };
+                        }
+                        let mut rolling: i128 = (toks[0] as i128).wrapping_mul(mult[0] as i128);
+                        for i in 1..n {
+                            rolling ^= (toks[i] as i128).wrapping_mul(mult[i] as i128);
+                            for hd in 0..c.engram_heads {
+                                let col = (i - 1) * c.engram_heads + hd;
+                                ids.push(rolling.rem_euclid(primes_flat[col] as i128) as u64 + offsets[col]);
+                            }
                         }
                     }
-                }
-                ids.sort_unstable();
-                ids.dedup();
-                Some((el, ids))
-            })
-            .collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    Some((el, ids))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let engram_tables_ref = &self.engram_tables;
         std::thread::scope(|pf_scope| -> Result<()> {
         let _pf_handle = if !engram_prefetch_ids.is_empty() {
@@ -4398,13 +4545,13 @@ impl Fitq2CudaModel {
         } else {
             None
         };
-        for l in 0..c.n_layers {
+        for l in l_start..l_end {
             let t_l = Instant::now();
             let gc = if l < SPLIT_LAYER { &self.g0 } else { &self.g1 };
             let lw = &self.layers[l];
 
-            // At the GPU0 -> GPU1 split, transfer h_all_bf16 + pre_mix_all ONCE (640 MiB vs 107 GB!)
-            if l == SPLIT_LAYER {
+            // At the GPU0 -> GPU1 split (single-pass mode), transfer h_all_bf16 + pre_mix_all ONCE
+            if l == SPLIT_LAYER && l_start < SPLIT_LAYER {
                 if let Some(gr0) = gpu_res_bufs.take() {
                     let mut h_tmp = vec![0u16; total_tok * hc * d];
                     let mut p_tmp = vec![0.0f32; total_tok * hc];
@@ -4936,6 +5083,36 @@ impl Fitq2CudaModel {
         Ok(())
         })?;
 
+        // If this is pipeline stage 0 (ends before SPLIT_LAYER), return handoff state for GPU 1!
+        if l_end < c.n_layers {
+            let out_split = if let Some(gr0) = gpu_res_bufs.take() {
+                let mut h_tmp = vec![0u16; total_tok * hc * d];
+                let mut p_tmp = vec![0.0f32; total_tok * hc];
+                self.g0.gpu.dtoh(&mut h_tmp, gr0.h_all.ptr)?;
+                self.g0.gpu.dtoh(&mut p_tmp, gr0.pre_mix_all.ptr)?;
+                self.g0.gpu.sync()?;
+                drop(gr0);
+                PrefillSplitIn { h_bf16: h_tmp, h_f32: Vec::new(), pre_mix: p_tmp, use_gpu_res: true }
+            } else {
+                PrefillSplitIn { h_bf16: Vec::new(), h_f32: h_all, pre_mix: pre_mix_all, use_gpu_res: false }
+            };
+            let after = *self.stats.lock().unwrap();
+            let delta = Fitq2CudaStats {
+                steps: after.steps - before.steps,
+                prefill_tokens: total_tok as u64,
+                gpu_expert_hits: after.gpu_expert_hits - before.gpu_expert_hits,
+                cpu_expert_hits: after.cpu_expert_hits - before.cpu_expert_hits,
+                engram_rows: after.engram_rows - before.engram_rows,
+                dense_us: after.dense_us - before.dense_us,
+                attn_us: after.attn_us - before.attn_us,
+                expert_gpu_us: after.expert_gpu_us - before.expert_gpu_us,
+                expert_cpu_us: after.expert_cpu_us - before.expert_cpu_us,
+                engram_us: after.engram_us - before.engram_us,
+                hc_us: after.hc_us - before.hc_us,
+            };
+            return Ok((Some(out_split), Vec::new(), delta));
+        }
+
         // Advance pos & compute last-token logits on GPU 1
         for si in 0..b {
             states[si].pos = seq_len;
@@ -4971,7 +5148,7 @@ impl Fitq2CudaModel {
         let mut flat_logits = vec![0.0f32; b * c.vocab];
         gpu.dtoh(&mut flat_logits, sc.logits.ptr).context("prefill lm_head dtoh")?;
         gpu.sync().context("prefill lm_head sync")?;
-        eprintln!("prefill B={b} L={total_tok} COMPLETE in {:.1} s ({:.1} tok/s)", t_pref.elapsed().as_secs_f32(), total_tok as f64 / t_pref.elapsed().as_secs_f64().max(1e-9));
+        eprintln!("prefill B={b} L={total_tok} [L{l_start}..{l_end}] COMPLETE in {:.1} s ({:.1} tok/s)", t_pref.elapsed().as_secs_f32(), total_tok as f64 / t_pref.elapsed().as_secs_f64().max(1e-9));
         let mut logits = Vec::with_capacity(b);
         for si in 0..b {
             logits.push(flat_logits[si * c.vocab..(si + 1) * c.vocab].to_vec());
@@ -4990,7 +5167,7 @@ impl Fitq2CudaModel {
             engram_us: after.engram_us - before.engram_us,
             hc_us: after.hc_us - before.hc_us,
         };
-        Ok((logits, delta))
+        Ok((None, logits, delta))
     }
 }
 
