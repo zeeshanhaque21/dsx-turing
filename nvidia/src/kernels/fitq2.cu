@@ -1001,16 +1001,27 @@ extern "C" __global__ void fitq2_add_rows(float* __restrict__ dst, const float* 
   if (i < n) dst[i] += src[i];
 }
 
-extern "C" __global__ void fitq2_rmsnorm_rows(const float* __restrict__ x, const float* __restrict__ w,
-                                              float* __restrict__ out, int rows, int d, float eps, int bf16_round) {
+extern "C" __global__ void __launch_bounds__(256)
+fitq2_rmsnorm_rows(const float* __restrict__ x, const float* __restrict__ w,
+                   float* __restrict__ out, int rows, int d, float eps, int bf16_round) {
   int r = blockIdx.x;
   if (r >= rows) return;
   const float* xr = x + (size_t)r * d;
   float* yr = out + (size_t)r * d;
   float s = 0.0f;
-  for (int i = threadIdx.x; i < d; i += blockDim.x) {
-    float v = xr[i];
-    s += v * v;
+  if ((d & 3) == 0 && (((uintptr_t)xr | (uintptr_t)yr | (uintptr_t)w) & 15) == 0) {
+    const float4* x4 = reinterpret_cast<const float4*>(xr);
+    int d4 = d >> 2;
+    for (int i = threadIdx.x; i < d4; i += blockDim.x) {
+      float4 v = __ldg(x4 + i);
+      s = fmaf(v.x, v.x, s); s = fmaf(v.y, v.y, s);
+      s = fmaf(v.z, v.z, s); s = fmaf(v.w, v.w, s);
+    }
+  } else {
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+      float v = __ldg(xr + i);
+      s = fmaf(v, v, s);
+    }
   }
   #pragma unroll
   for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
@@ -1026,9 +1037,30 @@ extern "C" __global__ void fitq2_rmsnorm_rows(const float* __restrict__ x, const
   }
   __syncthreads();
   float inv = sm[0];
-  for (int i = threadIdx.x; i < d; i += blockDim.x) {
-    float v = xr[i] * inv * w[i];
-    yr[i] = bf16_round ? fq2_round_bf16_d(v) : v;
+  if ((d & 3) == 0 && (((uintptr_t)xr | (uintptr_t)yr | (uintptr_t)w) & 15) == 0) {
+    const float4* x4 = reinterpret_cast<const float4*>(xr);
+    const float4* w4 = reinterpret_cast<const float4*>(w);
+    float4* y4 = reinterpret_cast<float4*>(yr);
+    int d4 = d >> 2;
+    for (int i = threadIdx.x; i < d4; i += blockDim.x) {
+      float4 xv = __ldg(x4 + i);
+      float4 wv = __ldg(w4 + i);
+      float4 ov;
+      ov.x = xv.x * inv * wv.x;
+      ov.y = xv.y * inv * wv.y;
+      ov.z = xv.z * inv * wv.z;
+      ov.w = xv.w * inv * wv.w;
+      if (bf16_round) {
+        ov.x = fq2_round_bf16_d(ov.x); ov.y = fq2_round_bf16_d(ov.y);
+        ov.z = fq2_round_bf16_d(ov.z); ov.w = fq2_round_bf16_d(ov.w);
+      }
+      y4[i] = ov;
+    }
+  } else {
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+      float v = __ldg(xr + i) * inv * __ldg(w + i);
+      yr[i] = bf16_round ? fq2_round_bf16_d(v) : v;
+    }
   }
 }
 
@@ -2137,45 +2169,51 @@ fitq2_hc_mixes_p1(const float* __restrict__ fn, const float* __restrict__ h,
 }
 
 // HC mixes part 2: grid=(M, 1), block=32 (just computes sigmoid + Sinkhorn on 24 floats in-place!).
-extern "C" __global__ void fitq2_hc_mixes_p2(const float* __restrict__ scale,
-                                             const float* __restrict__ base,
-                                             float* __restrict__ out,
-                                             float hc_eps, int iters) {
-  if (threadIdx.x != 0) return;
-  const int hc = 4;
-  int t = blockIdx.x;
-  float* o = out + (size_t)t * 24;
-  float mix[24];
-  for (int j = 0; j < 24; j++) mix[j] = o[j];
-  for (int j = 0; j < hc; j++) o[j] = 1.0f / (1.0f + expf(-(mix[j] * scale[0] + base[j]))) + hc_eps;
-  for (int j = 0; j < hc; j++) o[4 + j] = 2.0f / (1.0f + expf(-(mix[j + hc] * scale[1] + base[j + hc])));
-  float c[16];
-  for (int j = 0; j < 16; j++) c[j] = mix[j + 2 * hc] * scale[2] + base[j + 2 * hc];
-  for (int j = 0; j < hc; j++) {
-    float mx = -INFINITY;
-    for (int k = 0; k < hc; k++) mx = fmaxf(mx, c[j * hc + k]);
-    float s = 0.0f;
-    for (int k = 0; k < hc; k++) { c[j * hc + k] = expf(c[j * hc + k] - mx); s += c[j * hc + k]; }
-    for (int k = 0; k < hc; k++) c[j * hc + k] = c[j * hc + k] / s + hc_eps;
+extern "C" __global__ void __launch_bounds__(32)
+fitq2_hc_mixes_p2(const float* __restrict__ scale,
+                  const float* __restrict__ base,
+                  float* __restrict__ out,
+                  float hc_eps, int iters) {
+  // Warp-parallel 4x4 Sinkhorn using __shfl_xor_sync (replaces 1-thread serial loop: 25.4us -> ~2us!)
+  const int lane = threadIdx.x;
+  float* o = out + (size_t)blockIdx.x * 24;
+  // Pre (lanes 0..3) and post (lanes 4..7) in parallel
+  if (lane < 4) {
+    o[lane] = 1.0f / (1.0f + __expf(-(o[lane] * __ldg(scale) + __ldg(base + lane)))) + hc_eps;
+  } else if (lane < 8) {
+    o[lane] = 2.0f / (1.0f + __expf(-(o[lane] * __ldg(scale + 1) + __ldg(base + lane))));
   }
-  for (int k = 0; k < hc; k++) {
-    float s = 0.0f;
-    for (int j = 0; j < hc; j++) s += c[j * hc + k];
-    for (int j = 0; j < hc; j++) c[j * hc + k] /= s + hc_eps;
+  // 4x4 comb matrix across lanes 0..15 (row = lane >> 2, col = lane & 3)
+  float c = 0.0f;
+  if (lane < 16) {
+    c = o[8 + lane] * __ldg(scale + 2) + __ldg(base + 8 + lane);
   }
+  // Row-wise softmax with max stabilization
+  float mx = c;
+  mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+  mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+  c = (lane < 16) ? __expf(c - mx) : 0.0f;
+  float rs = c;
+  rs += __shfl_xor_sync(0xffffffffu, rs, 1);
+  rs += __shfl_xor_sync(0xffffffffu, rs, 2);
+  c = (lane < 16) ? (c / rs + hc_eps) : 0.0f;
+  // Column normalize (iter 0)
+  float cs = c;
+  cs += __shfl_xor_sync(0xffffffffu, cs, 4);
+  cs += __shfl_xor_sync(0xffffffffu, cs, 8);
+  c = (lane < 16) ? (c / (cs + hc_eps)) : 0.0f;
+  // Remaining Sinkhorn iterations (100% register + warp shuffle, zero SMEM/barriers!)
   for (int it = 0; it < iters - 1; it++) {
-    for (int j = 0; j < hc; j++) {
-      float s = 0.0f;
-      for (int k = 0; k < hc; k++) s += c[j * hc + k];
-      for (int k = 0; k < hc; k++) c[j * hc + k] /= s + hc_eps;
-    }
-    for (int k = 0; k < hc; k++) {
-      float s = 0.0f;
-      for (int j = 0; j < hc; j++) s += c[j * hc + k];
-      for (int j = 0; j < hc; j++) c[j * hc + k] /= s + hc_eps;
-    }
+    rs = c;
+    rs += __shfl_xor_sync(0xffffffffu, rs, 1);
+    rs += __shfl_xor_sync(0xffffffffu, rs, 2);
+    c = (lane < 16) ? (c / (rs + hc_eps)) : 0.0f;
+    cs = c;
+    cs += __shfl_xor_sync(0xffffffffu, cs, 4);
+    cs += __shfl_xor_sync(0xffffffffu, cs, 8);
+    c = (lane < 16) ? (c / (cs + hc_eps)) : 0.0f;
   }
-  for (int j = 0; j < 16; j++) o[8 + j] = c[j];
+  if (lane < 16) o[8 + lane] = c;
 }
 
 // Fused M=1 SwiGLU(gate,up)*wt + BF16 round + dn_in_signs + H_128 + A8 block-128 quant + atomicAdd(ct).

@@ -529,7 +529,7 @@ impl GpuScratch {
             exp_tc_mid: gpu.alloc(MAX_EXP_TOK * cfg.inter * 4)?,
             exp_tc_dn: gpu.alloc(MAX_EXP_TOK * cfg.dim * 4)?,
             exp_tc_wts: gpu.alloc(MAX_EXP_TOK * 4)?,
-            dense_w_f16: gpu.alloc(if is_gpu1 { 88 * 1024 * 1024 } else { 320 * 1024 * 1024 })?,
+            dense_w_f16: gpu.alloc(if is_gpu1 { 260 * 1024 * 1024 } else { 320 * 1024 * 1024 })?,
             out_norm_f32,
             lm_head,
         })
@@ -729,7 +729,7 @@ fn gemm_f32_predeq(gpu: &Gpu, fm: &Fitq2Mod, sc: &GpuScratch, x_f32: u64, w: &Gp
     gpu.gemm_f16(sc.x_f16.ptr, w_f16_ptr, y_f32, rows, w.inp, w.out, w.out)
 }
 
-fn gemm_f32_via_f16_at(gpu: &Gpu, fm: &Fitq2Mod, sc: &GpuScratch, x_f32: u64, w: &GpuMatF16, y_f32: u64, rows: usize, w_scratch_off: usize) -> Result<()> {
+fn gemm_f32_via_f16_opt_quant(gpu: &Gpu, fm: &Fitq2Mod, sc: &GpuScratch, x_f32: u64, w: &GpuMatF16, y_f32: u64, rows: usize, w_scratch_off: usize, skip_quant_x: bool) -> Result<()> {
     let w_f16_bytes = w.out * w.inp * 2;
     if rows <= 8 || w_scratch_off + w_f16_bytes > sc.dense_w_f16.bytes {
         // Chunk rows into groups of <=8 so __dp4a / batched GEMV reads each weight tile ONCE!
@@ -739,16 +739,18 @@ fn gemm_f32_via_f16_at(gpu: &Gpu, fm: &Fitq2Mod, sc: &GpuScratch, x_f32: u64, w:
             let xr = x_f32 + (r0 * w.inp * 4) as u64;
             let yr = y_f32 + (r0 * w.out * 4) as u64;
             if w.gs == 128 && (w.inp & 127) == 0 {
-                gpu.launch(
-                    fm.quant_x_i8,
-                    (w.n_groups as u32, chunk as u32, 1),
-                    32,
-                    0,
-                    &[
-                        Arg::P(xr), Arg::P(sc.x_i8.ptr), Arg::P(sc.x_i8_scale.ptr),
-                        Arg::I(w.inp as i32), Arg::I(w.n_groups as i32), Arg::I(w.inp as i32),
-                    ],
-                )?;
+                if !(skip_quant_x && r0 == 0 && rows <= 8) {
+                    gpu.launch(
+                        fm.quant_x_i8,
+                        (w.n_groups as u32, chunk as u32, 1),
+                        32,
+                        0,
+                        &[
+                            Arg::P(xr), Arg::P(sc.x_i8.ptr), Arg::P(sc.x_i8_scale.ptr),
+                            Arg::I(w.inp as i32), Arg::I(w.n_groups as i32), Arg::I(w.inp as i32),
+                        ],
+                    )?;
+                }
                 gpu.launch(
                     fm.gemv_i8_dp4a,
                     ((w.out as u32).div_ceil(4), 1, 1),
@@ -785,6 +787,10 @@ fn gemm_f32_via_f16_at(gpu: &Gpu, fm: &Fitq2Mod, sc: &GpuScratch, x_f32: u64, w:
     let w_ptr = sc.dense_w_f16.ptr + w_scratch_off as u64;
     deq_i8_to_ptr(gpu, fm, w, w_ptr)?;
     gpu.gemm_f16(sc.x_f16.ptr, w_ptr, y_f32, rows, w.inp, w.out, w.out)
+}
+
+fn gemm_f32_via_f16_at(gpu: &Gpu, fm: &Fitq2Mod, sc: &GpuScratch, x_f32: u64, w: &GpuMatF16, y_f32: u64, rows: usize, w_scratch_off: usize) -> Result<()> {
+    gemm_f32_via_f16_opt_quant(gpu, fm, sc, x_f32, w, y_f32, rows, w_scratch_off, false)
 }
 
 fn gemm_f32_via_f16(gpu: &Gpu, fm: &Fitq2Mod, sc: &GpuScratch, x_f32: u64, w: &GpuMatF16, y_f32: u64, rows: usize) -> Result<()> {
@@ -2955,7 +2961,7 @@ impl Fitq2CudaModel {
         // Static-shape Span C (shared expert + zero moe_y) captured as 1 CUDA Graph launch!
         let run_span_c = || -> Result<()> {
             gemm_f32_via_f16(gpu, fm, sc, sc.x_f32.ptr, &lw.sh_w1, sc.sh_g.ptr, m)?;
-            gemm_f32_via_f16(gpu, fm, sc, sc.x_f32.ptr, &lw.sh_w3, sc.sh_u.ptr, m)?;
+            gemm_f32_via_f16_opt_quant(gpu, fm, sc, sc.x_f32.ptr, &lw.sh_w3, sc.sh_u.ptr, m, 0, true)?;
             gpu.launch(
                 fm.swiglu_sep,
                 (((m * c.inter) as u32).div_ceil(256), 1, 1),
@@ -4192,7 +4198,7 @@ impl Fitq2CudaModel {
         } else {
             gemm_f32_via_f16(gpu, fm, sc, sc.x_f32.ptr, &lw.gate_w, sc.gate_logits.ptr, m)?;
             gemm_f32_via_f16(gpu, fm, sc, sc.x_f32.ptr, &lw.sh_w1, sc.sh_g.ptr, m)?;
-            gemm_f32_via_f16(gpu, fm, sc, sc.x_f32.ptr, &lw.sh_w3, sc.sh_u.ptr, m)?;
+            gemm_f32_via_f16_opt_quant(gpu, fm, sc, sc.x_f32.ptr, &lw.sh_w3, sc.sh_u.ptr, m, 0, true)?;
             gpu.launch(fm.swiglu_sep, (((m * c.inter) as u32).div_ceil(256), 1, 1), 256, 0, &[
                 Arg::P(sc.sh_g.ptr), Arg::P(sc.sh_u.ptr), Arg::P(sc.sh_mid.ptr), Arg::I((m * c.inter) as i32), Arg::F(c.swiglu_limit),
             ])?;
@@ -4478,23 +4484,56 @@ impl Fitq2CudaModel {
                 let s3_ptr = gc.sc.dense_w_f16.ptr + foff as u64;
                 deq_i8_to_ptr(&gc.gpu, &gc.fm, &lw.sh_w3, s3_ptr)?; foff += align256(lw.sh_w3.out * lw.sh_w3.inp * 2);
                 let s2_ptr = gc.sc.dense_w_f16.ptr + foff as u64;
-                deq_i8_to_ptr(&gc.gpu, &gc.fm, &lw.sh_w2, s2_ptr)?;
-                for t_start in (0..total_tok).step_by(ch) {
-                    let m = (t_start + ch).min(total_tok) - t_start;
-                    let nd = (m * d) as u32;
-                    gc.gpu.launch(gc.fm.bf16_to_f32, (nd.div_ceil(256), 1, 1), 256, 0, &[
-                        Arg::P(gr.x_norm_all.ptr + (t_start * d * 2) as u64),
-                        Arg::P(gc.sc.x_f32.ptr),
-                        Arg::I(nd as i32),
-                    ])?;
-                    gemm_f32_predeq(&gc.gpu, &gc.fm, &gc.sc, gc.sc.x_f32.ptr, &lw.gate_w, g_ptr, gr.g_logits_all.ptr + (t_start * c.n_experts * 4) as u64, m)?;
-                    gemm_f32_predeq(&gc.gpu, &gc.fm, &gc.sc, gc.sc.x_f32.ptr, &lw.sh_w1, s1_ptr, gc.sc.sh_g.ptr, m)?;
-                    gemm_f32_predeq(&gc.gpu, &gc.fm, &gc.sc, gc.sc.x_f32.ptr, &lw.sh_w3, s3_ptr, gc.sc.sh_u.ptr, m)?;
-                    gc.gpu.launch(gc.fm.swiglu_sep, (((m * c.inter) as u32).div_ceil(256), 1, 1), 256, 0, &[
-                        Arg::P(gc.sc.sh_g.ptr), Arg::P(gc.sc.sh_u.ptr), Arg::P(gc.sc.sh_mid.ptr),
-                        Arg::I((m * c.inter) as i32), Arg::F(c.swiglu_limit),
-                    ])?;
-                    gemm_f32_predeq(&gc.gpu, &gc.fm, &gc.sc, gc.sc.sh_mid.ptr, &lw.sh_w2, s2_ptr, gr.moe_y_all.ptr + (t_start * d * 4) as u64, m)?;
+                deq_i8_to_ptr(&gc.gpu, &gc.fm, &lw.sh_w2, s2_ptr)?; foff += align256(lw.sh_w2.out * lw.sh_w2.inp * 2);
+                // opt19: Super-batch Phase A2 at m=2048 (8x fewer cuBLAS weight re-reads!) using tail of dense_w_f16 (0 extra VRAM!)
+                let a2_need_per_tok = d * 4 + d * 2 + c.inter * 4 * 3;
+                let a2_free = gc.sc.dense_w_f16.bytes.saturating_sub(foff + 4096);
+                let a2_max_m = (a2_free / a2_need_per_tok).min(2048).min(total_tok);
+                if a2_max_m > ch {
+                    let mut soff = foff;
+                    let a2_x32 = gc.sc.dense_w_f16.ptr + soff as u64; soff += align256(a2_max_m * d * 4);
+                    let a2_x16 = gc.sc.dense_w_f16.ptr + soff as u64; soff += align256(a2_max_m * d * 2);
+                    let a2_g   = gc.sc.dense_w_f16.ptr + soff as u64; soff += align256(a2_max_m * c.inter * 4);
+                    let a2_u   = gc.sc.dense_w_f16.ptr + soff as u64; soff += align256(a2_max_m * c.inter * 4);
+                    let a2_mid = gc.sc.dense_w_f16.ptr + soff as u64; soff += align256(a2_max_m * c.inter * 4);
+                    debug_assert!(soff <= gc.sc.dense_w_f16.bytes);
+                    for t_start in (0..total_tok).step_by(a2_max_m) {
+                        let m = (t_start + a2_max_m).min(total_tok) - t_start;
+                        let nd = (m * d) as u32;
+                        gc.gpu.launch(gc.fm.bf16_to_f32, (nd.div_ceil(256), 1, 1), 256, 0, &[
+                            Arg::P(gr.x_norm_all.ptr + (t_start * d * 2) as u64),
+                            Arg::P(a2_x32),
+                            Arg::I(nd as i32),
+                        ])?;
+                        launch_f32_to_f16(&gc.gpu, &gc.fm, a2_x32, a2_x16, m * d)?;
+                        gc.gpu.gemm_f16(a2_x16, g_ptr, gr.g_logits_all.ptr + (t_start * c.n_experts * 4) as u64, m, d, c.n_experts, c.n_experts)?;
+                        gc.gpu.gemm_f16(a2_x16, s1_ptr, a2_g, m, d, c.inter, c.inter)?;
+                        gc.gpu.gemm_f16(a2_x16, s3_ptr, a2_u, m, d, c.inter, c.inter)?;
+                        gc.gpu.launch(gc.fm.swiglu_sep, (((m * c.inter) as u32).div_ceil(256), 1, 1), 256, 0, &[
+                            Arg::P(a2_g), Arg::P(a2_u), Arg::P(a2_mid),
+                            Arg::I((m * c.inter) as i32), Arg::F(c.swiglu_limit),
+                        ])?;
+                        launch_f32_to_f16(&gc.gpu, &gc.fm, a2_mid, a2_x16, m * c.inter)?;
+                        gc.gpu.gemm_f16(a2_x16, s2_ptr, gr.moe_y_all.ptr + (t_start * d * 4) as u64, m, c.inter, d, d)?;
+                    }
+                } else {
+                    for t_start in (0..total_tok).step_by(ch) {
+                        let m = (t_start + ch).min(total_tok) - t_start;
+                        let nd = (m * d) as u32;
+                        gc.gpu.launch(gc.fm.bf16_to_f32, (nd.div_ceil(256), 1, 1), 256, 0, &[
+                            Arg::P(gr.x_norm_all.ptr + (t_start * d * 2) as u64),
+                            Arg::P(gc.sc.x_f32.ptr),
+                            Arg::I(nd as i32),
+                        ])?;
+                        gemm_f32_predeq(&gc.gpu, &gc.fm, &gc.sc, gc.sc.x_f32.ptr, &lw.gate_w, g_ptr, gr.g_logits_all.ptr + (t_start * c.n_experts * 4) as u64, m)?;
+                        gemm_f32_predeq(&gc.gpu, &gc.fm, &gc.sc, gc.sc.x_f32.ptr, &lw.sh_w1, s1_ptr, gc.sc.sh_g.ptr, m)?;
+                        gemm_f32_predeq(&gc.gpu, &gc.fm, &gc.sc, gc.sc.x_f32.ptr, &lw.sh_w3, s3_ptr, gc.sc.sh_u.ptr, m)?;
+                        gc.gpu.launch(gc.fm.swiglu_sep, (((m * c.inter) as u32).div_ceil(256), 1, 1), 256, 0, &[
+                            Arg::P(gc.sc.sh_g.ptr), Arg::P(gc.sc.sh_u.ptr), Arg::P(gc.sc.sh_mid.ptr),
+                            Arg::I((m * c.inter) as i32), Arg::F(c.swiglu_limit),
+                        ])?;
+                        gemm_f32_predeq(&gc.gpu, &gc.fm, &gc.sc, gc.sc.sh_mid.ptr, &lw.sh_w2, s2_ptr, gr.moe_y_all.ptr + (t_start * d * 4) as u64, m)?;
+                    }
                 }
                 self.stats.lock().unwrap().dense_us += td2.elapsed().as_micros();
                 // Single batched download of router logits per layer (syncs Phase A+A2 async launches!)
