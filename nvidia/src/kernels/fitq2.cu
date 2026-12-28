@@ -2297,3 +2297,73 @@ extern "C" __global__ void __launch_bounds__(128)
 fitq2_hmma75_fq1p5_t32(const uint32_t* s, const float* sr, const __half* x, float* y, float u, float c, int M, int N, int K, int bs) { fitq2_hmma75_impl<4, 4>(s, sr, x, y, u, c, M, N, K, bs); }
 extern "C" __global__ void __launch_bounds__(128)
 fitq2_hmma75_fq1p5_t64(const uint32_t* s, const float* sr, const __half* x, float* y, float u, float c, int M, int N, int K, int bs) { fitq2_hmma75_impl<4, 8>(s, sr, x, y, u, c, M, N, K, bs); }
+
+// ---------------------------------------------------------------------------
+// opt10: BF16 GPU-resident super-batch kernels (exact lossless round_bf16!)
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ unsigned short fq2_f32_to_bf16_u16(float x) {
+  uint32_t b = __float_as_uint(x);
+  if ((b & 0x7f800000u) == 0x7f800000u) return (unsigned short)(b >> 16);
+  uint32_t lsb = (b >> 16) & 1u;
+  return (unsigned short)((b + 0x7fffu + lsb) >> 16);
+}
+
+extern "C" __global__ void fitq2_f32_to_bf16(const float* __restrict__ src, unsigned short* __restrict__ dst, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] = fq2_f32_to_bf16_u16(src[i]);
+}
+
+extern "C" __global__ void fitq2_bf16_to_f32(const unsigned short* __restrict__ src, float* __restrict__ dst, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] = __uint_as_float(((uint32_t)src[i]) << 16);
+}
+
+extern "C" __global__ void fitq2_gather_rows_bf16(const unsigned short* __restrict__ x, const int* __restrict__ idx,
+                                                  float* __restrict__ out, int n_valid, int n_pad, int d) {
+  int m = blockIdx.y;
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (m >= n_pad || i >= d) return;
+  if (m < n_valid) {
+    out[(size_t)m * d + i] = __uint_as_float(((uint32_t)x[(size_t)idx[m] * d + i]) << 16);
+  } else {
+    out[(size_t)m * d + i] = 0.0f;
+  }
+}
+
+extern "C" __global__ void fitq2_hc_post_bf16(unsigned short* __restrict__ h, const float* __restrict__ x,
+                                              const float* __restrict__ mixes, int d) {
+  int t = blockIdx.x;
+  const float* m = mixes + (size_t)t * 24;
+  unsigned short* ht = h + (size_t)t * 4 * d;
+  const float* xt = x + (size_t)t * d;
+  const float p0 = m[4], p1 = m[5], p2 = m[6], p3 = m[7];
+  const float c00 = m[8],  c01 = m[9],  c02 = m[10], c03 = m[11];
+  const float c10 = m[12], c11 = m[13], c12 = m[14], c13 = m[15];
+  const float c20 = m[16], c21 = m[17], c22 = m[18], c23 = m[19];
+  const float c30 = m[20], c31 = m[21], c32 = m[22], c33 = m[23];
+  for (int i = threadIdx.x; i < d; i += blockDim.x) {
+    float r0 = __uint_as_float(((uint32_t)ht[i]) << 16);
+    float r1 = __uint_as_float(((uint32_t)ht[d + i]) << 16);
+    float r2 = __uint_as_float(((uint32_t)ht[2 * d + i]) << 16);
+    float r3 = __uint_as_float(((uint32_t)ht[3 * d + i]) << 16);
+    float xi = fq2_round_bf16_d(xt[i]);
+    ht[i]         = fq2_f32_to_bf16_u16(p0 * xi + c00 * r0 + c10 * r1 + c20 * r2 + c30 * r3);
+    ht[d + i]     = fq2_f32_to_bf16_u16(p1 * xi + c01 * r0 + c11 * r1 + c21 * r2 + c31 * r3);
+    ht[2 * d + i] = fq2_f32_to_bf16_u16(p2 * xi + c02 * r0 + c12 * r1 + c22 * r2 + c32 * r3);
+    ht[3 * d + i] = fq2_f32_to_bf16_u16(p3 * xi + c03 * r0 + c13 * r1 + c23 * r2 + c33 * r3);
+  }
+}
+
+extern "C" __global__ void fitq2_expand_pre4_to_24(const float* __restrict__ pre4, float* __restrict__ mix24, int m) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= m * 4) return;
+  int r = i >> 2, c = i & 3;
+  mix24[(size_t)r * 24 + c] = pre4[i];
+}
+
+extern "C" __global__ void fitq2_extract_pre4_from_mix24(const float* __restrict__ mix24, float* __restrict__ pre4, int n_tok) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_tok * 4) return;
+  int r = i >> 2, c = i & 3;
+  pre4[i] = mix24[(size_t)r * 24 + c];
+}
