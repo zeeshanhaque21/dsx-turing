@@ -3473,19 +3473,150 @@ impl Fitq2CudaModel {
             std::thread::scope(|s| -> Result<()> {
                 let cpu_handle = s.spawn(move || -> Result<(Vec<f32>, u128)> {
                     let tc = Instant::now();
-                    // Pre-rotate + quantize gate_up input ONCE per token (shared across ALL CPU experts in this layer!)
+                    // opt22: Flat non-nested rayon execution across ALL CPU experts in this layer!
+                    // Eliminates nested par_iter(), per-item mid allocs, and per-expert eo.to_vec() copies.
                     let ng_gu = d / 128;
+                    let gu_n = 2 * inter;
+                    let ng_dn = inter / 128;
                     let mut pre_a_gu = vec![0i8; m * d];
                     let mut pre_sc_gu = vec![0.0f32; m * ng_gu];
                     let mut pre_sm_gu = vec![0i32; m * ng_gu];
-                    for tok_i in 0..m {
-                        let mut x_rot = x_norm_slice[tok_i * d..(tok_i + 1) * d].to_vec();
-                        Self::had128_sign_cpu(&mut x_rot, gu_sign_cpu, true);
-                        let (a, ascale, asum) = fitq2_k5::quantize_a8_block128(&x_rot)?;
-                        pre_a_gu[tok_i * d..(tok_i + 1) * d].copy_from_slice(&a);
-                        pre_sc_gu[tok_i * ng_gu..(tok_i + 1) * ng_gu].copy_from_slice(&ascale);
-                        pre_sm_gu[tok_i * ng_gu..(tok_i + 1) * ng_gu].copy_from_slice(&asum);
+                    pre_a_gu
+                        .par_chunks_mut(d)
+                        .zip(pre_sc_gu.par_chunks_mut(ng_gu))
+                        .zip(pre_sm_gu.par_chunks_mut(ng_gu))
+                        .enumerate()
+                        .try_for_each(|(tok_i, ((dst_a, dst_s), dst_m))| -> Result<()> {
+                            let mut x_rot = x_norm_slice[tok_i * d..(tok_i + 1) * d].to_vec();
+                            Self::had128_sign_cpu(&mut x_rot, gu_sign_cpu, true);
+                            let (a, ascale, asum) = fitq2_k5::quantize_a8_block128(&x_rot)?;
+                            dst_a.copy_from_slice(&a);
+                            dst_s.copy_from_slice(&ascale);
+                            dst_m.copy_from_slice(&asum);
+                            Ok(())
+                        })?;
+
+                    struct CpuJobBuf {
+                        a_gu: Vec<i8>,
+                        sc_gu: Vec<f32>,
+                        sm_gu: Vec<i32>,
+                        gu_out: Vec<f32>,
+                        a_dn: Vec<i8>,
+                        sc_dn: Vec<f32>,
+                        sm_dn: Vec<i32>,
+                        dn_out: Vec<f32>,
+                        mb: usize,
                     }
+                    let mut bufs: Vec<CpuJobBuf> = Vec::with_capacity(cpu_jobs.len());
+                    let all_small = cpu_jobs.iter().all(|&(_, items)| items.len() <= 8);
+                    if all_small && !cpu_jobs.is_empty() {
+                        for &(_, items) in &cpu_jobs {
+                            let mb = items.len();
+                            let mut a_gu = Vec::with_capacity(mb * d);
+                            let mut sc_gu = Vec::with_capacity(mb * ng_gu);
+                            let mut sm_gu = Vec::with_capacity(mb * ng_gu);
+                            for &(tok_idx, _) in items {
+                                a_gu.extend_from_slice(&pre_a_gu[tok_idx * d..(tok_idx + 1) * d]);
+                                sc_gu.extend_from_slice(&pre_sc_gu[tok_idx * ng_gu..(tok_idx + 1) * ng_gu]);
+                                sm_gu.extend_from_slice(&pre_sm_gu[tok_idx * ng_gu..(tok_idx + 1) * ng_gu]);
+                            }
+                            bufs.push(CpuJobBuf {
+                                a_gu, sc_gu, sm_gu,
+                                gu_out: vec![0.0f32; mb * gu_n],
+                                a_dn: vec![0i8; mb * inter],
+                                sc_dn: vec![0.0f32; mb * ng_dn],
+                                sm_dn: vec![0i32; mb * ng_dn],
+                                dn_out: vec![0.0f32; mb * d],
+                                mb,
+                            });
+                        }
+                        const NT_CHUNK_FLAT: usize = 4;
+                        let nt_gu_total = gu_n / 16;
+                        let nt_dn_total = d / 16;
+                        let n_gu_chunks = nt_gu_total.div_ceil(NT_CHUNK_FLAT);
+                        let n_dn_chunks = nt_dn_total.div_ceil(NT_CHUNK_FLAT);
+
+                        // 1. Flat parallel gate_up across ALL experts & tiles
+                        let mut gu_tasks: Vec<(usize, usize)> = Vec::with_capacity(cpu_jobs.len() * n_gu_chunks);
+                        for ji in 0..cpu_jobs.len() {
+                            for ci in 0..n_gu_chunks { gu_tasks.push((ji, ci)); }
+                        }
+                        let gu_ptrs: Vec<usize> = bufs.iter_mut().map(|b| b.gu_out.as_mut_ptr() as usize).collect();
+                        gu_tasks.par_iter().try_for_each(|&(ji, ci)| -> Result<()> {
+                            let (exp, _) = cpu_jobs[ji];
+                            let jb = &bufs[ji];
+                            let mut gu_desc = exp.gu_desc;
+                            gu_desc.unit_bits = exp.gu_unit.to_bits();
+                            let nt0 = ci * NT_CHUNK_FLAT;
+                            let nt1 = (nt0 + NT_CHUNK_FLAT).min(nt_gu_total);
+                            let y = unsafe { std::slice::from_raw_parts_mut(gu_ptrs[ji] as *mut f32, jb.mb * gu_n) };
+                            fitq2_k6::matvec_k6_range(gu_desc, &exp.gu_tiles, &exp.gu_srow, gu_n, d, &jb.a_gu, &jb.sc_gu, &jb.sm_gu, y, jb.mb, nt0, nt1)
+                        })?;
+
+                        // 2. Flat parallel (gu_out unrot + SwiGLU + dn_in rot + A8 quant) across ALL (expert, tok)
+                        let mut mid_tasks: Vec<(usize, usize, f32)> = Vec::new();
+                        for (ji, &(_, items)) in cpu_jobs.iter().enumerate() {
+                            for (bi, &(_, wt)) in items.iter().enumerate() { mid_tasks.push((ji, bi, wt)); }
+                        }
+                        let a_dn_ptrs: Vec<usize> = bufs.iter_mut().map(|b| b.a_dn.as_mut_ptr() as usize).collect();
+                        let sc_dn_ptrs: Vec<usize> = bufs.iter_mut().map(|b| b.sc_dn.as_mut_ptr() as usize).collect();
+                        let sm_dn_ptrs: Vec<usize> = bufs.iter_mut().map(|b| b.sm_dn.as_mut_ptr() as usize).collect();
+                        mid_tasks.par_iter().try_for_each(|&(ji, bi, wt)| -> Result<()> {
+                            let (exp, _) = cpu_jobs[ji];
+                            let row = unsafe { std::slice::from_raw_parts_mut((gu_ptrs[ji] as *mut f32).add(bi * gu_n), gu_n) };
+                            if let Some(os) = &exp.gu_out_signs {
+                                Self::had128_sign_cpu(row, os, false);
+                            }
+                            let mut mid_arr = [0.0f32; 4096];
+                            let mid = if inter <= 4096 { &mut mid_arr[..inter] } else { return Err(anyhow::anyhow!("inter > 4096")); };
+                            for j in 0..inter {
+                                let g = row[j].min(lim);
+                                let u = row[inter + j].clamp(-lim, lim);
+                                mid[j] = dsx_core::numerics::round_bf16(dsx_core::numerics::silu(g) * u * wt);
+                            }
+                            Self::had128_sign_cpu(mid, &exp.dn_in_signs, true);
+                            let (a, ascale, asum) = fitq2_k5::quantize_a8_block128(mid)?;
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(a.as_ptr(), (a_dn_ptrs[ji] as *mut i8).add(bi * inter), inter);
+                                std::ptr::copy_nonoverlapping(ascale.as_ptr(), (sc_dn_ptrs[ji] as *mut f32).add(bi * ng_dn), ng_dn);
+                                std::ptr::copy_nonoverlapping(asum.as_ptr(), (sm_dn_ptrs[ji] as *mut i32).add(bi * ng_dn), ng_dn);
+                            }
+                            Ok(())
+                        })?;
+
+                        // 3. Flat parallel down across ALL experts & tiles
+                        let mut dn_tasks: Vec<(usize, usize)> = Vec::with_capacity(cpu_jobs.len() * n_dn_chunks);
+                        for ji in 0..cpu_jobs.len() {
+                            for ci in 0..n_dn_chunks { dn_tasks.push((ji, ci)); }
+                        }
+                        let dn_ptrs: Vec<usize> = bufs.iter_mut().map(|b| b.dn_out.as_mut_ptr() as usize).collect();
+                        dn_tasks.par_iter().try_for_each(|&(ji, ci)| -> Result<()> {
+                            let (exp, _) = cpu_jobs[ji];
+                            let jb = &bufs[ji];
+                            let mut dn_desc = exp.dn_desc;
+                            dn_desc.unit_bits = exp.dn_unit.to_bits();
+                            let nt0 = ci * NT_CHUNK_FLAT;
+                            let nt1 = (nt0 + NT_CHUNK_FLAT).min(nt_dn_total);
+                            let y = unsafe { std::slice::from_raw_parts_mut(dn_ptrs[ji] as *mut f32, jb.mb * d) };
+                            fitq2_k6::matvec_k6_range(dn_desc, &exp.dn_tiles, &exp.dn_srow, d, inter, &jb.a_dn, &jb.sc_dn, &jb.sm_dn, y, jb.mb, nt0, nt1)
+                        })?;
+
+                        // 4. Unrot & accumulate directly into acc (zero eo.to_vec()!)
+                        let mut acc = vec![0.0f32; m * d];
+                        for (ji, &(exp, items)) in cpu_jobs.iter().enumerate() {
+                            let dn_out = &mut bufs[ji].dn_out;
+                            for (bi, &(tok_idx, _)) in items.iter().enumerate() {
+                                let eo = &mut dn_out[bi * d..(bi + 1) * d];
+                                if let Some(os) = &exp.dn_out_signs {
+                                    Self::had128_sign_cpu(eo, os, false);
+                                }
+                                let dst = &mut acc[tok_idx * d..(tok_idx + 1) * d];
+                                for j in 0..d { dst[j] += eo[j]; }
+                            }
+                        }
+                        return Ok((acc, tc.elapsed().as_micros()));
+                    }
+
                     let pa_ref = pre_a_gu.as_slice();
                     let ps_ref = pre_sc_gu.as_slice();
                     let pm_ref = pre_sm_gu.as_slice();
