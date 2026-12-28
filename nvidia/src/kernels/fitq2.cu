@@ -3830,7 +3830,8 @@ struct __align__(8) WoAGroupArgs {
   const __half* ws[8];
 };
 
-// Batched wo_a across all <=8 groups in ONE launch: grid=(ceil(o_lora/4), o_groups, 1), block=128!
+// Batched wo_a across all <=8 groups in ONE launch: grid=(ceil(o_lora/16), o_groups, 1), block=128!
+// opt30: OUT_R=4 cuts x_q L1 traffic 4x on 33.55 MB wo_a (was 201.8 us = 166 GB/s with OUT_R=1!).
 extern "C" __global__ void __launch_bounds__(128)
 fitq2_gemv_i8_dp4a_wo_a_batch(WoAGroupArgs args,
                               const signed char* __restrict__ x_q_base,
@@ -3839,8 +3840,8 @@ fitq2_gemv_i8_dp4a_wo_a_batch(WoAGroupArgs args,
                               int o_lora, int gsz, int rows, int n_g,
                               int full_r, int full_o, int full_ng) {
   int gi = blockIdx.y;
-  int row0 = blockIdx.x * 4 + (threadIdx.x >> 5);
-  dp4a_multi_out_rows<1>(
+  int row0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 4;
+  dp4a_multi_out_rows<4>(
       args.w[gi], args.ws[gi],
       x_q_base + (size_t)gi * gsz,
       x_s_base + (size_t)gi * n_g,
@@ -3848,9 +3849,98 @@ fitq2_gemv_i8_dp4a_wo_a_batch(WoAGroupArgs args,
       row0, o_lora, gsz, rows, n_g, full_r, full_o, full_ng);
 }
 
-// 4-heads-per-block shared-KV MLA decode attention: grid=(nh/4, B, 1), block=128!
-// Loads win_kv, comp_kv, and topk ONCE per 4 heads -> 4x less KV traffic on B=2..8 decode!
-extern "C" __global__ void __launch_bounds__(128)
+// opt30: Constant-pos0 RoPE across all B streams (forward or inverse) -> 33 -> 3 launches/layer!
+extern "C" __global__ void fitq2_rope_batch_pos0(float* __restrict__ x, const float* __restrict__ freqs,
+                                                 int rows, int heads, int hd, int rd, int pos0, int inverse) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int pairs = rd >> 1;
+  int tot = rows * heads * pairs;
+  if (idx >= tot) return;
+  int p = idx % pairs;
+  int tmp = idx / pairs;
+  int h = tmp % heads;
+  int r = tmp / heads;
+  float ang = (float)pos0 * freqs[p];
+  float s, c;
+  sincosf(ang, &s, &c);
+  if (inverse) s = -s;
+  float* xp = x + ((size_t)r * heads + h) * hd + (hd - rd) + 2 * p;
+  float a = xp[0], b = xp[1];
+  xp[0] = a * c - b * s;
+  xp[1] = a * s + b * c;
+}
+
+// opt30: Shared-h HC mixes part 1 — processes CPB rows j per block (24 in prefill, 6 in decode!)
+// Eliminates 24x redundant reads of h[t, 0..hcd] (2,205 ms in B=8 prefill, 0.86 ms/step in decode!).
+template <int CPB>
+__device__ __forceinline__ void
+fitq2_hc_mixes_p1_sh_impl(const float* __restrict__ fn, const float* __restrict__ h,
+                          float* __restrict__ mix_out, int hcd, float eps) {
+  const int j0 = blockIdx.x * CPB;
+  const int t = blockIdx.y;
+  const float4* x4 = reinterpret_cast<const float4*>(h + (size_t)t * hcd);
+  const int n4 = hcd >> 2;
+  float ss = 0.0f;
+  float acc[CPB];
+  #pragma unroll
+  for (int c = 0; c < CPB; c++) acc[c] = 0.0f;
+  for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+    float4 xv = __ldg(x4 + i);
+    ss = fmaf(xv.x, xv.x, ss); ss = fmaf(xv.y, xv.y, ss);
+    ss = fmaf(xv.z, xv.z, ss); ss = fmaf(xv.w, xv.w, ss);
+    #pragma unroll
+    for (int c = 0; c < CPB; c++) {
+      const float4* w4 = reinterpret_cast<const float4*>(fn + (size_t)(j0 + c) * hcd);
+      float4 wv = __ldg(w4 + i);
+      acc[c] = fmaf(wv.x, xv.x, acc[c]); acc[c] = fmaf(wv.y, xv.y, acc[c]);
+      acc[c] = fmaf(wv.z, xv.z, acc[c]); acc[c] = fmaf(wv.w, xv.w, acc[c]);
+    }
+  }
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    #pragma unroll
+    for (int c = 0; c < CPB; c++) acc[c] += __shfl_xor_sync(0xffffffffu, acc[c], o);
+  }
+  __shared__ float s_ss[8];
+  __shared__ float s_acc[CPB][8];
+  int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  if (lane == 0) {
+    s_ss[wid] = ss;
+    #pragma unroll
+    for (int c = 0; c < CPB; c++) s_acc[c][wid] = acc[c];
+  }
+  __syncthreads();
+  if (wid == 0) {
+    float v_ss = (lane < 8) ? s_ss[lane] : 0.0f;
+    #pragma unroll
+    for (int o = 4; o > 0; o >>= 1) v_ss += __shfl_xor_sync(0xffffffffu, v_ss, o);
+    float inv = rsqrtf(__shfl_sync(0xffffffffu, v_ss, 0) / (float)hcd + eps);
+    #pragma unroll
+    for (int c = 0; c < CPB; c++) {
+      float v = (lane < 8) ? s_acc[c][lane] : 0.0f;
+      #pragma unroll
+      for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+      if (lane == 0) mix_out[(size_t)t * 24 + j0 + c] = v * inv;
+    }
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+fitq2_hc_mixes_p1_sh6(const float* __restrict__ fn, const float* __restrict__ h,
+                      float* __restrict__ mix_out, int hcd, float eps) {
+  fitq2_hc_mixes_p1_sh_impl<6>(fn, h, mix_out, hcd, eps);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+fitq2_hc_mixes_p1_sh24(const float* __restrict__ fn, const float* __restrict__ h,
+                       float* __restrict__ mix_out, int hcd, float eps) {
+  fitq2_hc_mixes_p1_sh_impl<24>(fn, h, mix_out, hcd, eps);
+}
+
+// 4-heads-per-block shared-KV MLA decode attention: grid=(nh/4, B, 1), block=256 (8 warps, opt30)!
+// Loads win_kv, comp_kv, and topk ONCE per 4 heads -> 4x less KV traffic & 2x higher SM occupancy!
+extern "C" __global__ void __launch_bounds__(256)
 fitq2_attn_m1_batch_mh4_f32(const float* __restrict__ q_base,
                             AttnBatchArgs args, int win_cap,
                             int comp_cap,
@@ -3872,12 +3962,12 @@ fitq2_attn_m1_batch_mh4_f32(const float* __restrict__ q_base,
   const int* topk = (topk_base != nullptr && max_k > 0) ? (topk_base + (size_t)s_i * max_k) : nullptr;
 
   __shared__ float4 s_q[4][128];
-  __shared__ float s_mx[4][4];
-  __shared__ float s_den[4][4];
-  __shared__ float4 s_acc[4][128];
+  __shared__ float s_mx[4][8];
+  __shared__ float s_den[4][8];
+  __shared__ float4 s_acc[8][128];
 
   // Cooperative load of 4 query heads (hd4 <= 128) into shared memory (broadcast-friendly).
-  for (int idx = threadIdx.x; idx < hd4; idx += 128) {
+  for (int idx = threadIdx.x; idx < hd4; idx += 256) {
     #pragma unroll
     for (int hi = 0; hi < 4; hi++) {
       s_q[hi][idx] = reinterpret_cast<const float4*>(q + (size_t)(h_base + hi) * hd)[idx];
@@ -3897,7 +3987,7 @@ fitq2_attn_m1_batch_mh4_f32(const float* __restrict__ q_base,
   }
 
   int w_start = (t + 1 > win_size) ? (t + 1 - win_size) : 0;
-  for (int pos = w_start + warp; pos <= t; pos += 4) {
+  for (int pos = w_start + warp; pos <= t; pos += 8) {
     const float4* kv4 = reinterpret_cast<const float4*>(win_kv + (size_t)(pos % win_cap) * hd);
     float4 kv_r[4];
     float dot[4] = {0.f, 0.f, 0.f, 0.f};
@@ -3936,7 +4026,7 @@ fitq2_attn_m1_batch_mh4_f32(const float* __restrict__ q_base,
   }
 
   if (max_k > 0 && comp_kv != nullptr && topk != nullptr) {
-    for (int ki = warp; ki < max_k; ki += 4) {
+    for (int ki = warp; ki < max_k; ki += 8) {
       int ci = __ldg(topk + ki);
       if (ci < 0 || ci >= comp_cap) continue;
       const float4* kv4 = reinterpret_cast<const float4*>(comp_kv + (size_t)ci * hd);
@@ -3991,10 +4081,10 @@ fitq2_attn_m1_batch_mh4_f32(const float* __restrict__ q_base,
     if (warp == 0) {
       int h = h_base + hi;
       float gmx = sinks[h];
-      for (int w = 0; w < 4; w++) if (s_den[hi][w] > 0.f) gmx = fmaxf(gmx, s_mx[hi][w]);
+      for (int w = 0; w < 8; w++) if (s_den[hi][w] > 0.f) gmx = fmaxf(gmx, s_mx[hi][w]);
       float gden = __expf(sinks[h] - gmx);
-      float w_sc[4];
-      for (int w = 0; w < 4; w++) {
+      float w_sc[8];
+      for (int w = 0; w < 8; w++) {
         w_sc[w] = (s_den[hi][w] > 0.f) ? __expf(s_mx[hi][w] - gmx) : 0.f;
         gden += s_den[hi][w] * w_sc[w];
       }
@@ -4005,7 +4095,7 @@ fitq2_attn_m1_batch_mh4_f32(const float* __restrict__ q_base,
         int idx = lane + e * 32;
         if (idx < hd4) {
           float x = 0.f, y = 0.f, z = 0.f, ww = 0.f;
-          for (int w = 0; w < 4; w++) {
+          for (int w = 0; w < 8; w++) {
             float4 v = s_acc[w][idx];
             x = fmaf(v.x, w_sc[w], x);
             y = fmaf(v.y, w_sc[w], y);
