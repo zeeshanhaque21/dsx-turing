@@ -115,9 +115,11 @@ struct Fitq2Mod {
     gemv_f16: Kernel,
     quant_x_i8: Kernel,
     gemv_i8_dp4a: Kernel,
+    gemv_i8_dp4a_1r: Kernel,
     gemv_i8: Kernel,
     deq_i8_f16: Kernel,
     attn_m1_f32: Kernel,
+    attn_m1_batch_f32: Kernel,
 }
 
 unsafe impl Send for Fitq2Mod {}
@@ -236,9 +238,11 @@ impl Fitq2Mod {
             gemv_f16: get("fitq2_gemv_f16")?,
             quant_x_i8: get("fitq2_quant_x_i8")?,
             gemv_i8_dp4a: get("fitq2_gemv_i8_dp4a")?,
+            gemv_i8_dp4a_1r: get("fitq2_gemv_i8_dp4a_1r")?,
             gemv_i8: get("fitq2_gemv_i8")?,
             deq_i8_f16: get("fitq2_dequant_i8_to_f16")?,
             attn_m1_f32: get("fitq2_attn_m1_f32")?,
+            attn_m1_batch_f32: get("fitq2_attn_m1_batch_f32")?,
         })
     }
 }
@@ -751,19 +755,35 @@ fn gemm_f32_via_f16_opt_quant(gpu: &Gpu, fm: &Fitq2Mod, sc: &GpuScratch, x_f32: 
                         ],
                     )?;
                 }
-                gpu.launch(
-                    fm.gemv_i8_dp4a,
-                    ((w.out as u32).div_ceil(4), 1, 1),
-                    128,
-                    0,
-                    &[
-                        Arg::P(w.buf.ptr), Arg::P(w.scale.ptr),
-                        Arg::P(sc.x_i8.ptr), Arg::P(sc.x_i8_scale.ptr),
-                        Arg::P(yr),
-                        Arg::I(w.out as i32), Arg::I(w.inp as i32),
-                        Arg::I(chunk as i32), Arg::I(w.n_groups as i32), Arg::I(w.out as i32),
-                    ],
-                )?;
+                if w.out <= 1280 {
+                    gpu.launch(
+                        fm.gemv_i8_dp4a_1r,
+                        (w.out as u32, 1, 1),
+                        32,
+                        0,
+                        &[
+                            Arg::P(w.buf.ptr), Arg::P(w.scale.ptr),
+                            Arg::P(sc.x_i8.ptr), Arg::P(sc.x_i8_scale.ptr),
+                            Arg::P(yr),
+                            Arg::I(w.out as i32), Arg::I(w.inp as i32),
+                            Arg::I(chunk as i32), Arg::I(w.n_groups as i32), Arg::I(w.out as i32),
+                        ],
+                    )?;
+                } else {
+                    gpu.launch(
+                        fm.gemv_i8_dp4a,
+                        ((w.out as u32).div_ceil(4), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(w.buf.ptr), Arg::P(w.scale.ptr),
+                            Arg::P(sc.x_i8.ptr), Arg::P(sc.x_i8_scale.ptr),
+                            Arg::P(yr),
+                            Arg::I(w.out as i32), Arg::I(w.inp as i32),
+                            Arg::I(chunk as i32), Arg::I(w.n_groups as i32), Arg::I(w.out as i32),
+                        ],
+                    )?;
+                }
             } else {
                 gpu.launch(
                     fm.gemv_i8,
@@ -2778,6 +2798,44 @@ impl Fitq2CudaModel {
                     Arg::F(attn_scale),
                 ],
             )?;
+        } else if m >= 2 && m <= 8 {
+            // opt26: Batched B-stream decode attention in 1 launch (grid=(nh, B) -> 512 blocks on 68 SMs!)
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct AttnBatchArgs {
+                win_kv: [u64; 8],
+                comp_kv: [u64; 8],
+            }
+            let mut aa = AttnBatchArgs { win_kv: [0; 8], comp_kv: [0; 8] };
+            for si in 0..m {
+                aa.win_kv[si] = states[si].layers[l].win_kv.ptr;
+                if topk_host_k > 0 {
+                    let cs = states[si].comp_src;
+                    aa.comp_kv[si] = states[si].layers[cs].comp_kv.as_ref().unwrap().ptr;
+                }
+            }
+            let tk_ptr = if topk_host_k > 0 { sc.topk_i32.ptr } else { 0u64 };
+            gpu.launch(
+                fm.attn_m1_batch_f32,
+                (nh as u32, m as u32, 1),
+                128,
+                0,
+                &[
+                    Arg::P(sc.q.ptr),
+                    Arg::Raw(&aa as *const AttnBatchArgs as usize),
+                    Arg::I(WIN_CAP as i32),
+                    Arg::I(active_comp_len as i32),
+                    Arg::P(tk_ptr),
+                    Arg::I(topk_host_k as i32),
+                    Arg::P(lw.attn_sink_f32.ptr),
+                    Arg::P(sc.o.ptr),
+                    Arg::I(nh as i32),
+                    Arg::I(hd as i32),
+                    Arg::I(pos0 as i32),
+                    Arg::I(c.window as i32),
+                    Arg::F(attn_scale),
+                ],
+            )?;
         } else {
             for si in 0..m {
                 let cs = states[si].comp_src;
@@ -2807,7 +2865,7 @@ impl Fitq2CudaModel {
                 )?;
             }
         }
-        // Inverse RoPE on o
+        // Inverse RoPE on o (rope_batch uses pos0 + r, so decode streams sharing pos0 run separately)
         if same_stream_seq {
             gpu.launch(fm.rope_batch, ((q_pairs as u32).div_ceil(256), 1, 1), 256, 0, &[
                 Arg::P(sc.o.ptr), Arg::P(freqs_ptr), Arg::I(m as i32), Arg::I(nh as i32), Arg::I(hd as i32), Arg::I(rd as i32), Arg::I(pos0 as i32), Arg::I(1),
@@ -2853,9 +2911,9 @@ impl Fitq2CudaModel {
                         let xs = sc.x_i8_scale.ptr + (gi * n_g * 4) as u64;
                         let yr = sc.r.ptr + (gi * c.o_lora * 4) as u64;
                         gpu.launch(
-                            fm.gemv_i8_dp4a,
-                            ((c.o_lora as u32).div_ceil(4), 1, 1),
-                            128,
+                            fm.gemv_i8_dp4a_1r,
+                            (c.o_lora as u32, 1, 1),
+                            32,
                             0,
                             &[
                                 Arg::P(wa.buf.ptr), Arg::P(wa.scale.ptr),
@@ -2878,9 +2936,9 @@ impl Fitq2CudaModel {
                             &[Arg::P(xr), Arg::P(sc.x_i8.ptr), Arg::P(sc.x_i8_scale.ptr), Arg::I(gsz as i32), Arg::I(n_g as i32), Arg::I(full_o as i32)],
                         )?;
                         gpu.launch(
-                            fm.gemv_i8_dp4a,
-                            ((c.o_lora as u32).div_ceil(4), 1, 1),
-                            128,
+                            fm.gemv_i8_dp4a_1r,
+                            (c.o_lora as u32, 1, 1),
+                            32,
                             0,
                             &[
                                 Arg::P(wa.buf.ptr), Arg::P(wa.scale.ptr),
