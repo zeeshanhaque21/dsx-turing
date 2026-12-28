@@ -1674,7 +1674,7 @@ impl Fitq2CudaModel {
         dn_unit: f32,
         dn_centre: f32,
         be_swap: i32,
-        on_gpu_xy: Option<(u64, u64, u64, &[i32], bool)>, // (x_dev, y_dev, idx_dev, tok_idxs, x_is_bf16) -> zero x/out PCIe bounce!
+        on_gpu_xy: Option<(u64, u64, u64, u64, usize, bool)>, // (x_dev, y_dev, idx_ptr_dev, wts_ptr_dev, n_tok, x_is_bf16) -> zero per-expert htod_sync!
         x_rows_h: &[f32], // [n_tok * dim]
         wts_h: &[f32],    // [n_tok]
         out_rows_h: &mut [f32], // [n_tok * dim]
@@ -1683,7 +1683,7 @@ impl Fitq2CudaModel {
         let dim = self.cfg.dim;
         let inter = self.cfg.inter;
         let gu_n = 2 * inter;
-        let n_tok = wts_h.len();
+        let n_tok = on_gpu_xy.map_or(wts_h.len(), |t| t.4);
         debug_assert!(n_tok >= 1 && n_tok <= MAX_EXP_TOK);
 
         // Helper: fused fq1/fq1p5 HMMA for small batches (n_tok < 64), deq+cuBLAS for large M (compute-bound!)
@@ -1706,8 +1706,8 @@ impl Fitq2CudaModel {
             } else {
                 gpu.launch(
                     fm.deq_f16[cidx],
-                    ((n / 16) as u32, (k / 16) as u32, 1),
-                    32,
+                    (((n / 16) as u32).div_ceil(8), (k / 16) as u32, 1),
+                    256,
                     0,
                     &[
                         Arg::P(streams_ptr), Arg::P(srow_ptr), Arg::P(sc.exp_w_f16.ptr),
@@ -1718,20 +1718,21 @@ impl Fitq2CudaModel {
             }
         };
 
-        // 1. Gather on GPU (zero PCIe!) or upload x_rows_h, rotate input, run gate_up
-        if let Some((x_dev, _y_dev, idx_dev, tok_idxs, x_is_bf16)) = on_gpu_xy {
-            gpu.htod_sync(idx_dev, tok_idxs)?;
+        // 1. Gather on GPU (ZERO per-expert htod_sync!) or upload x_rows_h, rotate input, run gate_up
+        let wts_ptr = if let Some((x_dev, _y_dev, idx_ptr, wp, _, x_is_bf16)) = on_gpu_xy {
             gpu.launch(
                 if x_is_bf16 { fm.gather_rows_bf16 } else { fm.gather_rows },
                 ((dim as u32).div_ceil(256), n_tok as u32, 1),
                 256,
                 0,
-                &[Arg::P(x_dev), Arg::P(idx_dev), Arg::P(sc.exp_tc_x.ptr), Arg::I(n_tok as i32), Arg::I(n_tok as i32), Arg::I(dim as i32)],
+                &[Arg::P(x_dev), Arg::P(idx_ptr), Arg::P(sc.exp_tc_x.ptr), Arg::I(n_tok as i32), Arg::I(n_tok as i32), Arg::I(dim as i32)],
             )?;
+            wp
         } else {
             gpu.htod_sync(sc.exp_tc_x.ptr, x_rows_h)?;
-        }
-        gpu.htod_sync(sc.exp_tc_wts.ptr, wts_h)?;
+            gpu.htod_sync(sc.exp_tc_wts.ptr, wts_h)?;
+            sc.exp_tc_wts.ptr
+        };
         gpu.launch(
             fm.had128_sign_pad,
             ((n_tok * (dim / 128)) as u32, 1, 1),
@@ -1773,7 +1774,7 @@ impl Fitq2CudaModel {
             0,
             &[
                 Arg::P(sc.exp_tc_gu.ptr),
-                Arg::P(sc.exp_tc_wts.ptr),
+                Arg::P(wts_ptr),
                 Arg::P(sc.exp_tc_mid.ptr),
                 Arg::I(n_tok as i32),
                 Arg::I(inter as i32),
@@ -1815,13 +1816,13 @@ impl Fitq2CudaModel {
                 ],
             )?;
         }
-        if let Some((_x_dev, y_dev, idx_dev, _tok_idxs, _x_is_bf16)) = on_gpu_xy {
+        if let Some((_x_dev, y_dev, idx_ptr, _, _, _)) = on_gpu_xy {
             gpu.launch(
                 fm.scatter_add_rows,
                 ((dim as u32).div_ceil(256), n_tok as u32, 1),
                 256,
                 0,
-                &[Arg::P(sc.exp_tc_dn.ptr), Arg::P(idx_dev), Arg::P(y_dev), Arg::I(n_tok as i32), Arg::I(dim as i32)],
+                &[Arg::P(sc.exp_tc_dn.ptr), Arg::P(idx_ptr), Arg::P(y_dev), Arg::I(n_tok as i32), Arg::I(dim as i32)],
             )?;
         } else {
             gpu.dtoh(&mut out_rows_h[..n_tok * dim], sc.exp_tc_dn.ptr)?;
@@ -1837,7 +1838,7 @@ impl Fitq2CudaModel {
         gc: &GpuContext,
         gu_sign_in_gpu: u64,
         ce: &CpuExpert,
-        on_gpu_xy: Option<(u64, u64, u64, &[i32], bool)>,
+        on_gpu_xy: Option<(u64, u64, u64, u64, usize, bool)>,
         x_rows_h: &[f32],
         wts_h: &[f32],
         out_rows_h: &mut [f32],
@@ -1850,7 +1851,7 @@ impl Fitq2CudaModel {
         let dim = self.cfg.dim;
         let inter = self.cfg.inter;
         let gu_n = 2 * inter;
-        let n_tok = wts_h.len();
+        let n_tok = on_gpu_xy.map_or(wts_h.len(), |t| t.4);
         // Pack gu_tiles + dn_tiles into single raw staging buffer (both < 20 MiB combined!)
         let gu_ptr = sc.exp_stream_raw.ptr;
         let dn_off = gu_bytes.div_ceil(256) * 256;
@@ -1884,7 +1885,7 @@ impl Fitq2CudaModel {
                     ],
                 )
             } else {
-                gpu.launch(fm.deq_f16[cidx], ((n / 16) as u32, (k / 16) as u32, 1), 32, 0, &[
+                gpu.launch(fm.deq_f16[cidx], (((n / 16) as u32).div_ceil(8), (k / 16) as u32, 1), 256, 0, &[
                     Arg::P(streams_ptr), Arg::P(srow_ptr), Arg::P(sc.exp_w_f16.ptr),
                     Arg::F(unit), Arg::F(centre), Arg::I(n as i32), Arg::I(k as i32), Arg::I(1),
                 ])?;
@@ -1892,19 +1893,20 @@ impl Fitq2CudaModel {
             }
         };
 
-        if let Some((x_dev, _y_dev, idx_dev, tok_idxs, x_is_bf16)) = on_gpu_xy {
-            gpu.htod_sync(idx_dev, tok_idxs)?;
+        let wts_ptr = if let Some((x_dev, _y_dev, idx_ptr, wp, _, x_is_bf16)) = on_gpu_xy {
             gpu.launch(
                 if x_is_bf16 { fm.gather_rows_bf16 } else { fm.gather_rows },
                 ((dim as u32).div_ceil(256), n_tok as u32, 1),
                 256,
                 0,
-                &[Arg::P(x_dev), Arg::P(idx_dev), Arg::P(sc.exp_tc_x.ptr), Arg::I(n_tok as i32), Arg::I(n_tok as i32), Arg::I(dim as i32)],
+                &[Arg::P(x_dev), Arg::P(idx_ptr), Arg::P(sc.exp_tc_x.ptr), Arg::I(n_tok as i32), Arg::I(n_tok as i32), Arg::I(dim as i32)],
             )?;
+            wp
         } else {
             gpu.htod_sync(sc.exp_tc_x.ptr, x_rows_h)?;
-        }
-        gpu.htod_sync(sc.exp_tc_wts.ptr, wts_h)?;
+            gpu.htod_sync(sc.exp_tc_wts.ptr, wts_h)?;
+            sc.exp_tc_wts.ptr
+        };
         gpu.launch(fm.had128_sign_pad, ((n_tok * (dim / 128)) as u32, 1, 1), 128, 0, &[
             Arg::P(sc.exp_tc_x.ptr), Arg::P(gu_sign_in_gpu), Arg::P(sc.exp_tc_rot.ptr),
             Arg::I(n_tok as i32), Arg::I(dim as i32), Arg::I(dim as i32), Arg::I(1),
@@ -1918,7 +1920,7 @@ impl Fitq2CudaModel {
             ])?;
         }
         gpu.launch(fm.swiglu_gate_up, (((n_tok * inter) as u32).div_ceil(256), 1, 1), 256, 0, &[
-            Arg::P(sc.exp_tc_gu.ptr), Arg::P(sc.exp_tc_wts.ptr), Arg::P(sc.exp_tc_mid.ptr),
+            Arg::P(sc.exp_tc_gu.ptr), Arg::P(wts_ptr), Arg::P(sc.exp_tc_mid.ptr),
             Arg::I(n_tok as i32), Arg::I(inter as i32), Arg::F(self.cfg.swiglu_limit),
         ])?;
         gpu.htod_sync(sc.exp_srow_tmp.ptr, &ce.dn_srow)?;
@@ -1939,13 +1941,13 @@ impl Fitq2CudaModel {
                 Arg::I(n_tok as i32), Arg::I(dim as i32), Arg::I(dim as i32), Arg::I(0),
             ])?;
         }
-        if let Some((_x_dev, y_dev, idx_dev, _tok_idxs, _x_is_bf16)) = on_gpu_xy {
+        if let Some((_x_dev, y_dev, idx_ptr, _, _, _)) = on_gpu_xy {
             gpu.launch(
                 fm.scatter_add_rows,
                 ((dim as u32).div_ceil(256), n_tok as u32, 1),
                 256,
                 0,
-                &[Arg::P(sc.exp_tc_dn.ptr), Arg::P(idx_dev), Arg::P(y_dev), Arg::I(n_tok as i32), Arg::I(dim as i32)],
+                &[Arg::P(sc.exp_tc_dn.ptr), Arg::P(idx_ptr), Arg::P(y_dev), Arg::I(n_tok as i32), Arg::I(dim as i32)],
             )?;
         } else {
             gpu.dtoh(&mut out_rows_h[..n_tok * dim], sc.exp_tc_dn.ptr)?;
@@ -3949,42 +3951,66 @@ impl Fitq2CudaModel {
             let mut exp_cpu_us = 0u128;
             let xy_bytes = total_tok * d * 4;
             let try_gpu_xy = if gpu_res_bufs.is_none() && xy_bytes <= 400 * 1024 * 1024 {
-                if let (Ok(xd), Ok(yd), Ok(idxd)) = (
+                if let (Ok(xd), Ok(yd)) = (
                     gc.gpu.alloc(xy_bytes),
                     gc.gpu.alloc(xy_bytes),
-                    gc.gpu.alloc(MAX_EXP_TOK * 4),
                 ) {
                     gc.gpu.htod_sync(xd.ptr, &x_norm_all)?;
                     gc.gpu.htod_sync(yd.ptr, &moe_y_all)?;
-                    Some((xd, yd, idxd))
+                    Some((xd, yd))
                 } else {
                     None
                 }
             } else {
                 None
             };
-            let need_host_pack = gpu_res_bufs.is_none() && try_gpu_xy.is_none();
+            let use_batched_iw = gpu_res_bufs.is_some() || try_gpu_xy.is_some();
+            // Upload ALL routed (idx, wts) for the entire layer in 2 tiny transfers (ZERO per-expert htod_sync!)
+            let (all_idx_buf, all_wts_buf, bucket_offs) = if use_batched_iw {
+                let mut flat_idx = Vec::with_capacity(total_tok * 6);
+                let mut flat_wts = Vec::with_capacity(total_tok * 6);
+                let mut offs = vec![0usize; c.n_experts];
+                for (e, items) in buckets.iter().enumerate() {
+                    offs[e] = flat_idx.len();
+                    for &(ti, wt) in items {
+                        flat_idx.push(ti as i32);
+                        flat_wts.push(wt);
+                    }
+                }
+                let ib = gc.gpu.upload(&flat_idx)?;
+                let wb = gc.gpu.upload(&flat_wts)?;
+                (Some(ib), Some(wb), offs)
+            } else {
+                (None, None, Vec::new())
+            };
+            let need_host_pack = !use_batched_iw;
             let mut x_pack = if need_host_pack { vec![0.0f32; MAX_EXP_TOK * d] } else { Vec::new() };
-            let mut w_pack = vec![0.0f32; MAX_EXP_TOK];
-            let mut idx_pack = vec![0i32; MAX_EXP_TOK];
+            let mut w_pack = if need_host_pack { vec![0.0f32; MAX_EXP_TOK] } else { Vec::new() };
             let mut o_pack = if need_host_pack { vec![0.0f32; MAX_EXP_TOK * d] } else { Vec::new() };
 
             for (e, items) in buckets.iter().enumerate() {
                 if items.is_empty() {
                     continue;
                 }
-                for ch_items in items.chunks(MAX_EXP_TOK) {
+                let base_off = if use_batched_iw { bucket_offs[e] } else { 0 };
+                for (ci_blk, ch_items) in items.chunks(MAX_EXP_TOK).enumerate() {
                     let nt = ch_items.len();
-                    for (ci, &(ti, wt)) in ch_items.iter().enumerate() {
-                        idx_pack[ci] = ti as i32;
-                        w_pack[ci] = wt;
-                    }
-                    let on_gpu_xy = if let Some(gr) = gpu_res_bufs.as_ref() {
-                        Some((gr.x_norm_all.ptr, gr.moe_y_all.ptr, gr.idx_tmp.ptr, &idx_pack[..nt], true))
+                    let off = base_off + ci_blk * MAX_EXP_TOK;
+                    let on_gpu_xy = if let (Some(ib), Some(wb)) = (all_idx_buf.as_ref(), all_wts_buf.as_ref()) {
+                        let ip = ib.ptr + (off * 4) as u64;
+                        let wp = wb.ptr + (off * 4) as u64;
+                        if let Some(gr) = gpu_res_bufs.as_ref() {
+                            Some((gr.x_norm_all.ptr, gr.moe_y_all.ptr, ip, wp, nt, true))
+                        } else {
+                            try_gpu_xy.as_ref().map(|(xd, yd)| (xd.ptr, yd.ptr, ip, wp, nt, false))
+                        }
                     } else {
-                        try_gpu_xy.as_ref().map(|(xd, yd, idxd)| (xd.ptr, yd.ptr, idxd.ptr, &idx_pack[..nt], false))
+                        None
                     };
                     if on_gpu_xy.is_none() {
+                        for (ci, &(_, wt)) in ch_items.iter().enumerate() {
+                            w_pack[ci] = wt;
+                        }
                         x_pack[..nt * d]
                             .par_chunks_mut(d)
                             .enumerate()
@@ -4007,7 +4033,7 @@ impl Fitq2CudaModel {
                                 0,
                                 on_gpu_xy,
                                 if on_gpu_xy.is_some() { &[] } else { &x_pack[..nt * d] },
-                                &w_pack[..nt],
+                                if on_gpu_xy.is_some() { &[] } else { &w_pack[..nt] },
                                 if on_gpu_xy.is_some() { &mut [] } else { &mut o_pack[..nt * d] },
                             )?;
                             exp_gpu_us += te.elapsed().as_micros();
@@ -4020,7 +4046,7 @@ impl Fitq2CudaModel {
                                 ce,
                                 on_gpu_xy,
                                 if on_gpu_xy.is_some() { &[] } else { &x_pack[..nt * d] },
-                                &w_pack[..nt],
+                                if on_gpu_xy.is_some() { &[] } else { &w_pack[..nt] },
                                 if on_gpu_xy.is_some() { &mut [] } else { &mut o_pack[..nt * d] },
                             )?;
                             exp_cpu_us += te.elapsed().as_micros();
@@ -4037,7 +4063,7 @@ impl Fitq2CudaModel {
                     }
                 }
             }
-            if let Some((_xd, yd, _idxd)) = try_gpu_xy {
+            if let Some((_xd, yd)) = try_gpu_xy {
                 gc.gpu.dtoh(&mut moe_y_all, yd.ptr)?;
                 gc.gpu.sync()?;
             }

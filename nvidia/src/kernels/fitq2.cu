@@ -1408,9 +1408,10 @@ __device__ __forceinline__ uint32_t fq2_bswap(uint32_t x, int be_swap) {
 // Fast single-pass GPU dequant of any of the 15 FITQ2 codes straight into FP16 [N, K].
 // Used by cuBLAS gemm_f16 Tensor Cores for BOTH GPU-resident experts (M>=2) AND
 // PCIe-streamed CPU-RAM overflow experts during prefill (be_swap=1).
-// Grid: (N/16, K/16, 1), Block: 32 (one warp per 16x16 tile).
+// Grid: (ceil((N/16)/8), K/16, 1), Block: 256 (8 warps = 8 16x16 tiles per block, 100% SM occupancy on sm_75!).
 template <int CODE>
-__global__ void fitq2_dequant_to_f16_kernel(const uint32_t* __restrict__ streams,
+__global__ void __launch_bounds__(256)
+fitq2_dequant_to_f16_kernel(const uint32_t* __restrict__ streams,
                                             const float* __restrict__ s_row,
                                             __half* __restrict__ out,
                                             float unit, float centre,
@@ -1420,11 +1421,14 @@ __global__ void fitq2_dequant_to_f16_kernel(const uint32_t* __restrict__ streams
                   : (CODE == 8) ? 24 : (CODE == 9) ? 28 : (CODE == 10) ? 32 : (CODE == 11) ? 36
                   : (CODE == 12) ? 40 : (CODE == 13) ? 44 : 48;
   constexpr int V = (CODE == 0 || CODE == 1) ? 16 : (CODE == 2 || CODE == 3 || CODE == 4) ? 8 : 4;
-  const int nt = blockIdx.x;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int nt = blockIdx.x * 8 + warp;
   const int kt = blockIdx.y;
   const int num_nt = N >> 4;
-  const int lane = threadIdx.x;
-  __shared__ uint32_t tw[W];
+  if (nt >= num_nt) return;
+  __shared__ uint32_t tw_all[8][W];
+  uint32_t* tw = tw_all[warp];
   const uint32_t* src = streams + ((size_t)kt * num_nt + nt) * W;
   if (lane < W) tw[lane] = fq2_bswap(__ldg(src + lane), be_swap);
   if (W > 32 && lane + 32 < W) tw[lane + 32] = fq2_bswap(__ldg(src + lane + 32), be_swap);
