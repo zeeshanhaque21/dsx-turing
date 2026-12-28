@@ -3051,3 +3051,201 @@ fitq2_unrot_reduce_m1_batch(const float* __restrict__ dn_base,
   }
   moe_y[off] += acc;
 }
+
+// ---------------------------------------------------------------------------
+// opt18: Multi-expert batched M=8 xnv (B=2,4,8 decode!) — grid=(N/32, ne<=6)!
+// Fixes 12.5% SM occupancy (72/80 blocks at 1.06 blocks/SM -> 864/960 blocks!)
+// and cuts ~60 launches per 6 experts down to ~7 using idle dense_w_f16 scratch!
+// ---------------------------------------------------------------------------
+template <int CODE, int WARPS, int XTILES>
+__device__ __forceinline__ void
+fitq2_m8_xnv_batch_impl(M1BatchArgs args,
+                        const uint32_t* __restrict__ bp_base,
+                        const float* __restrict__ scales_base,
+                        const double* __restrict__ ct_base,
+                        int N, int K,
+                        size_t bp_stride, size_t scales_stride, size_t ct_stride,
+                        size_t out_stride,
+                        float* __restrict__ out_base) {
+  constexpr int W = (CODE == 2) ? 8 : 12;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int i = blockIdx.x * XTILES;
+  const int e = blockIdx.y;
+  const int num_ntiles = N >> 4;
+  const int num_kb = K >> 7;
+  const int ntg = K >> 4;
+  const uint32_t* wtiles = args.streams[e];
+  const float* s_row = args.srow[e];
+  const float unit = args.unit[e];
+  const float centre = args.centre[e];
+  const uint32_t* bp = bp_base + (size_t)e * bp_stride;
+  const float* scales = scales_base + (size_t)e * scales_stride;
+  const double* centre_term = ct_base + (size_t)e * ct_stride;
+  float* out = out_base + (size_t)e * out_stride;
+
+  const int per = ntg / WARPS;
+  const int j0 = warp * per;
+  const int g = lane >> 2, tid = lane & 3;
+  int t_lo, qi_lo, t_hi, qi_hi;
+  row_tid_to_step<CODE>(g, tid, t_lo, qi_lo);
+  row_tid_to_step<CODE>(g + 8, tid, t_hi, qi_hi);
+  int idx1, nxt1, off1, idx2, nxt2, off2;
+  uint32_t K0v1, K1v1, K0v2, K1v2;
+  step_params<CODE>(t_lo, idx1, nxt1, off1, K0v1, K1v1);
+  step_params<CODE>(t_hi, idx2, nxt2, off2, K0v2, K1v2);
+  const uint32_t* bpp = bp + (size_t)g * ((size_t)ntg * 32) + (size_t)j0 * 32 + lane;
+  __shared__ double smem[WARPS][XTILES][16][8];
+  const size_t stride_j = (size_t)num_ntiles * W;
+  uint32_t cur[XTILES][4], nxt_buf[XTILES][4];
+  #pragma unroll
+  for (int s = 0; s < XTILES; s++) {
+    const uint32_t* wp = wtiles + (size_t)(j0 >> 3) * (8 * num_ntiles * W) + (size_t)(i + s) * W;
+    cur[s][0] = __ldg(wp + idx1); cur[s][1] = __ldg(wp + nxt1);
+    cur[s][2] = __ldg(wp + idx2); cur[s][3] = __ldg(wp + nxt2);
+    if (j0 + 1 < j0 + per) {
+      nxt_buf[s][0] = __ldg(wp + stride_j + idx1); nxt_buf[s][1] = __ldg(wp + stride_j + nxt1);
+      nxt_buf[s][2] = __ldg(wp + stride_j + idx2); nxt_buf[s][3] = __ldg(wp + stride_j + nxt2);
+    } else {
+      nxt_buf[s][0] = cur[s][0]; nxt_buf[s][1] = cur[s][1];
+      nxt_buf[s][2] = cur[s][2]; nxt_buf[s][3] = cur[s][3];
+    }
+  }
+  double facc[XTILES][4];
+  #pragma unroll
+  for (int s = 0; s < XTILES; s++) facc[s][0] = facc[s][1] = facc[s][2] = facc[s][3] = 0.0;
+  for (int kb = j0 >> 3; kb < (j0 + per) >> 3; kb++) {
+    int32_t d[XTILES][4];
+    #pragma unroll
+    for (int s = 0; s < XTILES; s++) d[s][0] = d[s][1] = d[s][2] = d[s][3] = 0;
+    #pragma unroll
+    for (int kt = 0; kt < 8; kt++) {
+      uint32_t b = __ldg(bpp); bpp += 32;
+      #pragma unroll
+      for (int s = 0; s < XTILES; s++) {
+        uint32_t a_lo = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, qi_lo);
+        uint32_t a_hi = decode_quad<CODE>(cur[s][2], cur[s][3], off2, K0v2, K1v2, qi_hi);
+        int32_t lo[2] = {d[s][0], d[s][1]}, hi[2] = {d[s][2], d[s][3]};
+        mma_m8n8k16(lo, b, a_lo, lo);
+        mma_m8n8k16(hi, b, a_hi, hi);
+        d[s][0] = lo[0]; d[s][1] = lo[1]; d[s][2] = hi[0]; d[s][3] = hi[1];
+        uint32_t p[4] = {cur[s][0], cur[s][1], cur[s][2], cur[s][3]};
+        const int abs_kt = (kb << 3) + kt;
+        if (abs_kt + 2 < j0 + per) {
+          const uint32_t* wp = wtiles + (size_t)((abs_kt + 2) >> 3) * (8 * num_ntiles * W)
+                               + (size_t)((abs_kt + 2) & 7) * num_ntiles * W + (size_t)(i + s) * W;
+          p[0] = __ldg(wp + idx1); p[1] = __ldg(wp + nxt1);
+          p[2] = __ldg(wp + idx2); p[3] = __ldg(wp + nxt2);
+        }
+        cur[s][0] = nxt_buf[s][0]; cur[s][1] = nxt_buf[s][1];
+        cur[s][2] = nxt_buf[s][2]; cur[s][3] = nxt_buf[s][3];
+        nxt_buf[s][0] = p[0]; nxt_buf[s][1] = p[1];
+        nxt_buf[s][2] = p[2]; nxt_buf[s][3] = p[3];
+      }
+    }
+    double sc = (double)__ldg(scales + (size_t)g * num_kb + kb);
+    #pragma unroll
+    for (int s = 0; s < XTILES; s++)
+      #pragma unroll
+      for (int k = 0; k < 4; k++) facc[s][k] += sc * (double)d[s][k];
+  }
+  #pragma unroll
+  for (int s = 0; s < XTILES; s++) {
+    smem[warp][s][2 * tid][g]         = facc[s][0];
+    smem[warp][s][2 * tid + 1][g]     = facc[s][1];
+    smem[warp][s][8 + 2 * tid][g]     = facc[s][2];
+    smem[warp][s][8 + 2 * tid + 1][g] = facc[s][3];
+  }
+  __syncthreads();
+  for (int idx = threadIdx.x; idx < XTILES * 128; idx += (int)blockDim.x) {
+    int r = (idx & 127) >> 3, tok = idx & 7;
+    int s = idx >> 7;
+    double sum = 0.0;
+    #pragma unroll
+    for (int w2 = 0; w2 < WARPS; w2++) sum += smem[w2][s][r][tok];
+    float sr = __ldg(s_row + (size_t)(i + s) * 16 + r);
+    out[(size_t)tok * N + (size_t)(i + s) * 16 + r] =
+        (float)(sr * unit * (sum - (double)centre * centre_term[tok]));
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_m8_batch_fq1(M1BatchArgs args, const uint32_t* bp, const float* sc, const double* ct,
+                   int N, int K, size_t bs, size_t ss, size_t cs, size_t os, float* o) {
+  fitq2_m8_xnv_batch_impl<2, 4, 2>(args, bp, sc, ct, N, K, bs, ss, cs, os, o);
+}
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_m8_batch_fq1p5(M1BatchArgs args, const uint32_t* bp, const float* sc, const double* ct,
+                     int N, int K, size_t bs, size_t ss, size_t cs, size_t os, float* o) {
+  fitq2_m8_xnv_batch_impl<4, 4, 2>(args, bp, sc, ct, N, K, bs, ss, cs, os, o);
+}
+
+// Batched had128 with per-expert signs across (cols/128, 8, ne).
+// sign_first == 1: y = H_128(s_in * x) with zero-padding from in_cols -> pad_cols
+// sign_first == 0: y = s_out * H_128(x) in-place (in_cols == pad_cols)
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_had128_sign_batch_m8(const float* __restrict__ x_base,
+                           M1BatchArgs args,
+                           float* __restrict__ y_base,
+                           int in_cols, int pad_cols, int sign_first) {
+  __shared__ float sh[128];
+  const int b = blockIdx.x;
+  const int r = blockIdx.y; // 0..7
+  const int e = blockIdx.z; // 0..ne-1
+  const float* signs = args.signs[e];
+  if (signs == nullptr) return;
+  const int t = threadIdx.x;
+  const int off = b * 128 + t;
+  if (off >= pad_cols) return;
+  const float* x = x_base + ((size_t)e * 8 + r) * in_cols;
+  float* y = y_base + ((size_t)e * 8 + r) * pad_cols;
+  float v = (off < in_cols) ? x[off] : 0.0f;
+  if (sign_first && off < in_cols) v *= __ldg(signs + off);
+  sh[t] = v;
+  __syncthreads();
+  for (int step = 1; step < 128; step <<= 1) {
+    int mate = t ^ step;
+    float o = sh[mate];
+    __syncthreads();
+    sh[t] = (t < mate) ? (sh[t] + o) : (o - sh[t]);
+    __syncthreads();
+  }
+  float outv = sh[t] * 0.08838834764831845f;
+  y[off] = sign_first ? outv : (outv * __ldg(signs + off));
+}
+
+// Batched SwiGLU for ne experts x 8 rows with per-expert shared wts[r]
+extern "C" __global__ void __launch_bounds__(256)
+fitq2_swiglu_m8_batch(const float* __restrict__ gu_base,
+                      const float* __restrict__ wts_base,
+                      float* __restrict__ mid_base,
+                      int ne, int inter, float lim) {
+  int idx = blockIdx.x * 256 + threadIdx.x;
+  int total = ne * 8 * inter;
+  if (idx >= total) return;
+  int j = idx % inter;
+  int tmp = idx / inter;
+  int r = tmp & 7;
+  int e = tmp >> 3;
+  const float* gu = gu_base + ((size_t)e * 8 + r) * (2 * inter);
+  float g = fminf(gu[j], lim);
+  float u = fminf(fmaxf(gu[inter + j], -lim), lim);
+  float wt = __ldg(wts_base + (size_t)e * 8 + r);
+  mid_base[idx] = fq2_round_bf16_d((g / (1.0f + expf(-g))) * u * wt);
+}
+
+// Scatter-add ne experts x n_valid rows from dn_base into moe_y[idx[r], :] in ONE launch!
+extern "C" __global__ void __launch_bounds__(256)
+fitq2_scatter_add_m8_batch(const float* __restrict__ dn_base,
+                           const int* __restrict__ idx_row,
+                           float* __restrict__ moe_y,
+                           int ne, int n_valid, int dim) {
+  int c = blockIdx.x * 256 + threadIdx.x;
+  int r = blockIdx.y;
+  if (r >= n_valid || c >= dim) return;
+  float acc = 0.0f;
+  for (int e = 0; e < ne; e++) {
+    acc += dn_base[((size_t)e * 8 + r) * dim + c];
+  }
+  atomicAdd(&moe_y[(size_t)idx_row[r] * dim + c], acc);
+}
