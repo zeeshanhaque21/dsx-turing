@@ -2163,3 +2163,137 @@ fitq2_swiglu_had128_quant_m1(const float* __restrict__ gu,
     atomicAdd(ct_out, (double)total_sum * (double)scale);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Fused FITQ2 (fq1 CODE=2 / fq1p25 CODE=3 / fq1p5 CODE=4) -> HMMA Tensor-Core prefill kernel!
+// Eliminates the 47.2 MiB global FP16 scratch write/read between dequant_to_f16 and cuBLAS gemm_f16.
+// Zero codebook SMEM (pure ALU decode), supports BOTH GPU-resident (be_swap=0) and
+// PCIe-streamed CPU experts (be_swap=1). Factor s_row * unit into the FP32 epilogue!
+// Block: 128 (4 warps -> BN=64 rows/block), BM = TT*8 tokens/block (TT=2->16, 4->32, 8->64).
+// Grid: (N/64, ceil(M/BM), 1). Requires K % 32 == 0 and N % 64 == 0.
+// ---------------------------------------------------------------------------
+template <int CODE>
+__device__ __forceinline__ uint32_t fq2_hmma_pair(const uint32_t* tw, int r, int half, int c, float centre) {
+  int idx, nxt, off;
+  uint32_t K0v, K1v;
+  step_params<CODE>(r * 2 + half, idx, nxt, off, K0v, K1v);
+  uint32_t cw[4];
+  decode_step_words<CODE>(tw[idx], tw[nxt], off, K0v, K1v, cw);
+  // Extract bytes (2*c, 2*c+1) from cw[c>>1]
+  uint32_t word = cw[c >> 1];
+  int sh = (c & 1) * 16;
+  float q0 = (float)((uint8_t)((word >> sh) & 0xFFu)) - centre;
+  float q1 = (float)((uint8_t)((word >> (sh + 8)) & 0xFFu)) - centre;
+  __half2 h2 = __floats2half2_rn(q0, q1);
+  return *reinterpret_cast<uint32_t*>(&h2);
+}
+
+template <int CODE, int TT>
+__device__ __forceinline__ void fitq2_hmma75_impl(const uint32_t* __restrict__ streams,
+                                                  const float* __restrict__ s_row,
+                                                  const __half* __restrict__ x,
+                                                  float* __restrict__ y,
+                                                  float unit, float centre,
+                                                  int M, int N, int K, int be_swap) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800
+  constexpr int W = (CODE == 2) ? 8 : (CODE == 3) ? 10 : 12;
+  constexpr int BM = TT * 8;
+  constexpr int XS_STRIDE = 40; // 32 cols + 8 halfs pad -> bank-conflict-free
+  __shared__ __align__(16) uint32_t Ws[2][4][W]; // 2 kt-tiles x 4 warps (64 rows) x W words
+  __shared__ __align__(16) __half Xs[BM][XS_STRIDE];
+
+  const int tid = threadIdx.x;
+  const int wid = tid >> 5;   // 0..3 -> 16-row tile within BN=64
+  const int lane = tid & 31;
+  const int g = lane >> 2;    // 0..7
+  const int c = lane & 3;     // 0..3
+  const int num_nt = N >> 4;
+  const int nt0 = blockIdx.x * 4;
+  const int tok0 = blockIdx.y * BM;
+
+  float acc[TT][4];
+  #pragma unroll
+  for (int tt = 0; tt < TT; tt++) acc[tt][0] = acc[tt][1] = acc[tt][2] = acc[tt][3] = 0.0f;
+
+  // Iterate over K in chunks of 32 (2 kt-tiles of 16 cols)
+  const int n_k32 = K >> 5;
+  for (int k32 = 0; k32 < n_k32; k32++) {
+    const int kt0 = k32 * 2;
+    // Stage 2 kt-tiles x 4 nt-tiles x W words = 8*W u32s into SMEM
+    for (int i = tid; i < 8 * W; i += 128) {
+      int w_idx = i % W;
+      int tmp = i / W;
+      int nt_loc = tmp & 3;
+      int kt_loc = tmp >> 2;
+      const uint32_t* src = streams + ((size_t)(kt0 + kt_loc) * num_nt + (nt0 + nt_loc)) * W;
+      Ws[kt_loc][nt_loc][w_idx] = fq2_bswap(__ldg(src + w_idx), be_swap);
+    }
+    // Stage Xs[BM][32] from x[tok0..tok0+BM, k32*32..k32*32+32] using uint4 (8 halfs)
+    const int total_u4 = BM * 4;
+    for (int i = tid; i < total_u4; i += 128) {
+      int t_loc = i >> 2;
+      int k_u4 = i & 3;
+      int tok = tok0 + t_loc;
+      uint4 v = make_uint4(0u, 0u, 0u, 0u);
+      if (tok < M) {
+        v = __ldg(reinterpret_cast<const uint4*>(x + (size_t)tok * K + (k32 << 5)) + k_u4);
+      }
+      *reinterpret_cast<uint4*>(&Xs[t_loc][k_u4 * 8]) = v;
+    }
+    __syncthreads();
+
+    // Compute 4 m16n8k8 steps (kt=0 half=0, kt=0 half=1, kt=1 half=0, kt=1 half=1)
+    #pragma unroll
+    for (int kt_loc = 0; kt_loc < 2; kt_loc++) {
+      const uint32_t* tw = Ws[kt_loc][wid];
+      #pragma unroll
+      for (int half = 0; half < 2; half++) {
+        uint32_t a0 = fq2_hmma_pair<CODE>(tw, g,     half, c, centre);
+        uint32_t a1 = fq2_hmma_pair<CODE>(tw, g + 8, half, c, centre);
+        int k_col = kt_loc * 16 + half * 8 + c * 2;
+        #pragma unroll
+        for (int tt = 0; tt < TT; tt++) {
+          uint32_t b0 = *reinterpret_cast<const uint32_t*>(&Xs[tt * 8 + g][k_col]);
+          asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                       : "+f"(acc[tt][0]), "+f"(acc[tt][1]), "+f"(acc[tt][2]), "+f"(acc[tt][3])
+                       : "r"(a0), "r"(a1), "r"(b0));
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  // Epilogue: multiply by s_row[row] * unit in FP32!
+  const int row0 = (nt0 + wid) * 16 + g;
+  const int row1 = row0 + 8;
+  const float sr0 = (row0 < N) ? (__ldg(s_row + row0) * unit) : 0.0f;
+  const float sr1 = (row1 < N) ? (__ldg(s_row + row1) * unit) : 0.0f;
+  #pragma unroll
+  for (int tt = 0; tt < TT; tt++) {
+    #pragma unroll
+    for (int e = 0; e < 2; e++) {
+      int tok = tok0 + tt * 8 + 2 * c + e;
+      if (tok < M) {
+        if (row0 < N) y[(size_t)tok * N + row0] = acc[tt][e] * sr0;
+        if (row1 < N) y[(size_t)tok * N + row1] = acc[tt][2 + e] * sr1;
+      }
+    }
+  }
+#else
+  (void)streams; (void)s_row; (void)x; (void)y; (void)unit; (void)centre; (void)M; (void)N; (void)K; (void)be_swap;
+  __trap();
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_hmma75_fq1_t16(const uint32_t* s, const float* sr, const __half* x, float* y, float u, float c, int M, int N, int K, int bs) { fitq2_hmma75_impl<2, 2>(s, sr, x, y, u, c, M, N, K, bs); }
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_hmma75_fq1_t32(const uint32_t* s, const float* sr, const __half* x, float* y, float u, float c, int M, int N, int K, int bs) { fitq2_hmma75_impl<2, 4>(s, sr, x, y, u, c, M, N, K, bs); }
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_hmma75_fq1_t64(const uint32_t* s, const float* sr, const __half* x, float* y, float u, float c, int M, int N, int K, int bs) { fitq2_hmma75_impl<2, 8>(s, sr, x, y, u, c, M, N, K, bs); }
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_hmma75_fq1p5_t16(const uint32_t* s, const float* sr, const __half* x, float* y, float u, float c, int M, int N, int K, int bs) { fitq2_hmma75_impl<4, 2>(s, sr, x, y, u, c, M, N, K, bs); }
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_hmma75_fq1p5_t32(const uint32_t* s, const float* sr, const __half* x, float* y, float u, float c, int M, int N, int K, int bs) { fitq2_hmma75_impl<4, 4>(s, sr, x, y, u, c, M, N, K, bs); }
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_hmma75_fq1p5_t64(const uint32_t* s, const float* sr, const __half* x, float* y, float u, float c, int M, int N, int K, int bs) { fitq2_hmma75_impl<4, 8>(s, sr, x, y, u, c, M, N, K, bs); }
