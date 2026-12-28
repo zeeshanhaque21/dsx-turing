@@ -96,6 +96,30 @@ enum Cmd {
         /// optional output path to save measured hot-expert routing counts (tier JSON)
         #[arg(long)]
         dump_tier: Option<PathBuf>,
+        /// optional DSpark (`mtp.*`) directory for speculative B=1 decoding test & parity check
+        #[arg(long)]
+        dspark: Option<PathBuf>,
+        /// resident DSpark MXFP4 draft experts per layer on GPU 1 (default 16 of 128)
+        #[arg(long, default_value_t = 16)]
+        dspark_slots: usize,
+        /// enable DSpark trigram copy gate + confidence cut (default false = always draft for raw accept/speed bench)
+        #[arg(long, default_value_t = false)]
+        dspark_copy_gate: bool,
+        /// optional DFly2-B6 directory (`AngelSlim/DS-V4.1-Flash-DFly2-B6`) for speculative B=1 decoding test & parity check
+        #[arg(long)]
+        dfly2: Option<PathBuf>,
+        /// resident DFly2 MXFP4 draft experts per layer on GPU 1 (default 16 of 128)
+        #[arg(long, default_value_t = 16)]
+        dfly2_slots: usize,
+        /// enable DFly2 trigram copy gate (skip drafting when not copying, e.g. prose)
+        #[arg(long, default_value_t = false)]
+        dfly2_copy_gate: bool,
+        /// optional decode length for B=1 speculative A/B benchmark (e.g. 64; 0 = Gate 1 only)
+        #[arg(long, default_value_t = 0)]
+        spec_bench_n: usize,
+        /// optional text file to tokenize and use as the speculative benchmark prompt (overrides --prompt-file)
+        #[arg(long)]
+        prompt_text_file: Option<PathBuf>,
     },
     /// FITQ2 throughput: prefill lengths + B=1 / B=8 decode on a FITQ2 checkpoint.
     BenchFitq2 {
@@ -634,9 +658,28 @@ fn main() -> Result<()> {
     }
     match cli.cmd {
         #[cfg(feature = "cuda")]
-        Cmd::BenchFitq216k { model, tokenizer, prompt_file, prompt_len, batches, n, chunk, threads, vram_reserve_mb, coherence, tier_file, dump_tier } => {
+        Cmd::BenchFitq216k { model, tokenizer, prompt_file, prompt_len, batches, n, chunk, threads, vram_reserve_mb, coherence, tier_file, dump_tier, dspark, dspark_slots, dspark_copy_gate, dfly2, dfly2_slots, dfly2_copy_gate, spec_bench_n, prompt_text_file } => {
             let tok = tokenizer.unwrap_or_else(|| model.join("tokenizer.json"));
-            let m = dsx::fitq2_cuda::Fitq2CudaModel::load_with_tier(&model, &tok, threads, vram_reserve_mb, tier_file.as_deref())?;
+            let mut extra_g1 = 0usize;
+            if let Some(dir) = dspark.as_deref() {
+                let b = dsx::fitq2_dspark::Fitq2Dspark::estimate_bytes(dir, dspark_slots)?;
+                eprintln!("fitq2-dspark: reserving {:.2} GiB on GPU 1 (slots={dspark_slots})", b as f64 / (1u64 << 30) as f64);
+                extra_g1 += b;
+            }
+            if let Some(dir) = dfly2.as_deref() {
+                let b = dsx::fitq2_dfly2::Fitq2DFly2::estimate_bytes(dir, dfly2_slots)?;
+                eprintln!("fitq2-dfly2: reserving {:.2} GiB on GPU 1 (slots={dfly2_slots})", b as f64 / (1u64 << 30) as f64);
+                extra_g1 += b;
+            }
+            let m = dsx::fitq2_cuda::Fitq2CudaModel::load_with_options(&model, &tok, threads, vram_reserve_mb, extra_g1, tier_file.as_deref())?;
+            let mut ds = match dspark.as_deref() {
+                Some(dir) => Some(dsx::fitq2_dspark::Fitq2Dspark::load(&m, dir, dspark_slots)?),
+                None => None,
+            };
+            let mut df = match dfly2.as_deref() {
+                Some(dir) => Some(dsx::fitq2_dfly2::Fitq2DFly2::load(&m, dir, dfly2_slots)?),
+                None => None,
+            };
             println!("loaded: {}", m.vram_summary()?);
             if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
                 for line in s.lines() {
@@ -657,21 +700,144 @@ fn main() -> Result<()> {
                 println!("gate1 decode 16 tok: {:.1} ms ({:.2} ms/step, {:.2} tok/s)", d_ms, d_ms / s_ms.len().max(1) as f64, 16.0 * 1000.0 / d_ms.max(1e-9));
                 println!("gate1 ids: {out:?}");
                 println!("gate1 text: {text:?}");
+                if let Some(ref mut d) = ds {
+                    let ss = dsx::fitq2_dspark::generate_dspark_cuda(&m, d, &pids, 16, dspark_copy_gate)?;
+                    let stext = tk.decode(&ss.tokens, true).unwrap_or_default();
+                    let match_n = out.iter().zip(&ss.tokens).take_while(|(a, b)| a == b).count();
+                    let acc_rate = if ss.drafted > 0 { 100.0 * ss.accepted as f64 / ss.drafted as f64 } else { 0.0 };
+                    let tau = 16.0 / ss.steps.max(1) as f64;
+                    println!(
+                        "gate1-dspark decode 16 tok: {:.1} ms ({:.2} tok/s), steps={}, tau={:.2}, drafted={}, accepted={} ({:.1}%), draft_ms={:.1}, verify_ms={:.1}, parity={}/16",
+                        ss.decode_ms,
+                        16.0 * 1000.0 / ss.decode_ms.max(1e-9),
+                        ss.steps,
+                        tau,
+                        ss.drafted,
+                        ss.accepted,
+                        acc_rate,
+                        ss.draft_ms,
+                        ss.verify_ms,
+                        match_n,
+                    );
+                    println!("gate1-dspark ids: {:?}", ss.tokens);
+                    println!("gate1-dspark text: {stext:?}");
+                }
+                if let Some(ref mut d) = df {
+                    let ss = dsx::fitq2_dfly2::generate_dfly2_cuda(&m, d, &pids, 16, dfly2_copy_gate)?;
+                    let stext = tk.decode(&ss.tokens, true).unwrap_or_default();
+                    let match_n = out.iter().zip(&ss.tokens).take_while(|(a, b)| a == b).count();
+                    let acc_rate = if ss.drafted > 0 { 100.0 * ss.accepted as f64 / ss.drafted as f64 } else { 0.0 };
+                    let tau = 16.0 / ss.steps.max(1) as f64;
+                    println!(
+                        "gate1-dfly2 decode 16 tok: {:.1} ms ({:.2} tok/s), steps={}, tau={:.2}, drafted={}, accepted={} ({:.1}%), draft_ms={:.1}, verify_ms={:.1}, parity={}/16",
+                        ss.decode_ms,
+                        16.0 * 1000.0 / ss.decode_ms.max(1e-9),
+                        ss.steps,
+                        tau,
+                        ss.drafted,
+                        ss.accepted,
+                        acc_rate,
+                        ss.draft_ms,
+                        ss.verify_ms,
+                        match_n,
+                    );
+                    println!("gate1-dfly2 ids: {:?}", ss.tokens);
+                    println!("gate1-dfly2 text: {stext:?}");
+                }
                 println!("gate1 vram: {}", m.vram_summary()?);
             }
-            // Load prompt fixture and tile to prompt_len
-            let raw = std::fs::read_to_string(&prompt_file)?;
-            let base: Vec<u32> = raw
-                .split(|c: char| c == ',' || c.is_whitespace())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.parse::<u32>())
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            anyhow::ensure!(!base.is_empty(), "empty prompt_file {}", prompt_file.display());
-            let mut prompt = Vec::with_capacity(prompt_len);
-            while prompt.len() < prompt_len {
-                prompt.extend_from_slice(&base);
+            // Load prompt fixture (or tokenize prompt_text_file) and tile to prompt_len
+            let prompt = if let Some(ref ptf) = prompt_text_file {
+                let txt = std::fs::read_to_string(ptf)?;
+                let tk = tokenizers::Tokenizer::from_file(&tok).map_err(|e| anyhow::anyhow!("tokenizer.json: {e}"))?;
+                let enc = tk.encode(txt.as_str(), true).map_err(|e| anyhow::anyhow!("encode: {e}"))?;
+                let ids = enc.get_ids().to_vec();
+                println!("prompt_text_file {}: {} tokens", ptf.display(), ids.len());
+                ids
+            } else {
+                let raw = std::fs::read_to_string(&prompt_file)?;
+                let base: Vec<u32> = raw
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse::<u32>())
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                anyhow::ensure!(!base.is_empty(), "empty prompt_file {}", prompt_file.display());
+                let mut prompt = Vec::with_capacity(prompt_len);
+                while prompt.len() < prompt_len {
+                    prompt.extend_from_slice(&base);
+                }
+                prompt.truncate(prompt_len);
+                prompt
+            };
+            if spec_bench_n > 0 {
+                println!("=== SPECULATIVE B=1 BENCH (L={}, decode={spec_bench_n}) ===", prompt.len());
+                // Apples-to-apples fast greedy baseline (same forward_batch_greedy path as opt34 B=1!)
+                let mut bst = dsx::fitq2_cuda::CudaState::new(&m, prompt.len() + spec_bench_n + 64)?;
+                let bt0 = Instant::now();
+                let mut blast = Vec::new();
+                for (ci, ch) in prompt.chunks(dsx::fitq2_cuda::MAX_CHUNK).enumerate() {
+                    let is_last = (ci + 1) * dsx::fitq2_cuda::MAX_CHUNK >= prompt.len();
+                    if let Some(l) = m.prefill_chunk_tap(&mut bst, ch, is_last, None)? {
+                        blast = l;
+                    }
+                }
+                let bp_ms = bt0.elapsed().as_secs_f64() * 1000.0;
+                *m.stats.lock().unwrap() = dsx::fitq2_cuda::Fitq2CudaStats::default();
+                let bd0 = Instant::now();
+                let mut base_out = Vec::with_capacity(spec_bench_n);
+                let mut bnext = dsx::fitq2_cuda::greedy(&blast);
+                base_out.push(bnext);
+                while base_out.len() < spec_bench_n {
+                    bnext = m.forward_batch_greedy(&mut [&mut bst], &[bnext])?[0];
+                    base_out.push(bnext);
+                }
+                let bd_ms = bd0.elapsed().as_secs_f64() * 1000.0;
+                let bs_st = *m.stats.lock().unwrap();
+                let b_hit = 100.0 * bs_st.gpu_expert_hits as f64 / (bs_st.gpu_expert_hits + bs_st.cpu_expert_hits).max(1) as f64;
+                let base_tps = spec_bench_n as f64 * 1000.0 / bd_ms.max(1e-9);
+                println!(
+                    "baseline(greedy) prefill={bp_ms:.1} ms  decode={bd_ms:.1} ms ({:.2} ms/tok, {base_tps:.2} tok/s)  gpu_hit={b_hit:.1}%  dense={:.1} attn={:.1} egpu={:.1} ecpu={:.1} eng={:.1} hc={:.1}",
+                    bd_ms / spec_bench_n.max(1) as f64,
+                    bs_st.dense_us as f64 / 1000.0,
+                    bs_st.attn_us as f64 / 1000.0,
+                    bs_st.expert_gpu_us as f64 / 1000.0,
+                    bs_st.expert_cpu_us as f64 / 1000.0,
+                    bs_st.engram_us as f64 / 1000.0,
+                    bs_st.hc_us as f64 / 1000.0,
+                );
+                if let Some(ref mut d) = ds {
+                    *m.stats.lock().unwrap() = dsx::fitq2_cuda::Fitq2CudaStats::default();
+                    let ss = dsx::fitq2_dspark::generate_dspark_cuda(&m, d, &prompt, spec_bench_n, dspark_copy_gate)?;
+                    let st_v = *m.stats.lock().unwrap();
+                    let v_hit = 100.0 * st_v.gpu_expert_hits as f64 / (st_v.gpu_expert_hits + st_v.cpu_expert_hits).max(1) as f64;
+                    let match_n = base_out.iter().zip(&ss.tokens).take_while(|(a, b)| a == b).count();
+                    let acc_rate = if ss.drafted > 0 { 100.0 * ss.accepted as f64 / ss.drafted as f64 } else { 0.0 };
+                    let tau = spec_bench_n as f64 / ss.steps.max(1) as f64;
+                    let tps = spec_bench_n as f64 * 1000.0 / ss.decode_ms.max(1e-9);
+                    println!(
+                        "dspark    prefill={:.1} ms  decode={:.1} ms ({tps:.2} tok/s, {:.2}x)  steps={} tau={tau:.2} acc={}/{} ({acc_rate:.1}%) draft_ms={:.1} verify_ms={:.1} gpu_hit={v_hit:.1}% swaps={} parity={match_n}/{spec_bench_n} | v_ms: dense={:.1} attn={:.1} egpu={:.1} ecpu={:.1} eng={:.1} hc={:.1}",
+                        ss.prefill_ms, ss.decode_ms, tps / base_tps.max(1e-9), ss.steps, ss.accepted, ss.drafted, ss.draft_ms, ss.verify_ms, ss.swaps,
+                        st_v.dense_us as f64 / 1000.0, st_v.attn_us as f64 / 1000.0, st_v.expert_gpu_us as f64 / 1000.0,
+                        st_v.expert_cpu_us as f64 / 1000.0, st_v.engram_us as f64 / 1000.0, st_v.hc_us as f64 / 1000.0,
+                    );
+                }
+                if let Some(ref mut d) = df {
+                    *m.stats.lock().unwrap() = dsx::fitq2_cuda::Fitq2CudaStats::default();
+                    let ss = dsx::fitq2_dfly2::generate_dfly2_cuda(&m, d, &prompt, spec_bench_n, dfly2_copy_gate)?;
+                    let st_v = *m.stats.lock().unwrap();
+                    let v_hit = 100.0 * st_v.gpu_expert_hits as f64 / (st_v.gpu_expert_hits + st_v.cpu_expert_hits).max(1) as f64;
+                    let match_n = base_out.iter().zip(&ss.tokens).take_while(|(a, b)| a == b).count();
+                    let acc_rate = if ss.drafted > 0 { 100.0 * ss.accepted as f64 / ss.drafted as f64 } else { 0.0 };
+                    let tau = spec_bench_n as f64 / ss.steps.max(1) as f64;
+                    let tps = spec_bench_n as f64 * 1000.0 / ss.decode_ms.max(1e-9);
+                    println!(
+                        "dfly2-b6  prefill={:.1} ms  decode={:.1} ms ({tps:.2} tok/s, {:.2}x)  steps={} tau={tau:.2} acc={}/{} ({acc_rate:.1}%) draft_ms={:.1} verify_ms={:.1} gpu_hit={v_hit:.1}% swaps={} parity={match_n}/{spec_bench_n} | v_ms: dense={:.1} attn={:.1} egpu={:.1} ecpu={:.1} eng={:.1} hc={:.1}",
+                        ss.prefill_ms, ss.decode_ms, tps / base_tps.max(1e-9), ss.steps, ss.accepted, ss.drafted, ss.draft_ms, ss.verify_ms, ss.swaps,
+                        st_v.dense_us as f64 / 1000.0, st_v.attn_us as f64 / 1000.0, st_v.expert_gpu_us as f64 / 1000.0,
+                        st_v.expert_cpu_us as f64 / 1000.0, st_v.engram_us as f64 / 1000.0, st_v.hc_us as f64 / 1000.0,
+                    );
+                }
             }
-            prompt.truncate(prompt_len);
             println!("=== GATE 2: RESIDENT DUAL-GPU {} TOK BENCH (chunk={chunk}, decode={n}, batches={batches}) ===", prompt.len());
             println!("B\tprefill_ms\tprefill_toks\tdecode_ms\tms_per_step\tdecode_toks\tgpu_hit_pct\tdense_ms\tattn_ms\texp_gpu_ms\texp_cpu_ms\tengram_ms\thc_ms");
             for b in batches.split(',').filter_map(|s| s.trim().parse::<usize>().ok()) {

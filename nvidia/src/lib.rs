@@ -8,6 +8,10 @@ pub use dsx_core::{dspark, fitq2, formats, gguf, iqgrid, looped, model, numerics
 pub mod attn;
 #[cfg(feature = "cuda")]
 pub mod fitq2_cuda;
+#[cfg(feature = "cuda")]
+pub mod fitq2_dspark;
+#[cfg(feature = "cuda")]
+pub mod fitq2_dfly2;
 pub mod fitq2_gpu;
 pub mod fitq2_engine;
 pub mod cpu;
