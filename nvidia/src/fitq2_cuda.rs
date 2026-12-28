@@ -130,6 +130,7 @@ struct Fitq2Mod {
     attn_m1_batch_f32: Kernel,
     attn_m1_batch_mh2_f32: Kernel,
     attn_m1_batch_mh4_f32: Kernel,
+    attn_m1_batch_mh4_h2: Kernel,
     argmax_rows_f32: Kernel,
 }
 
@@ -264,6 +265,7 @@ impl Fitq2Mod {
             attn_m1_batch_f32: get("fitq2_attn_m1_batch_f32")?,
             attn_m1_batch_mh2_f32: get("fitq2_attn_m1_batch_mh2_f32")?,
             attn_m1_batch_mh4_f32: get("fitq2_attn_m1_batch_mh4_f32")?,
+            attn_m1_batch_mh4_h2: get("fitq2_attn_m1_batch_mh4_h2")?,
             argmax_rows_f32: get("fitq2_argmax_rows_f32")?,
         })
     }
@@ -2981,9 +2983,32 @@ impl Fitq2CudaModel {
             let tk_ptr = if topk_host_k > 0 { sc.topk_i32.ptr } else { 0u64 };
             static ATTN_MH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             let attn_mh = *ATTN_MH.get_or_init(|| {
-                std::env::var("FITQ2_ATTN_MH").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(2)
+                std::env::var("FITQ2_ATTN_MH").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(42)
             });
-            if attn_mh == 2 && nh % 2 == 0 && hd <= 512 {
+            if attn_mh == 42 && nh % 4 == 0 && hd == 512 {
+                // opt33: 4-heads/block __hfma2 FP16 QK-dot + FP32 softmax/PV (2.68x faster on sm_75!)
+                gpu.launch(
+                    fm.attn_m1_batch_mh4_h2,
+                    ((nh / 4) as u32, m as u32, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(sc.q.ptr),
+                        Arg::Raw(&aa as *const AttnBatchArgs as usize),
+                        Arg::I(WIN_CAP as i32),
+                        Arg::I(active_comp_len as i32),
+                        Arg::P(tk_ptr),
+                        Arg::I(topk_host_k as i32),
+                        Arg::P(lw.attn_sink_f32.ptr),
+                        Arg::P(sc.o.ptr),
+                        Arg::I(nh as i32),
+                        Arg::I(hd as i32),
+                        Arg::I(pos0 as i32),
+                        Arg::I(c.window as i32),
+                        Arg::F(attn_scale),
+                    ],
+                )?;
+            } else if attn_mh == 2 && nh % 2 == 0 && hd <= 512 {
                 gpu.launch(
                     fm.attn_m1_batch_mh2_f32,
                     ((nh / 2) as u32, m as u32, 1),
@@ -3132,7 +3157,7 @@ impl Fitq2CudaModel {
                     gpu.launch(
                         fm.gemv_i8_dp4a_wo_a_batch,
                         ((c.o_lora as u32).div_ceil(16), c.o_groups as u32, 1),
-                        128,
+                        64,
                         0,
                         &[
                             Arg::Raw(&wa_args as *const WoAGroupArgs as usize),
