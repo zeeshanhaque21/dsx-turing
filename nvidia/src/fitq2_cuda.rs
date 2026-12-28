@@ -2837,29 +2837,59 @@ impl Fitq2CudaModel {
                 let n_g = gsz / 128;
                 let full_o = nh * hd;
                 let full_r = c.o_groups * c.o_lora;
-                for gi in 0..c.o_groups {
-                    let wa = &lw.wo_a_groups[gi];
-                    let xr = sc.o.ptr + (gi * gsz * 4) as u64;
-                    let yr = sc.r.ptr + (gi * c.o_lora * 4) as u64;
+                if m == 1 {
+                    // opt23: 1 quant_x_i8 launch over full_o instead of 8 (-280 launches/step in B=1 decode!)
+                    let full_ng = full_o / 128;
                     gpu.launch(
                         fm.quant_x_i8,
-                        (n_g as u32, m as u32, 1),
+                        (full_ng as u32, 1, 1),
                         32,
                         0,
-                        &[Arg::P(xr), Arg::P(sc.x_i8.ptr), Arg::P(sc.x_i8_scale.ptr), Arg::I(gsz as i32), Arg::I(n_g as i32), Arg::I(full_o as i32)],
+                        &[Arg::P(sc.o.ptr), Arg::P(sc.x_i8.ptr), Arg::P(sc.x_i8_scale.ptr), Arg::I(full_o as i32), Arg::I(full_ng as i32), Arg::I(full_o as i32)],
                     )?;
-                    gpu.launch(
-                        fm.gemv_i8_dp4a,
-                        ((c.o_lora as u32).div_ceil(4), 1, 1),
-                        128,
-                        0,
-                        &[
-                            Arg::P(wa.buf.ptr), Arg::P(wa.scale.ptr),
-                            Arg::P(sc.x_i8.ptr), Arg::P(sc.x_i8_scale.ptr),
-                            Arg::P(yr),
-                            Arg::I(c.o_lora as i32), Arg::I(gsz as i32), Arg::I(m as i32), Arg::I(n_g as i32), Arg::I(full_r as i32),
-                        ],
-                    )?;
+                    for gi in 0..c.o_groups {
+                        let wa = &lw.wo_a_groups[gi];
+                        let xq = sc.x_i8.ptr + (gi * gsz) as u64;
+                        let xs = sc.x_i8_scale.ptr + (gi * n_g * 4) as u64;
+                        let yr = sc.r.ptr + (gi * c.o_lora * 4) as u64;
+                        gpu.launch(
+                            fm.gemv_i8_dp4a,
+                            ((c.o_lora as u32).div_ceil(4), 1, 1),
+                            128,
+                            0,
+                            &[
+                                Arg::P(wa.buf.ptr), Arg::P(wa.scale.ptr),
+                                Arg::P(xq), Arg::P(xs),
+                                Arg::P(yr),
+                                Arg::I(c.o_lora as i32), Arg::I(gsz as i32), Arg::I(1), Arg::I(n_g as i32), Arg::I(full_r as i32),
+                            ],
+                        )?;
+                    }
+                } else {
+                    for gi in 0..c.o_groups {
+                        let wa = &lw.wo_a_groups[gi];
+                        let xr = sc.o.ptr + (gi * gsz * 4) as u64;
+                        let yr = sc.r.ptr + (gi * c.o_lora * 4) as u64;
+                        gpu.launch(
+                            fm.quant_x_i8,
+                            (n_g as u32, m as u32, 1),
+                            32,
+                            0,
+                            &[Arg::P(xr), Arg::P(sc.x_i8.ptr), Arg::P(sc.x_i8_scale.ptr), Arg::I(gsz as i32), Arg::I(n_g as i32), Arg::I(full_o as i32)],
+                        )?;
+                        gpu.launch(
+                            fm.gemv_i8_dp4a,
+                            ((c.o_lora as u32).div_ceil(4), 1, 1),
+                            128,
+                            0,
+                            &[
+                                Arg::P(wa.buf.ptr), Arg::P(wa.scale.ptr),
+                                Arg::P(sc.x_i8.ptr), Arg::P(sc.x_i8_scale.ptr),
+                                Arg::P(yr),
+                                Arg::I(c.o_lora as i32), Arg::I(gsz as i32), Arg::I(m as i32), Arg::I(n_g as i32), Arg::I(full_r as i32),
+                            ],
+                        )?;
+                    }
                 }
             } else {
                 let full_o = nh * hd;
@@ -4238,11 +4268,10 @@ impl Fitq2CudaModel {
         let gsz = nh * hd / c.o_groups;
         let full_o = nh * hd;
         let full_r = c.o_groups * c.o_lora;
+        // opt23: Zero-copy strided grouped wo_a GEMMs — 1 f32_to_f16 + 8 cublasGemmEx directly into sc.r!
+        // Deletes ALL 8x extract_group_f16 + 8x insert_group_f32 launches (~40K launches on B=8 prefill!).
+        launch_f32_to_f16(gpu, fm, sc.o.ptr, sc.x_f16.ptr, m * full_o)?;
         for gi in 0..c.o_groups {
-            gpu.launch(fm.extract_group_f16, (((m * gsz) as u32).div_ceil(256), 1, 1), 256, 0, &[
-                Arg::P(sc.o.ptr), Arg::P(sc.x_f16.ptr), Arg::I(m as i32), Arg::I(full_o as i32),
-                Arg::I((gi * gsz) as i32), Arg::I(gsz as i32),
-            ])?;
             let wa = &lw.wo_a_groups[gi];
             let wa_ptr = if let Some(ac) = attn_cache {
                 ac.wo_a[gi]
@@ -4251,11 +4280,12 @@ impl Fitq2CudaModel {
                 deq_i8_to_ptr(gpu, fm, wa, p)?;
                 p
             };
-            gpu.gemm_f16(sc.x_f16.ptr, wa_ptr, sc.sh_g.ptr, m, gsz, c.o_lora, c.o_lora)?;
-            gpu.launch(fm.insert_group_f32, (((m * c.o_lora) as u32).div_ceil(256), 1, 1), 256, 0, &[
-                Arg::P(sc.sh_g.ptr), Arg::P(sc.r.ptr), Arg::I(m as i32), Arg::I(full_r as i32),
-                Arg::I((gi * c.o_lora) as i32), Arg::I(c.o_lora as i32),
-            ])?;
+            gpu.gemm_f16_strided(
+                sc.x_f16.ptr + (gi * gsz * 2) as u64,
+                wa_ptr,
+                sc.r.ptr + (gi * c.o_lora * 4) as u64,
+                m, gsz, c.o_lora, full_o, full_r,
+            )?;
         }
         gpu.launch(fm.round_bf16, (((m * full_r) as u32).div_ceil(256), 1, 1), 256, 0, &[
             Arg::P(sc.r.ptr), Arg::I((m * full_r) as i32),

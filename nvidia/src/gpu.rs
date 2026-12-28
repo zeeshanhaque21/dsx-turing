@@ -354,6 +354,11 @@ impl Gpu {
 
     /// y[rows][ldy] (f32) = x[rows][inp] (f16) . w[out][inp]^T (f16), f32 accumulation (tensor cores)
     pub fn gemm_f16(&self, x: u64, w: u64, y: u64, rows: usize, inp: usize, out: usize, ldy: usize) -> Result<()> {
+        self.gemm_f16_strided(x, w, y, rows, inp, out, inp, ldy)
+    }
+
+    /// Same as `gemm_f16` with explicit input row stride `ldx` (zero-copy grouped GEMMs!).
+    pub fn gemm_f16_strided(&self, x: u64, w: u64, y: u64, rows: usize, inp: usize, out: usize, ldx: usize, ldy: usize) -> Result<()> {
         let h = self.blas()?;
         self.bind();
         let (alpha, beta) = (1f32, 0f32);
@@ -372,7 +377,7 @@ impl Gpu {
                 inp as i32,
                 x as *const c_void,
                 cb::cudaDataType_t::CUDA_R_16F,
-                inp as i32,
+                ldx as i32,
                 (&beta as *const f32).cast(),
                 y as *mut c_void,
                 cb::cudaDataType_t::CUDA_R_32F,
