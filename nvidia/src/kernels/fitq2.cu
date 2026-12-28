@@ -1013,13 +1013,13 @@ fitq2_rmsnorm_rows(const float* __restrict__ x, const float* __restrict__ w,
     const float4* x4 = reinterpret_cast<const float4*>(xr);
     int d4 = d >> 2;
     for (int i = threadIdx.x; i < d4; i += blockDim.x) {
-      float4 v = __ldg(x4 + i);
+      float4 v = x4[i];
       s = fmaf(v.x, v.x, s); s = fmaf(v.y, v.y, s);
       s = fmaf(v.z, v.z, s); s = fmaf(v.w, v.w, s);
     }
   } else {
     for (int i = threadIdx.x; i < d; i += blockDim.x) {
-      float v = __ldg(xr + i);
+      float v = xr[i];
       s = fmaf(v, v, s);
     }
   }
@@ -1043,7 +1043,7 @@ fitq2_rmsnorm_rows(const float* __restrict__ x, const float* __restrict__ w,
     float4* y4 = reinterpret_cast<float4*>(yr);
     int d4 = d >> 2;
     for (int i = threadIdx.x; i < d4; i += blockDim.x) {
-      float4 xv = __ldg(x4 + i);
+      float4 xv = x4[i];
       float4 wv = __ldg(w4 + i);
       float4 ov;
       ov.x = xv.x * inv * wv.x;
@@ -1058,7 +1058,7 @@ fitq2_rmsnorm_rows(const float* __restrict__ x, const float* __restrict__ w,
     }
   } else {
     for (int i = threadIdx.x; i < d; i += blockDim.x) {
-      float v = __ldg(xr + i) * inv * __ldg(w + i);
+      float v = xr[i] * inv * __ldg(w + i);
       yr[i] = bf16_round ? fq2_round_bf16_d(v) : v;
     }
   }
@@ -2033,6 +2033,48 @@ fitq2_gemv_i8_dp4a(const signed char* __restrict__ w,
     if (lane == 0) {
       y[row] = a0; y[y_stride + row] = a1;
       y[2 * y_stride + row] = a2; y[3 * y_stride + row] = a3;
+    }
+    return;
+  }
+  if (rows == 8) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (int g = grp_off; g < n_groups; g += 4) {
+      int idx = g * 8 + sub;
+      uint4 wi = __ldg(w16 + idx);
+      float ws = __half2float(__ldg(ws_row + g));
+      {
+        uint4 i0 = __ldg(reinterpret_cast<const uint4*>(x_q + 0 * (size_t)inp) + idx);
+        uint4 i1 = __ldg(reinterpret_cast<const uint4*>(x_q + 1 * (size_t)inp) + idx);
+        uint4 i2 = __ldg(reinterpret_cast<const uint4*>(x_q + 2 * (size_t)inp) + idx);
+        uint4 i3 = __ldg(reinterpret_cast<const uint4*>(x_q + 3 * (size_t)inp) + idx);
+        a0 = fmaf((float)__dp4a((int)wi.x, (int)i0.x, __dp4a((int)wi.y, (int)i0.y, __dp4a((int)wi.z, (int)i0.z, __dp4a((int)wi.w, (int)i0.w, 0)))), ws * __ldg(x_s + 0 * n_groups + g), a0);
+        a1 = fmaf((float)__dp4a((int)wi.x, (int)i1.x, __dp4a((int)wi.y, (int)i1.y, __dp4a((int)wi.z, (int)i1.z, __dp4a((int)wi.w, (int)i1.w, 0)))), ws * __ldg(x_s + 1 * n_groups + g), a1);
+        a2 = fmaf((float)__dp4a((int)wi.x, (int)i2.x, __dp4a((int)wi.y, (int)i2.y, __dp4a((int)wi.z, (int)i2.z, __dp4a((int)wi.w, (int)i2.w, 0)))), ws * __ldg(x_s + 2 * n_groups + g), a2);
+        a3 = fmaf((float)__dp4a((int)wi.x, (int)i3.x, __dp4a((int)wi.y, (int)i3.y, __dp4a((int)wi.z, (int)i3.z, __dp4a((int)wi.w, (int)i3.w, 0)))), ws * __ldg(x_s + 3 * n_groups + g), a3);
+      }
+      {
+        uint4 i4 = __ldg(reinterpret_cast<const uint4*>(x_q + 4 * (size_t)inp) + idx);
+        uint4 i5 = __ldg(reinterpret_cast<const uint4*>(x_q + 5 * (size_t)inp) + idx);
+        uint4 i6 = __ldg(reinterpret_cast<const uint4*>(x_q + 6 * (size_t)inp) + idx);
+        uint4 i7 = __ldg(reinterpret_cast<const uint4*>(x_q + 7 * (size_t)inp) + idx);
+        a4 = fmaf((float)__dp4a((int)wi.x, (int)i4.x, __dp4a((int)wi.y, (int)i4.y, __dp4a((int)wi.z, (int)i4.z, __dp4a((int)wi.w, (int)i4.w, 0)))), ws * __ldg(x_s + 4 * n_groups + g), a4);
+        a5 = fmaf((float)__dp4a((int)wi.x, (int)i5.x, __dp4a((int)wi.y, (int)i5.y, __dp4a((int)wi.z, (int)i5.z, __dp4a((int)wi.w, (int)i5.w, 0)))), ws * __ldg(x_s + 5 * n_groups + g), a5);
+        a6 = fmaf((float)__dp4a((int)wi.x, (int)i6.x, __dp4a((int)wi.y, (int)i6.y, __dp4a((int)wi.z, (int)i6.z, __dp4a((int)wi.w, (int)i6.w, 0)))), ws * __ldg(x_s + 6 * n_groups + g), a6);
+        a7 = fmaf((float)__dp4a((int)wi.x, (int)i7.x, __dp4a((int)wi.y, (int)i7.y, __dp4a((int)wi.z, (int)i7.z, __dp4a((int)wi.w, (int)i7.w, 0)))), ws * __ldg(x_s + 7 * n_groups + g), a7);
+      }
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      a0 += __shfl_xor_sync(0xffffffffu, a0, o); a1 += __shfl_xor_sync(0xffffffffu, a1, o);
+      a2 += __shfl_xor_sync(0xffffffffu, a2, o); a3 += __shfl_xor_sync(0xffffffffu, a3, o);
+      a4 += __shfl_xor_sync(0xffffffffu, a4, o); a5 += __shfl_xor_sync(0xffffffffu, a5, o);
+      a6 += __shfl_xor_sync(0xffffffffu, a6, o); a7 += __shfl_xor_sync(0xffffffffu, a7, o);
+    }
+    if (lane == 0) {
+      y[0 * y_stride + row] = a0; y[1 * y_stride + row] = a1;
+      y[2 * y_stride + row] = a2; y[3 * y_stride + row] = a3;
+      y[4 * y_stride + row] = a4; y[5 * y_stride + row] = a5;
+      y[6 * y_stride + row] = a6; y[7 * y_stride + row] = a7;
     }
     return;
   }

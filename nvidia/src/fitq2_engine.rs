@@ -309,7 +309,13 @@ impl EngramTable {
         let streams_name = rec.parts.get("streams").with_context(|| format!("{name}: no streams part"))?;
         let scales_name = rec.parts.get("scale").with_context(|| format!("{name}: no scale part"))?;
         let path = dir.join(&shard.file);
-        let mut file = File::open(&path).with_context(|| format!("open engram shard {}", path.display()))?;
+        let file = File::open(&path).with_context(|| format!("open engram shard {}", path.display()))?;
+        #[cfg(unix)]
+        unsafe {
+            use std::os::unix::io::AsRawFd;
+            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+        }
+        let mut file = file;
         let mut len_buf = [0u8; 8];
         file.read_exact(&mut len_buf).context("engram shard: header length")?;
         let hlen = u64::from_le_bytes(len_buf) as usize;

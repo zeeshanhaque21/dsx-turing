@@ -2953,15 +2953,14 @@ impl Fitq2CudaModel {
             run_span_b()?;
         }
         if prof_b { gpu.sync()?; }
+        // Lazy x_norm_h download: only needed when a CPU expert misses (~8 layers/tok instead of all 40!)
         let mut g_logits_h = vec![0.0f32; m * c.n_experts];
-        let mut x_norm_h = vec![0.0f32; m * d];
         gpu.dtoh(&mut g_logits_h, sc.gate_logits.ptr)?;
-        gpu.dtoh(&mut x_norm_h, sc.x_f32.ptr)?;
         gpu.sync()?;
         // Static-shape Span C (shared expert + zero moe_y) captured as 1 CUDA Graph launch!
         let run_span_c = || -> Result<()> {
             gemm_f32_via_f16(gpu, fm, sc, sc.x_f32.ptr, &lw.sh_w1, sc.sh_g.ptr, m)?;
-            gemm_f32_via_f16_opt_quant(gpu, fm, sc, sc.x_f32.ptr, &lw.sh_w3, sc.sh_u.ptr, m, 0, true)?;
+            gemm_f32_via_f16(gpu, fm, sc, sc.x_f32.ptr, &lw.sh_w3, sc.sh_u.ptr, m)?;
             gpu.launch(
                 fm.swiglu_sep,
                 (((m * c.inter) as u32).div_ceil(256), 1, 1),
@@ -3446,6 +3445,9 @@ impl Fitq2CudaModel {
                 Arg::P(sc.moe_y.ptr), Arg::I((m * d) as i32),
             ])?;
         } else {
+            let mut x_norm_h = vec![0.0f32; m * d];
+            gpu.dtoh(&mut x_norm_h, sc.x_f32.ptr)?;
+            gpu.sync()?;
             let mut cpu_out_buf = vec![0.0f32; m * d];
             let cpu_jobs: Vec<(&CpuExpert, &[(usize, f32)])> = cpu_buckets
                 .iter()
@@ -4198,7 +4200,7 @@ impl Fitq2CudaModel {
         } else {
             gemm_f32_via_f16(gpu, fm, sc, sc.x_f32.ptr, &lw.gate_w, sc.gate_logits.ptr, m)?;
             gemm_f32_via_f16(gpu, fm, sc, sc.x_f32.ptr, &lw.sh_w1, sc.sh_g.ptr, m)?;
-            gemm_f32_via_f16_opt_quant(gpu, fm, sc, sc.x_f32.ptr, &lw.sh_w3, sc.sh_u.ptr, m, 0, true)?;
+            gemm_f32_via_f16(gpu, fm, sc, sc.x_f32.ptr, &lw.sh_w3, sc.sh_u.ptr, m)?;
             gpu.launch(fm.swiglu_sep, (((m * c.inter) as u32).div_ceil(256), 1, 1), 256, 0, &[
                 Arg::P(sc.sh_g.ptr), Arg::P(sc.sh_u.ptr), Arg::P(sc.sh_mid.ptr), Arg::I((m * c.inter) as i32), Arg::F(c.swiglu_limit),
             ])?;
@@ -4384,12 +4386,12 @@ impl Fitq2CudaModel {
         std::thread::scope(|pf_scope| -> Result<()> {
         let _pf_handle = if !engram_prefetch_ids.is_empty() {
             Some(pf_scope.spawn(move || {
-                // Warm L1 first (sequentially by layer, sorted by offset!) then L14 while GPU runs L0..L13
+                // Warm L1 first (sequentially by layer, sorted by offset!) with parallel pread queue depth
                 for (el, ids) in &engram_prefetch_ids {
                     if let Some(tbl) = engram_tables_ref.get(el) {
-                        for &id in ids {
+                        ids.par_iter().for_each(|&id| {
                             let _ = tbl.row(id);
-                        }
+                        });
                     }
                 }
             }))
