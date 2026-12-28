@@ -92,6 +92,10 @@ struct Fitq2Mod {
     hc_post_bf16: Kernel,
     expand_pre4_to_24: Kernel,
     extract_pre4_from_mix24: Kernel,
+    rope_batch_stride: Kernel,
+    fill_causal_topk: Kernel,
+    indexer_reduce_f32: Kernel,
+    attn_batch_tc_f16: Kernel,
     gemv_f16: Kernel,
     quant_x_i8: Kernel,
     gemv_i8_dp4a: Kernel,
@@ -193,6 +197,10 @@ impl Fitq2Mod {
             hc_post_bf16: get("fitq2_hc_post_bf16")?,
             expand_pre4_to_24: get("fitq2_expand_pre4_to_24")?,
             extract_pre4_from_mix24: get("fitq2_extract_pre4_from_mix24")?,
+            rope_batch_stride: get("fitq2_rope_batch_stride")?,
+            fill_causal_topk: get("fitq2_fill_causal_topk")?,
+            indexer_reduce_f32: get("fitq2_indexer_reduce_f32")?,
+            attn_batch_tc_f16: get("fitq2_attn_batch_tc_f16")?,
             gemv_f16: get("fitq2_gemv_f16")?,
             quant_x_i8: get("fitq2_quant_x_i8")?,
             gemv_i8_dp4a: get("fitq2_gemv_i8_dp4a")?,
@@ -3352,11 +3360,20 @@ impl Fitq2CudaModel {
         ])?;
         st_local.dense_us += t_d.elapsed().as_micros();
 
-        // 4. Window KV store + compressor + indexer + sparse attention
+        // 4. Window KV store (single contiguous dtod instead of m=256 calls!) + compressor + indexer + sparse attention
         let t_a = Instant::now();
-        for r in 0..m {
-            let slot = (pos0 + r) % WIN_CAP;
-            gpu.dtod(st.layers[l].win_kv.ptr + (slot * hd * 4) as u64, sc.kv.ptr + (r * hd * 4) as u64, hd * 4)?;
+        {
+            let mut r = 0usize;
+            while r < m {
+                let slot = (pos0 + r) % WIN_CAP;
+                let take = (m - r).min(WIN_CAP - slot);
+                gpu.dtod(
+                    st.layers[l].win_kv.ptr + (slot * hd * 4) as u64,
+                    sc.kv.ptr + (r * hd * 4) as u64,
+                    take * hd * 4,
+                )?;
+                r += take;
+            }
         }
         let mut comp_lat_count = 0usize;
         if lw.is_kv_src {
@@ -3418,13 +3435,12 @@ impl Fitq2CudaModel {
                         Arg::P(sc.idx_k.ptr), Arg::P(lw.idx_k_norm_f32.as_ref().unwrap().ptr), Arg::P(sc.idx_k.ptr),
                         Arg::I(comp_lat_count as i32), Arg::I(c.idx_dim as i32), Arg::F(c.eps), Arg::I(0),
                     ])?;
-                    for k_i in 0..comp_lat_count {
-                        let base_pos = if ratio == 1 { pos0 + k_i } else { (st.layers[l].idx_k_len + k_i) * 2 };
-                        gpu.launch(fm.rope_batch, (((rd / 2) as u32).div_ceil(256), 1, 1), 256, 0, &[
-                            Arg::P(sc.idx_k.ptr + (k_i * c.idx_dim * 4) as u64), Arg::P(sc.comp_rope_freqs.ptr),
-                            Arg::I(1), Arg::I(1), Arg::I(c.idx_dim as i32), Arg::I(rd as i32), Arg::I(base_pos as i32), Arg::I(0),
-                        ])?;
-                    }
+                    let base_pos = if ratio == 1 { pos0 } else { st.layers[l].idx_k_len * 2 };
+                    gpu.launch(fm.rope_batch_stride, (((comp_lat_count * (rd / 2)) as u32).div_ceil(256), 1, 1), 256, 0, &[
+                        Arg::P(sc.idx_k.ptr), Arg::P(sc.comp_rope_freqs.ptr),
+                        Arg::I(comp_lat_count as i32), Arg::I(c.idx_dim as i32), Arg::I(rd as i32),
+                        Arg::I(base_pos as i32), Arg::I(ratio as i32),
+                    ])?;
                     gpu.launch(fm.fake_fp4_rows, ((comp_lat_count * c.idx_dim / 32) as u32, 1, 1), 32, 0, &[
                         Arg::P(sc.idx_k.ptr), Arg::I((comp_lat_count * c.idx_dim) as i32), Arg::I(32), Arg::I(0),
                     ])?;
@@ -3433,13 +3449,12 @@ impl Fitq2CudaModel {
                     st.layers[l].idx_k_len += comp_lat_count;
                     st.idxk_src = l;
                 }
-                for k_i in 0..comp_lat_count {
-                    let base_pos = if ratio == 1 { pos0 + k_i } else { (st.layers[l].comp_len + k_i) * 2 };
-                    gpu.launch(fm.rope_batch, (((rd / 2) as u32).div_ceil(256), 1, 1), 256, 0, &[
-                        Arg::P(sc.comp_lat.ptr + (k_i * hd * 4) as u64), Arg::P(sc.comp_rope_freqs.ptr),
-                        Arg::I(1), Arg::I(1), Arg::I(hd as i32), Arg::I(rd as i32), Arg::I(base_pos as i32), Arg::I(0),
-                    ])?;
-                }
+                let base_pos = if ratio == 1 { pos0 } else { st.layers[l].comp_len * 2 };
+                gpu.launch(fm.rope_batch_stride, (((comp_lat_count * (rd / 2)) as u32).div_ceil(256), 1, 1), 256, 0, &[
+                    Arg::P(sc.comp_lat.ptr), Arg::P(sc.comp_rope_freqs.ptr),
+                    Arg::I(comp_lat_count as i32), Arg::I(hd as i32), Arg::I(rd as i32),
+                    Arg::I(base_pos as i32), Arg::I(ratio as i32),
+                ])?;
                 gpu.launch(fm.fake_fp4_rows, ((comp_lat_count * hd / 16) as u32, 1, 1), 16, 0, &[
                     Arg::P(sc.comp_lat.ptr), Arg::I((comp_lat_count * hd) as i32), Arg::I(16), Arg::I(1),
                 ])?;
@@ -3457,14 +3472,10 @@ impl Fitq2CudaModel {
                 topk_host_k = active_comp_len.min(c.idx_topk);
                 if lw.is_idx_src {
                     if active_comp_len <= c.idx_topk {
-                        let mut tk = vec![-1i32; m * topk_host_k];
-                        for r in 0..m {
-                            let end_r = ((pos0 + r + 1) / lw.ratio).min(active_comp_len);
-                            for ki in 0..end_r {
-                                tk[r * topk_host_k + ki] = ki as i32;
-                            }
-                        }
-                        gpu.htod_sync(sc.topk_i32.ptr, &tk)?;
+                        gpu.launch(fm.fill_causal_topk, (((m * topk_host_k) as u32).div_ceil(256), 1, 1), 256, 0, &[
+                            Arg::P(sc.topk_i32.ptr), Arg::I(m as i32), Arg::I(topk_host_k as i32),
+                            Arg::I(pos0 as i32), Arg::I(lw.ratio as i32), Arg::I(active_comp_len as i32),
+                        ])?;
                     } else {
                         gemm_f32_via_f16(gpu, fm, sc, sc.qr.ptr, lw.idx_wq_b.as_ref().unwrap(), sc.idx_q.ptr, m)?;
                         gpu.launch(fm.rope_batch, (((m * c.idx_heads * (rd / 2)) as u32).div_ceil(256), 1, 1), 256, 0, &[
@@ -3477,10 +3488,27 @@ impl Fitq2CudaModel {
                         gemm_f32_via_f16(gpu, fm, sc, sc.x_f32.ptr, lw.idx_weights_proj.as_ref().unwrap(), sc.idx_wts.ptr, m)?;
                         let wscale = (c.idx_dim as f32).powf(-0.5) * (c.idx_heads as f32).powf(-0.5);
                         let kc_ptr = st.layers[st.idxk_src].idx_k.as_ref().unwrap().ptr;
-                        gpu.launch(fm.indexer_score_f32, ((active_comp_len as u32).div_ceil(4), m as u32, 1), 128, 0, &[
-                            Arg::P(sc.idx_q.ptr), Arg::P(kc_ptr), Arg::P(sc.idx_wts.ptr), Arg::P(sc.idx_scores.ptr),
-                            Arg::I(m as i32), Arg::I(active_comp_len as i32), Arg::I(c.idx_heads as i32), Arg::I(c.idx_dim as i32), Arg::F(wscale),
-                        ])?;
+                        // Tensor-Core cuBLAS indexer scoring (18x faster than scalar!) using idle dense_w_f16 scratch
+                        let dots_bytes = m * c.idx_heads * active_comp_len * 4;
+                        let q16_bytes = m * c.idx_heads * c.idx_dim * 2;
+                        let k16_bytes = active_comp_len * c.idx_dim * 2;
+                        if dots_bytes + q16_bytes + k16_bytes <= sc.dense_w_f16.bytes {
+                            let dots_ptr = sc.dense_w_f16.ptr;
+                            let q16_ptr = dots_ptr + dots_bytes as u64;
+                            let k16_ptr = q16_ptr + q16_bytes as u64;
+                            launch_f32_to_f16(gpu, fm, sc.idx_q.ptr, q16_ptr, m * c.idx_heads * c.idx_dim)?;
+                            launch_f32_to_f16(gpu, fm, kc_ptr, k16_ptr, active_comp_len * c.idx_dim)?;
+                            gpu.gemm_f16(q16_ptr, k16_ptr, dots_ptr, m * c.idx_heads, c.idx_dim, active_comp_len, active_comp_len)?;
+                            gpu.launch(fm.indexer_reduce_f32, (((m * active_comp_len) as u32).div_ceil(256), 1, 1), 256, 0, &[
+                                Arg::P(dots_ptr), Arg::P(sc.idx_wts.ptr), Arg::P(sc.idx_scores.ptr),
+                                Arg::I(m as i32), Arg::I(active_comp_len as i32), Arg::I(c.idx_heads as i32), Arg::F(wscale),
+                            ])?;
+                        } else {
+                            gpu.launch(fm.indexer_score_f32, ((active_comp_len as u32).div_ceil(4), m as u32, 1), 128, 0, &[
+                                Arg::P(sc.idx_q.ptr), Arg::P(kc_ptr), Arg::P(sc.idx_wts.ptr), Arg::P(sc.idx_scores.ptr),
+                                Arg::I(m as i32), Arg::I(active_comp_len as i32), Arg::I(c.idx_heads as i32), Arg::I(c.idx_dim as i32), Arg::F(wscale),
+                            ])?;
+                        }
                         let mut scores_h = vec![0.0f32; m * active_comp_len];
                         gpu.dtoh(&mut scores_h, sc.idx_scores.ptr)?;
                         gpu.sync()?;
@@ -3526,12 +3554,21 @@ impl Fitq2CudaModel {
         let cs = st.comp_src;
         let comp_ptr = if topk_host_k > 0 { st.layers[cs].comp_kv.as_ref().unwrap().ptr } else { 0u64 };
         let tk_ptr = if topk_host_k > 0 { sc.topk_i32.ptr } else { 0u64 };
-        gpu.launch(fm.attn_batch_f32, (((m * nh_pairs) as u32).div_ceil(4), 1, 1), 128, 0, &[
-            Arg::P(sc.q.ptr), Arg::P(st.layers[l].win_kv.ptr), Arg::I(WIN_CAP as i32),
-            Arg::P(comp_ptr), Arg::I(active_comp_len as i32), Arg::P(tk_ptr), Arg::I(topk_host_k as i32),
-            Arg::P(lw.attn_sink_f32.ptr), Arg::P(sc.o.ptr),
-            Arg::I(m as i32), Arg::I(nh as i32), Arg::I(hd as i32), Arg::I(pos0 as i32), Arg::I(c.window as i32), Arg::F(attn_scale),
-        ])?;
+        if hd == 512 && nh % 16 == 0 {
+            gpu.launch(fm.attn_batch_tc_f16, (m as u32, (nh / 16) as u32, 1), 128, 0, &[
+                Arg::P(sc.q.ptr), Arg::P(st.layers[l].win_kv.ptr), Arg::I(WIN_CAP as i32),
+                Arg::P(comp_ptr), Arg::I(active_comp_len as i32), Arg::P(tk_ptr), Arg::I(topk_host_k as i32),
+                Arg::P(lw.attn_sink_f32.ptr), Arg::P(sc.o.ptr),
+                Arg::I(m as i32), Arg::I(nh as i32), Arg::I(hd as i32), Arg::I(pos0 as i32), Arg::I(c.window as i32), Arg::F(attn_scale),
+            ])?;
+        } else {
+            gpu.launch(fm.attn_batch_f32, (((m * nh_pairs) as u32).div_ceil(4), 1, 1), 128, 0, &[
+                Arg::P(sc.q.ptr), Arg::P(st.layers[l].win_kv.ptr), Arg::I(WIN_CAP as i32),
+                Arg::P(comp_ptr), Arg::I(active_comp_len as i32), Arg::P(tk_ptr), Arg::I(topk_host_k as i32),
+                Arg::P(lw.attn_sink_f32.ptr), Arg::P(sc.o.ptr),
+                Arg::I(m as i32), Arg::I(nh as i32), Arg::I(hd as i32), Arg::I(pos0 as i32), Arg::I(c.window as i32), Arg::F(attn_scale),
+            ])?;
+        }
         gpu.launch(fm.rope_batch, ((q_pairs as u32).div_ceil(256), 1, 1), 256, 0, &[
             Arg::P(sc.o.ptr), Arg::P(freqs_ptr), Arg::I(m as i32), Arg::I(nh as i32),
             Arg::I(hd as i32), Arg::I(rd as i32), Arg::I(pos0 as i32), Arg::I(1),

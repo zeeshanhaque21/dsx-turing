@@ -2371,3 +2371,249 @@ extern "C" __global__ void fitq2_extract_pre4_from_mix24(const float* __restrict
   int r = i >> 2, c = i & 3;
   pre4[i] = mix24[(size_t)r * 24 + c];
 }
+
+// ---------------------------------------------------------------------------
+// opt12: Tensor-Core FlashAttention-2 (sm_75 mma.sync.m16n8k8) + Phase A helpers
+// ---------------------------------------------------------------------------
+extern "C" __global__ void fitq2_rope_batch_stride(float* __restrict__ x, const float* __restrict__ freqs,
+                                                   int rows, int hd, int rd, int pos0, int pos_step) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int pairs = rd >> 1;
+  if (idx >= rows * pairs) return;
+  int p = idx % pairs;
+  int r = idx / pairs;
+  float ang = (float)(pos0 + r * pos_step) * freqs[p];
+  float s, c;
+  sincosf(ang, &s, &c);
+  float* xp = x + (size_t)r * hd + (hd - rd) + 2 * p;
+  float a = xp[0], b = xp[1];
+  xp[0] = a * c - b * s;
+  xp[1] = a * s + b * c;
+}
+
+extern "C" __global__ void fitq2_fill_causal_topk(int* __restrict__ tk, int m, int topk,
+                                                  int pos0, int ratio, int comp_len) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= m * topk) return;
+  int r = idx / topk;
+  int ki = idx - r * topk;
+  int end_r = (pos0 + r + 1) / ratio;
+  if (end_r > comp_len) end_r = comp_len;
+  tk[idx] = (ki < end_r) ? ki : -1;
+}
+
+extern "C" __global__ void fitq2_indexer_reduce_f32(const float* __restrict__ dots,
+                                                    const float* __restrict__ wts,
+                                                    float* __restrict__ scores,
+                                                    int M, int end, int nh, float wscale) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= M * end) return;
+  int m = idx / end;
+  int s = idx - m * end;
+  const float* wm = wts + (size_t)m * nh;
+  float tot = 0.0f;
+  size_t base = (size_t)m * nh * end + s;
+  for (int h = 0; h < nh; h++) {
+    float d = dots[base + (size_t)h * end];
+    if (d > 0.0f) {
+      tot += d * fq2_round_bf16_d(wm[h] * wscale);
+    }
+  }
+  scores[idx] = tot;
+}
+
+// Fused sparse FlashAttention-2 on Turing sm_75 Tensor Cores (mma.sync.aligned.m16n8k8).
+// Grid: (M, nh/16, 1), Block: 128 (4 warps; warp wid owns 128-dim slice of hd=512).
+// Each block loads every KV row ONCE for all 16 heads (8x less KV bandwidth vs 2-heads/warp)
+// and computes QK^T + PV on FP16 Tensor Cores with FP32 online softmax & FP32 O accumulation.
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_attn_batch_tc_f16(const float* __restrict__ q,
+                        const float* __restrict__ win_kv, int win_cap,
+                        const float* __restrict__ comp_kv, int comp_cap,
+                        const int* __restrict__ topk, int max_k,
+                        const float* __restrict__ sinks,
+                        float* __restrict__ out,
+                        int M, int nh, int hd, int pos0, int win_size, float scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800
+  constexpr int HD = 512;
+  constexpr int KV_STRIDE = 520;
+  __shared__ __align__(16) __half smem_kv[16][KV_STRIDE];
+  __shared__ float smem_s[4][16][16];
+  __shared__ __half smem_p[16][16];
+  __shared__ int smem_valid[16];
+  __shared__ float smem_al[16];
+
+  const int m = blockIdx.x;
+  const int h_base = blockIdx.y * 16;
+  const int tid = threadIdx.x;
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int c = lane & 3;
+  const int d_base = wid * 128;
+  const int t = pos0 + m;
+
+  // Load Q[h_base..+16, d_base..+128] into FP16 packed registers once.
+  uint32_t q_reg[16][2];
+  const float* q0p = q + ((size_t)m * nh + h_base + g) * HD + d_base;
+  const float* q1p = q + ((size_t)m * nh + h_base + g + 8) * HD + d_base;
+  #pragma unroll
+  for (int ks = 0; ks < 16; ks++) {
+    int col = ks * 8 + c * 2;
+    __half2 h0 = __floats2half2_rn(q0p[col], q0p[col + 1]);
+    __half2 h1 = __floats2half2_rn(q1p[col], q1p[col + 1]);
+    q_reg[ks][0] = *reinterpret_cast<uint32_t*>(&h0);
+    q_reg[ks][1] = *reinterpret_cast<uint32_t*>(&h1);
+  }
+
+  float o_acc[16][4];
+  #pragma unroll
+  for (int ns = 0; ns < 16; ns++) {
+    o_acc[ns][0] = 0.f; o_acc[ns][1] = 0.f; o_acc[ns][2] = 0.f; o_acc[ns][3] = 0.f;
+  }
+
+  float mx = 0.f, den = 1.f;
+  if (tid < 16) mx = sinks[h_base + tid];
+
+  const int w_start = (t + 1 > win_size) ? (t + 1 - win_size) : 0;
+  const int total_win = t - w_start + 1;
+  const int use_comp = (max_k > 0 && comp_kv != nullptr && topk != nullptr) ? max_k : 0;
+  const int total_kv = total_win + use_comp;
+  const int* tk_row = use_comp ? (topk + (size_t)m * max_k) : nullptr;
+
+  for (int base = 0; base < total_kv; base += 16) {
+    // 1. Load up to 16 KV rows cooperatively into smem_kv as FP16.
+    for (int i = tid; i < 16 * 128; i += 128) {
+      int tk = i >> 7;        // 0..15
+      int d4 = i & 127;       // 0..127 float4s
+      int idx = base + tk;
+      float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+      if (idx < total_win) {
+        int pos = w_start + idx;
+        v = __ldg(reinterpret_cast<const float4*>(win_kv + (size_t)(pos % win_cap) * HD) + d4);
+      } else if (idx < total_kv) {
+        int ci = __ldg(tk_row + (idx - total_win));
+        if (ci >= 0 && ci < comp_cap) {
+          v = __ldg(reinterpret_cast<const float4*>(comp_kv + (size_t)ci * HD) + d4);
+        }
+      }
+      __half2 h01 = __floats2half2_rn(v.x, v.y);
+      __half2 h23 = __floats2half2_rn(v.z, v.w);
+      __half2* dst = reinterpret_cast<__half2*>(&smem_kv[tk][d4 * 4]);
+      dst[0] = h01;
+      dst[1] = h23;
+    }
+    if (tid < 16) {
+      int idx = base + tid;
+      int ok = 0;
+      if (idx < total_win) {
+        ok = 1;
+      } else if (idx < total_kv) {
+        int ci = __ldg(tk_row + (idx - total_win));
+        ok = (ci >= 0 && ci < comp_cap) ? 1 : 0;
+      }
+      smem_valid[tid] = ok;
+    }
+    __syncthreads();
+
+    // 2. QK^T partial dot products for this warp's 128-dim slice using mma.sync m16n8k8.
+    float s00 = 0.f, s01 = 0.f, s02 = 0.f, s03 = 0.f;
+    float s10 = 0.f, s11 = 0.f, s12 = 0.f, s13 = 0.f;
+    #pragma unroll
+    for (int ks = 0; ks < 16; ks++) {
+      int kcol = d_base + ks * 8 + c * 2;
+      uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem_kv[g][kcol]);
+      uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem_kv[8 + g][kcol]);
+      asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                   : "+f"(s00), "+f"(s01), "+f"(s02), "+f"(s03)
+                   : "r"(q_reg[ks][0]), "r"(q_reg[ks][1]), "r"(b0));
+      asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                   : "+f"(s10), "+f"(s11), "+f"(s12), "+f"(s13)
+                   : "r"(q_reg[ks][0]), "r"(q_reg[ks][1]), "r"(b1));
+    }
+    smem_s[wid][g][c * 2]         = s00;
+    smem_s[wid][g][c * 2 + 1]     = s01;
+    smem_s[wid][g + 8][c * 2]     = s02;
+    smem_s[wid][g + 8][c * 2 + 1] = s03;
+    smem_s[wid][g][8 + c * 2]         = s10;
+    smem_s[wid][g][8 + c * 2 + 1]     = s11;
+    smem_s[wid][g + 8][8 + c * 2]     = s12;
+    smem_s[wid][g + 8][8 + c * 2 + 1] = s13;
+    __syncthreads();
+
+    // 3. Reduce across 4 warps & online softmax (1 thread per head, tid < 16).
+    if (tid < 16) {
+      float scores[16];
+      float nm = mx;
+      #pragma unroll
+      for (int kk = 0; kk < 16; kk++) {
+        if (smem_valid[kk]) {
+          float v = (smem_s[0][tid][kk] + smem_s[1][tid][kk] + smem_s[2][tid][kk] + smem_s[3][tid][kk]) * scale;
+          scores[kk] = v;
+          nm = fmaxf(nm, v);
+        } else {
+          scores[kk] = -1e30f;
+        }
+      }
+      float al = __expf(mx - nm);
+      float psum = 0.f;
+      #pragma unroll
+      for (int kk = 0; kk < 16; kk++) {
+        float pv = smem_valid[kk] ? __expf(scores[kk] - nm) : 0.f;
+        psum += pv;
+        smem_p[tid][kk] = __float2half_rn(pv);
+      }
+      den = den * al + psum;
+      mx = nm;
+      smem_al[tid] = al;
+    }
+    __syncthreads();
+
+    // 4. Rescale O and accumulate P[16,16] @ V[16,128] on Tensor Cores.
+    float al0 = smem_al[g];
+    float al1 = smem_al[g + 8];
+    #pragma unroll
+    for (int ns = 0; ns < 16; ns++) {
+      o_acc[ns][0] *= al0; o_acc[ns][1] *= al0;
+      o_acc[ns][2] *= al1; o_acc[ns][3] *= al1;
+    }
+    #pragma unroll
+    for (int ks = 0; ks < 2; ks++) {
+      int k_off = ks * 8;
+      uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smem_p[g][k_off + c * 2]);
+      uint32_t a1 = *reinterpret_cast<const uint32_t*>(&smem_p[g + 8][k_off + c * 2]);
+      #pragma unroll
+      for (int ns = 0; ns < 16; ns++) {
+        int d = d_base + ns * 8 + g;
+        __half2 bh = __halves2half2(smem_kv[k_off + c * 2][d], smem_kv[k_off + c * 2 + 1][d]);
+        uint32_t b0 = *reinterpret_cast<uint32_t*>(&bh);
+        asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                     : "+f"(o_acc[ns][0]), "+f"(o_acc[ns][1]), "+f"(o_acc[ns][2]), "+f"(o_acc[ns][3])
+                     : "r"(a0), "r"(a1), "r"(b0));
+      }
+    }
+    __syncthreads();
+  }
+
+  // 5. Normalize & BF16-round output.
+  if (tid < 16) smem_al[tid] = 1.0f / den;
+  __syncthreads();
+  float inv0 = smem_al[g];
+  float inv1 = smem_al[g + 8];
+  float* o0p = out + ((size_t)m * nh + h_base + g) * HD + d_base;
+  float* o1p = out + ((size_t)m * nh + h_base + g + 8) * HD + d_base;
+  #pragma unroll
+  for (int ns = 0; ns < 16; ns++) {
+    int col = ns * 8 + c * 2;
+    o0p[col]     = fq2_round_bf16_d(o_acc[ns][0] * inv0);
+    o0p[col + 1] = fq2_round_bf16_d(o_acc[ns][1] * inv0);
+    o1p[col]     = fq2_round_bf16_d(o_acc[ns][2] * inv1);
+    o1p[col + 1] = fq2_round_bf16_d(o_acc[ns][3] * inv1);
+  }
+#else
+  (void)q; (void)win_kv; (void)win_cap; (void)comp_kv; (void)comp_cap;
+  (void)topk; (void)max_k; (void)sinks; (void)out;
+  (void)M; (void)nh; (void)hd; (void)pos0; (void)win_size; (void)scale;
+  __trap();
+#endif
+}
