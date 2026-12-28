@@ -1001,12 +1001,16 @@ fn extract_topk_rows(tc: &TapCapture, layers: &[usize], row_idx: usize) -> Vec<V
 /// Single-stream greedy generation with DFly2-B6 speculative decoding on GPU 1.
 /// Exact greedy parity with `generate_cuda`.
 pub fn generate_dfly2_cuda(
-    m: &Fitq2CudaModel,
+    m: &mut Fitq2CudaModel,
     df: &mut Fitq2DFly2,
     prompt: &[u32],
     n: usize,
     use_copy_gate: bool,
 ) -> Result<crate::fitq2_dspark::SpecStats> {
+    let swap_on = std::env::var("FITQ2_SWAP").ok().as_deref() == Some("1");
+    let swap_prefill_max: usize = std::env::var("FITQ2_SWAP_PREFILL_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
+    let swap_min_heat: f64 = std::env::var("FITQ2_SWAP_MIN_HEAT").ok().and_then(|s| s.parse().ok()).unwrap_or(2.0);
+    let (mut swap_heat, mut swap_prev) = m.init_swap_state();
     let mut st = CudaState::new(m, prompt.len() + n + df.block + 64)?;
     let mut tc = TapCapture::for_layers(vec![], df.target_index_layers.clone(), true);
     let t0 = Instant::now();
@@ -1027,6 +1031,13 @@ pub fn generate_dfly2_cuda(
         }
     }
     let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if swap_on && swap_prefill_max > 0 {
+        let ts0 = Instant::now();
+        let nsw = m.maintain_swaps(&mut swap_heat, &mut swap_prev, swap_prefill_max, swap_min_heat, 1.0)?;
+        if nsw > 0 {
+            eprintln!("fitq2-swap: dfly2 post-prefill promoted {nsw} experts in {:.1} ms", ts0.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
     *m.stats.lock().unwrap() = crate::fitq2_cuda::Fitq2CudaStats::default();
 
     let mut out = Vec::with_capacity(n);

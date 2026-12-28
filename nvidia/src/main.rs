@@ -671,7 +671,7 @@ fn main() -> Result<()> {
                 eprintln!("fitq2-dfly2: reserving {:.2} GiB on GPU 1 (slots={dfly2_slots})", b as f64 / (1u64 << 30) as f64);
                 extra_g1 += b;
             }
-            let m = dsx::fitq2_cuda::Fitq2CudaModel::load_with_options(&model, &tok, threads, vram_reserve_mb, extra_g1, tier_file.as_deref())?;
+            let mut m = dsx::fitq2_cuda::Fitq2CudaModel::load_with_options(&model, &tok, threads, vram_reserve_mb, extra_g1, tier_file.as_deref())?;
             let mut ds = match dspark.as_deref() {
                 Some(dir) => Some(dsx::fitq2_dspark::Fitq2Dspark::load(&m, dir, dspark_slots)?),
                 None => None,
@@ -723,7 +723,7 @@ fn main() -> Result<()> {
                     println!("gate1-dspark text: {stext:?}");
                 }
                 if let Some(ref mut d) = df {
-                    let ss = dsx::fitq2_dfly2::generate_dfly2_cuda(&m, d, &pids, 16, dfly2_copy_gate)?;
+                    let ss = dsx::fitq2_dfly2::generate_dfly2_cuda(&mut m, d, &pids, 16, dfly2_copy_gate)?;
                     let stext = tk.decode(&ss.tokens, true).unwrap_or_default();
                     let match_n = out.iter().zip(&ss.tokens).take_while(|(a, b)| a == b).count();
                     let acc_rate = if ss.drafted > 0 { 100.0 * ss.accepted as f64 / ss.drafted as f64 } else { 0.0 };
@@ -772,6 +772,10 @@ fn main() -> Result<()> {
             if spec_bench_n > 0 {
                 println!("=== SPECULATIVE B=1 BENCH (L={}, decode={spec_bench_n}) ===", prompt.len());
                 // Apples-to-apples fast greedy baseline (same forward_batch_greedy path as opt34 B=1!)
+                let swap_on = std::env::var("FITQ2_SWAP").ok().as_deref() == Some("1");
+                let swap_prefill_max: usize = std::env::var("FITQ2_SWAP_PREFILL_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
+                let swap_min_heat: f64 = std::env::var("FITQ2_SWAP_MIN_HEAT").ok().and_then(|s| s.parse().ok()).unwrap_or(2.0);
+                let (mut b_heat, mut b_prev) = m.init_swap_state();
                 let mut bst = dsx::fitq2_cuda::CudaState::new(&m, prompt.len() + spec_bench_n + 64)?;
                 let bt0 = Instant::now();
                 let mut blast = Vec::new();
@@ -782,6 +786,13 @@ fn main() -> Result<()> {
                     }
                 }
                 let bp_ms = bt0.elapsed().as_secs_f64() * 1000.0;
+                if swap_on && swap_prefill_max > 0 {
+                    let ts0 = Instant::now();
+                    let nsw = m.maintain_swaps(&mut b_heat, &mut b_prev, swap_prefill_max, swap_min_heat, 1.0)?;
+                    if nsw > 0 {
+                        eprintln!("fitq2-swap: baseline post-prefill promoted {nsw} experts in {:.1} ms", ts0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
                 *m.stats.lock().unwrap() = dsx::fitq2_cuda::Fitq2CudaStats::default();
                 let bd0 = Instant::now();
                 let mut base_out = Vec::with_capacity(spec_bench_n);
@@ -823,7 +834,7 @@ fn main() -> Result<()> {
                 }
                 if let Some(ref mut d) = df {
                     *m.stats.lock().unwrap() = dsx::fitq2_cuda::Fitq2CudaStats::default();
-                    let ss = dsx::fitq2_dfly2::generate_dfly2_cuda(&m, d, &prompt, spec_bench_n, dfly2_copy_gate)?;
+                    let ss = dsx::fitq2_dfly2::generate_dfly2_cuda(&mut m, d, &prompt, spec_bench_n, dfly2_copy_gate)?;
                     let st_v = *m.stats.lock().unwrap();
                     let v_hit = 100.0 * st_v.gpu_expert_hits as f64 / (st_v.gpu_expert_hits + st_v.cpu_expert_hits).max(1) as f64;
                     let match_n = base_out.iter().zip(&ss.tokens).take_while(|(a, b)| a == b).count();

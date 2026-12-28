@@ -1621,6 +1621,203 @@ impl Fitq2CudaModel {
         Ok(())
     }
 
+    /// Initialize online GPU<->CPU expert swap heat scores from current placement + current count snapshot.
+    pub fn init_swap_state(&self) -> (Vec<Vec<f64>>, Vec<Vec<u64>>) {
+        let prev = self.expert_counts.lock().unwrap().clone();
+        let heat = self
+            .layers
+            .iter()
+            .map(|lw| {
+                lw.experts
+                    .iter()
+                    .map(|sl| if matches!(sl, ExpertSlot::Gpu(_)) { 0.5 } else { 0.0 })
+                    .collect()
+            })
+            .collect();
+        (heat, prev)
+    }
+
+    /// In-place symmetric swap between a packed hugepage-pinned CPU expert (`e_in`) and a GPU arena expert (`e_out`)
+    /// of identical descriptor/sign layout. Zero cuMemAlloc, zero VRAM/RAM growth; `dn` trailing pad stays zero.
+    pub fn swap_cpu_to_gpu(&mut self, l: usize, e_in: usize, e_out: usize) -> Result<bool> {
+        let lw = &mut self.layers[l];
+        let Some(pbuf) = lw.pinned_cpu_buf.as_mut() else { return Ok(false); };
+        let (pk, ce_gu_desc, ce_gu_unit, ce_dn_desc, ce_dn_unit, ce_gu_os, ce_dn_os) = match &lw.experts[e_in] {
+            ExpertSlot::Cpu(ce) => match ce.packed {
+                Some(pk) => (pk, ce.gu_desc, ce.gu_unit, ce.dn_desc, ce.dn_unit, ce.gu_out_signs.is_some(), ce.dn_out_signs.is_some()),
+                None => return Ok(false),
+            },
+            _ => return Ok(false),
+        };
+        let (ge_gu_ptr, ge_gu_sr, ge_gu_os_p, ge_dn_ptr, ge_dn_sr, ge_dn_in_p, ge_dn_os_p,
+             ge_gu_desc, ge_gu_unit, ge_dn_desc, ge_dn_unit, ge_gu_os, ge_dn_os) = match &lw.experts[e_out] {
+            ExpertSlot::Gpu(ge) => (
+                ge.gu_streams, ge.gu_srow, ge.gu_out_signs,
+                ge.dn_streams, ge.dn_srow, ge.dn_in_signs, ge.dn_out_signs,
+                ge.gu_desc, ge.gu_unit, ge.dn_desc, ge.dn_unit,
+                ge.gu_out_signs.is_some(), ge.dn_out_signs.is_some(),
+            ),
+            _ => return Ok(false),
+        };
+        // Exact layout match guarantees both slots hold byte-for-byte identical sub-buffer sizes.
+        if ce_gu_desc.w != ge_gu_desc.w
+            || ce_dn_desc.w != ge_dn_desc.w
+            || ce_gu_os != ge_gu_os
+            || ce_dn_os != ge_dn_os
+        {
+            return Ok(false);
+        }
+        let Some(ce_gu_cidx) = fitq2_gpu::code_index(ce_gu_desc).map(|x| x as usize) else { return Ok(false); };
+        let Some(ce_dn_cidx) = fitq2_gpu::code_index(ce_dn_desc).map(|x| x as usize) else { return Ok(false); };
+        let gpu = if l < SPLIT_LAYER { &self.g0.gpu } else { &self.g1.gpu };
+        gpu.bind();
+        gpu.sync()?;
+
+        let bswap_copy = |src: &[u8], dst: &mut [u8]| {
+            debug_assert_eq!(src.len(), dst.len());
+            for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                let v = u32::from_ne_bytes([s[0], s[1], s[2], s[3]]).swap_bytes().to_ne_bytes();
+                d.copy_from_slice(&v);
+            }
+        };
+        let bswap_inplace = |buf: &mut [u8]| {
+            for d in buf.chunks_exact_mut(4) {
+                let v = u32::from_ne_bytes([d[0], d[1], d[2], d[3]]).swap_bytes().to_ne_bytes();
+                d.copy_from_slice(&v);
+            }
+        };
+        let bytes_to_f32 = |b: &[u8]| -> Vec<f32> {
+            b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+
+        // 1. Download victim GPU expert sub-buffers (unpadded dn bytes only — trailing zeros stay untouched on GPU).
+        let mut ev_gu = vec![0u8; pk.lens[0]];
+        let mut ev_dn = vec![0u8; pk.lens[1]];
+        let mut ev_gu_sr = vec![0u8; pk.lens[2]];
+        let mut ev_gu_os_b = vec![0u8; pk.lens[3]];
+        let mut ev_dn_sr = vec![0u8; pk.lens[4]];
+        let mut ev_dn_in_b = vec![0u8; pk.lens[5]];
+        let mut ev_dn_os_b = vec![0u8; pk.lens[6]];
+        gpu.dtoh(&mut ev_gu, ge_gu_ptr)?;
+        gpu.dtoh(&mut ev_dn, ge_dn_ptr)?;
+        gpu.dtoh(&mut ev_gu_sr, ge_gu_sr)?;
+        if let Some(p) = ge_gu_os_p { gpu.dtoh(&mut ev_gu_os_b, p)?; }
+        gpu.dtoh(&mut ev_dn_sr, ge_dn_sr)?;
+        gpu.dtoh(&mut ev_dn_in_b, ge_dn_in_p)?;
+        if let Some(p) = ge_dn_os_p { gpu.dtoh(&mut ev_dn_os_b, p)?; }
+        gpu.sync()?;
+
+        // 2. Upload promoted CPU expert (BE -> LE SIMD u32::swap_bytes) into victim's exact GPU arena slot.
+        let pslice = pbuf.as_mut_slice::<u8>();
+        let mut up_buf = vec![0u8; pk.lens[0].max(pk.lens[1])];
+        let s0 = pk.off + pk.offs[0];
+        let s1 = pk.off + pk.offs[1];
+        bswap_copy(&pslice[s0..s0 + pk.lens[0]], &mut up_buf[..pk.lens[0]]);
+        gpu.htod_sync(ge_gu_ptr, &up_buf[..pk.lens[0]])?;
+        bswap_copy(&pslice[s1..s1 + pk.lens[1]], &mut up_buf[..pk.lens[1]]);
+        gpu.htod_sync(ge_dn_ptr, &up_buf[..pk.lens[1]])?;
+        let slice_of = |i: usize| -> &[u8] {
+            let s = pk.off + pk.offs[i];
+            &pslice[s..s + pk.lens[i]]
+        };
+        gpu.htod_sync(ge_gu_sr, slice_of(2))?;
+        if let Some(p) = ge_gu_os_p { gpu.htod_sync(p, slice_of(3))?; }
+        gpu.htod_sync(ge_dn_sr, slice_of(4))?;
+        gpu.htod_sync(ge_dn_in_p, slice_of(5))?;
+        if let Some(p) = ge_dn_os_p { gpu.htod_sync(p, slice_of(6))?; }
+
+        // 3. In-place LE -> BE byte swap on evicted buffers, write straight back into `e_in`'s pinned slot.
+        bswap_inplace(&mut ev_gu);
+        bswap_inplace(&mut ev_dn);
+        let write_slot = |i: usize, data: &[u8], dst_all: &mut [u8]| {
+            let s = pk.off + pk.offs[i];
+            dst_all[s..s + pk.lens[i]].copy_from_slice(data);
+        };
+        write_slot(0, &ev_gu, pslice);
+        write_slot(1, &ev_dn, pslice);
+        write_slot(2, &ev_gu_sr, pslice);
+        if pk.lens[3] > 0 { write_slot(3, &ev_gu_os_b, pslice); }
+        write_slot(4, &ev_dn_sr, pslice);
+        write_slot(5, &ev_dn_in_b, pslice);
+        if pk.lens[6] > 0 { write_slot(6, &ev_dn_os_b, pslice); }
+
+        // 4. Swap metadata slots cleanly.
+        lw.experts[e_in] = ExpertSlot::Gpu(GpuExpert {
+            gu_streams: ge_gu_ptr,
+            gu_srow: ge_gu_sr,
+            gu_out_signs: ge_gu_os_p,
+            gu_desc: ce_gu_desc,
+            gu_code_idx: ce_gu_cidx,
+            gu_unit: ce_gu_unit,
+            dn_streams: ge_dn_ptr,
+            dn_srow: ge_dn_sr,
+            dn_in_signs: ge_dn_in_p,
+            dn_out_signs: ge_dn_os_p,
+            dn_desc: ce_dn_desc,
+            dn_code_idx: ce_dn_cidx,
+            dn_unit: ce_dn_unit,
+        });
+        lw.experts[e_out] = ExpertSlot::Cpu(CpuExpert {
+            gu_desc: ge_gu_desc,
+            gu_tiles: Vec::new(),
+            gu_srow: bytes_to_f32(&ev_gu_sr),
+            gu_out_signs: if ge_gu_os { Some(bytes_to_f32(&ev_gu_os_b)) } else { None },
+            gu_unit: ge_gu_unit,
+            dn_desc: ge_dn_desc,
+            dn_tiles: Vec::new(),
+            dn_srow: bytes_to_f32(&ev_dn_sr),
+            dn_in_signs: bytes_to_f32(&ev_dn_in_b),
+            dn_out_signs: if ge_dn_os { Some(bytes_to_f32(&ev_dn_os_b)) } else { None },
+            dn_unit: ge_dn_unit,
+            packed: Some(pk),
+        });
+        Ok(true)
+    }
+
+    /// Update decaying heat from `expert_counts` deltas and promote up to `max_per_layer` hot CPU misses per layer.
+    pub fn maintain_swaps(
+        &mut self,
+        heat: &mut [Vec<f64>],
+        prev_counts: &mut [Vec<u64>],
+        max_per_layer: usize,
+        min_miss_heat: f64,
+        decay: f64,
+    ) -> Result<usize> {
+        let cur = self.expert_counts.lock().unwrap().clone();
+        let mut total = 0usize;
+        for l in 0..self.cfg.n_layers {
+            let ne = self.cfg.n_experts;
+            for e in 0..ne {
+                let delta = cur[l][e].saturating_sub(prev_counts[l][e]) as f64;
+                prev_counts[l][e] = cur[l][e];
+                heat[l][e] = decay * heat[l][e] + delta;
+            }
+            if max_per_layer == 0 { continue; }
+            let mut want: Vec<usize> = (0..ne)
+                .filter(|&e| matches!(self.layers[l].experts[e], ExpertSlot::Cpu(ref ce) if ce.packed.is_some()) && heat[l][e] >= min_miss_heat)
+                .collect();
+            if want.is_empty() { continue; }
+            let mut victims: Vec<usize> = (0..ne)
+                .filter(|&e| matches!(self.layers[l].experts[e], ExpertSlot::Gpu(_)))
+                .collect();
+            want.sort_by(|&a, &b| heat[l][b].total_cmp(&heat[l][a]));
+            victims.sort_by(|&a, &b| heat[l][a].total_cmp(&heat[l][b]));
+            let mut done = 0usize;
+            let mut vi = 0usize;
+            for e_in in want {
+                if done >= max_per_layer || vi >= victims.len() { break; }
+                let e_out = victims[vi];
+                if heat[l][e_in] <= heat[l][e_out] + 0.5 { break; }
+                if self.swap_cpu_to_gpu(l, e_in, e_out)? {
+                    done += 1;
+                    total += 1;
+                    vi += 1;
+                }
+            }
+        }
+        Ok(total)
+    }
+
     pub fn vram_summary(&self) -> Result<String> {
         let (f0, t0) = self.g0.gpu.mem_info()?;
         let (f1, t1) = self.g1.gpu.mem_info()?;
