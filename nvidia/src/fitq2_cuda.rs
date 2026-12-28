@@ -62,6 +62,11 @@ struct Fitq2Mod {
     deq_i8_fq1p5: Kernel,
     quant_rows_i8_f32: Kernel,
     i32_epilogue_f32: Kernel,
+    m1_batch_fq1: Kernel,
+    m1_batch_fq1p5: Kernel,
+    had128_unrot_batch: Kernel,
+    swiglu_had128_quant_m1_batch: Kernel,
+    unrot_reduce_m1_batch: Kernel,
     m8: [Kernel; 15],
     f32_to_f16: Kernel,
     round_bf16: Kernel,
@@ -165,6 +170,11 @@ impl Fitq2Mod {
             deq_i8_fq1p5: get("fitq2_dequant_to_i8_fq1p5")?,
             quant_rows_i8_f32: get("fitq2_quant_rows_i8_f32")?,
             i32_epilogue_f32: get("fitq2_i32_epilogue_f32")?,
+            m1_batch_fq1: get("fitq2_m1_batch_fq1")?,
+            m1_batch_fq1p5: get("fitq2_m1_batch_fq1p5")?,
+            had128_unrot_batch: get("fitq2_had128_unrot_batch")?,
+            swiglu_had128_quant_m1_batch: get("fitq2_swiglu_had128_quant_m1_batch")?,
+            unrot_reduce_m1_batch: get("fitq2_unrot_reduce_m1_batch")?,
             m8,
             f32_to_f16: get("fitq2_f32_to_f16")?,
             round_bf16: get("fitq2_round_bf16")?,
@@ -1728,7 +1738,7 @@ impl Fitq2CudaModel {
         // fused HMMA for small batches (n_tok < 64), deq_f16+cuBLAS fallback for all other codes!
         let run_tc_mat = |streams_ptr: u64, srow_ptr: u64, x_f32_ptr: u64, out_f32_ptr: u64,
                           cidx: usize, unit: f32, centre: f32, n: usize, k: usize| -> Result<()> {
-            if n_tok >= 64 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
+            if n_tok >= 32 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
                 let n_pad = (n_tok + 3) & !3;
                 let xs_off = (n_pad * k + 255) & !255;
                 let xq_ptr = sc.exp_tc_x16.ptr;
@@ -1756,7 +1766,7 @@ impl Fitq2CudaModel {
                     0,
                     &[Arg::P(out_f32_ptr), Arg::P(xs_ptr), Arg::P(srow_ptr), Arg::F(unit * 0.5f32), Arg::I(n_tok as i32), Arg::I(n as i32)],
                 )
-            } else if n_tok < 64 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
+            } else if n_tok < 32 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
                 launch_f32_to_f16(gpu, fm, x_f32_ptr, sc.exp_tc_x16.ptr, n_tok * k)?;
                 let (kern, bm) = if n_tok <= 16 { (if cidx == 2 { fm.hmma_fq1[0] } else { fm.hmma_fq1p5[0] }, 16usize) }
                                  else if n_tok <= 32 { (if cidx == 2 { fm.hmma_fq1[1] } else { fm.hmma_fq1p5[1] }, 32usize) }
@@ -1950,7 +1960,7 @@ impl Fitq2CudaModel {
 
         let run_stream_mat = |streams_ptr: u64, srow_ptr: u64, x_f32_ptr: u64, out_f32_ptr: u64,
                               cidx: usize, unit: f32, centre: f32, n: usize, k: usize| -> Result<()> {
-            if n_tok >= 64 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
+            if n_tok >= 32 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
                 let n_pad = (n_tok + 3) & !3;
                 let xs_off = (n_pad * k + 255) & !255;
                 let xq_ptr = sc.exp_tc_x16.ptr;
@@ -1978,7 +1988,7 @@ impl Fitq2CudaModel {
                     0,
                     &[Arg::P(out_f32_ptr), Arg::P(xs_ptr), Arg::P(srow_ptr), Arg::F(unit * 0.5f32), Arg::I(n_tok as i32), Arg::I(n as i32)],
                 )
-            } else if n_tok < 64 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
+            } else if n_tok < 32 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
                 launch_f32_to_f16(gpu, fm, x_f32_ptr, sc.exp_tc_x16.ptr, n_tok * k)?;
                 let (kern, bm) = if n_tok <= 16 { (if cidx == 2 { fm.hmma_fq1[0] } else { fm.hmma_fq1p5[0] }, 16usize) }
                                  else if n_tok <= 32 { (if cidx == 2 { fm.hmma_fq1[1] } else { fm.hmma_fq1p5[1] }, 32usize) }
@@ -3029,10 +3039,93 @@ impl Fitq2CudaModel {
                         Arg::I(d as i32), Arg::I(1),
                     ],
                 )?;
-                for (bi, (e, idxs, wts)) in gpu_buckets.iter().enumerate() {
-                    if let ExpertSlot::Gpu(ge) = &lw.experts[*e] {
-                        let wp = sc.exp_wts.ptr + (bi * 4) as u64;
-                        self.run_gpu_expert_chunk(gc, lw, ge, sc.x_f32.ptr, idxs, wts, sc.moe_y.ptr, Some((sc.exp_zero_idx.ptr, wp)))?;
+                // opt16: If all <=6 GPU experts share the same code (fq1=2 or fq1p5=4), run ALL experts in 5 batched launches!
+                #[repr(C)]
+                #[derive(Clone, Copy)]
+                struct M1BatchArgs {
+                    streams: [u64; 6],
+                    srow: [u64; 6],
+                    signs: [u64; 6],
+                    unit: [f32; 6],
+                    centre: [f32; 6],
+                }
+                let ne = gpu_buckets.len();
+                let first_c = match &lw.experts[gpu_buckets[0].0] { ExpertSlot::Gpu(g) => (g.gu_code_idx, g.dn_code_idx), _ => (99, 99) };
+                let can_batch = ne >= 2 && ne <= 6
+                    && (first_c.0 == 2 || first_c.0 == 4)
+                    && (first_c.1 == 2 || first_c.1 == 4)
+                    && gpu_buckets.iter().all(|(e, _, _)| match &lw.experts[*e] {
+                        ExpertSlot::Gpu(g) => g.gu_code_idx == first_c.0 && g.dn_code_idx == first_c.1,
+                        _ => false,
+                    });
+                if can_batch {
+                    let gu_n = 2 * c.inter;
+                    let mut gu_args = M1BatchArgs { streams: [0; 6], srow: [0; 6], signs: [0; 6], unit: [0.0; 6], centre: [0.0; 6] };
+                    let mut dn_args = M1BatchArgs { streams: [0; 6], srow: [0; 6], signs: [0; 6], unit: [0.0; 6], centre: [0.0; 6] };
+                    let mut dn_out_args = M1BatchArgs { streams: [0; 6], srow: [0; 6], signs: [0; 6], unit: [0.0; 6], centre: [0.0; 6] };
+                    let mut any_gu_out = false;
+                    for (bi, (e, _, _)) in gpu_buckets.iter().enumerate() {
+                        if let ExpertSlot::Gpu(ge) = &lw.experts[*e] {
+                            gu_args.streams[bi] = ge.gu_streams;
+                            gu_args.srow[bi] = ge.gu_srow;
+                            gu_args.signs[bi] = ge.gu_out_signs.unwrap_or(0);
+                            if ge.gu_out_signs.is_some() { any_gu_out = true; }
+                            gu_args.unit[bi] = ge.gu_unit;
+                            gu_args.centre[bi] = ge.gu_desc.centre;
+                            dn_args.streams[bi] = ge.dn_streams;
+                            dn_args.srow[bi] = ge.dn_srow;
+                            dn_args.signs[bi] = ge.dn_in_signs;
+                            dn_args.unit[bi] = ge.dn_unit;
+                            dn_args.centre[bi] = ge.dn_desc.centre;
+                            dn_out_args.signs[bi] = ge.dn_out_signs.unwrap_or(0);
+                        }
+                    }
+                    let gu_k = if first_c.0 == 2 { fm.m1_batch_fq1 } else { fm.m1_batch_fq1p5 };
+                    let dn_k = if first_c.1 == 2 { fm.m1_batch_fq1 } else { fm.m1_batch_fq1p5 };
+                    let (z, os_gu, os_dn) = (0usize, gu_n, d);
+                    let (as_dn, ss_dn, cs_dn) = (DOWN_PAD_K / 4, DOWN_PAD_K / 128, 1usize);
+                    // 1. ALL gate_up in 1 launch (grid = (gu_n/32, ne))
+                    gpu.launch(gu_k, ((gu_n / 32) as u32, ne as u32, 1), 128, 0, &[
+                        Arg::Raw(&gu_args as *const M1BatchArgs as usize),
+                        Arg::P(sc.exp_gu_a32.ptr), Arg::P(sc.exp_gu_scales.ptr), Arg::P(sc.exp_gu_ct.ptr),
+                        Arg::I(gu_n as i32), Arg::I(d as i32),
+                        Arg::Raw(&z as *const usize as usize), Arg::Raw(&z as *const usize as usize), Arg::Raw(&z as *const usize as usize),
+                        Arg::Raw(&os_gu as *const usize as usize), Arg::P(sc.exp_gu_out.ptr),
+                    ])?;
+                    // 2. Optional gu out_signs unrotate in 1 launch
+                    if any_gu_out {
+                        gpu.launch(fm.had128_unrot_batch, ((gu_n / 128) as u32, ne as u32, 1), 128, 0, &[
+                            Arg::P(sc.exp_gu_out.ptr), Arg::Raw(&gu_args as *const M1BatchArgs as usize),
+                            Arg::I(gu_n as i32), Arg::Raw(&os_gu as *const usize as usize),
+                        ])?;
+                    }
+                    // 3. Zero ct[0..ne] + ALL swiglu_had128_quant_m1 in 1 launch (120 blocks vs 20!)
+                    gpu.launch(fm.zero_f64, (1, 1, 1), 32, 0, &[Arg::P(sc.exp_ct.ptr), Arg::I(ne as i32)])?;
+                    gpu.launch(fm.swiglu_had128_quant_m1_batch, ((DOWN_PAD_K / 128) as u32, ne as u32, 1), 128, 0, &[
+                        Arg::P(sc.exp_gu_out.ptr), Arg::P(sc.exp_wts.ptr),
+                        Arg::Raw(&dn_args as *const M1BatchArgs as usize),
+                        Arg::P(sc.exp_a32.ptr), Arg::P(sc.exp_scales.ptr), Arg::P(sc.exp_suma.ptr), Arg::P(sc.exp_ct.ptr),
+                        Arg::I(c.inter as i32), Arg::I(DOWN_PAD_K as i32), Arg::F(c.swiglu_limit),
+                    ])?;
+                    // 4. ALL down in 1 launch (960 blocks on 68 SMs — kills 65% tail wave!)
+                    gpu.launch(dn_k, ((d / 32) as u32, ne as u32, 1), 128, 0, &[
+                        Arg::Raw(&dn_args as *const M1BatchArgs as usize),
+                        Arg::P(sc.exp_a32.ptr), Arg::P(sc.exp_scales.ptr), Arg::P(sc.exp_ct.ptr),
+                        Arg::I(d as i32), Arg::I(DOWN_PAD_K as i32),
+                        Arg::Raw(&as_dn as *const usize as usize), Arg::Raw(&ss_dn as *const usize as usize), Arg::Raw(&cs_dn as *const usize as usize),
+                        Arg::Raw(&os_dn as *const usize as usize), Arg::P(sc.exp_dn_out.ptr),
+                    ])?;
+                    // 5. ALL dn out_signs unrotate + reduce into moe_y in 1 launch!
+                    gpu.launch(fm.unrot_reduce_m1_batch, ((d / 128) as u32, 1, 1), 128, 0, &[
+                        Arg::P(sc.exp_dn_out.ptr), Arg::Raw(&dn_out_args as *const M1BatchArgs as usize),
+                        Arg::P(sc.moe_y.ptr), Arg::I(d as i32), Arg::I(ne as i32),
+                    ])?;
+                } else {
+                    for (bi, (e, idxs, wts)) in gpu_buckets.iter().enumerate() {
+                        if let ExpertSlot::Gpu(ge) = &lw.experts[*e] {
+                            let wp = sc.exp_wts.ptr + (bi * 4) as u64;
+                            self.run_gpu_expert_chunk(gc, lw, ge, sc.x_f32.ptr, idxs, wts, sc.moe_y.ptr, Some((sc.exp_zero_idx.ptr, wp)))?;
+                        }
                     }
                 }
             } else {

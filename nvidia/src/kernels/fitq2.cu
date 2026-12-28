@@ -2801,3 +2801,253 @@ fitq2_i32_epilogue_f32(void* __restrict__ y_buf, const float* __restrict__ x_s,
   float sc = x_s[r] * __ldg(s_row + c) * unit_half;
   reinterpret_cast<float*>(y_buf)[idx] = (float)iv * sc;
 }
+
+// ---------------------------------------------------------------------------
+// opt16: Multi-expert batched B=1 decode (grid.y = n_exp <= 6 in ONE launch!)
+// Kills ~36 launches/layer (1,680 -> 240/tok!), eliminates the 65% down tail wave
+// (160 -> 960 blocks on 68 SMs) and 29% swiglu_had128_quant SM util (20 -> 120 blocks)!
+// ---------------------------------------------------------------------------
+struct __align__(8) M1BatchArgs {
+  const uint32_t* streams[6];
+  const float* srow[6];
+  const float* signs[6];
+  float unit[6];
+  float centre[6];
+};
+
+template <int CODE, int WARPS>
+__device__ __forceinline__ void
+fitq2_m1_x2_batch_impl(M1BatchArgs args,
+                       const uint32_t* __restrict__ a32_base,
+                       const float* __restrict__ scales_base,
+                       const double* __restrict__ ct_base,
+                       int N, int K,
+                       size_t a32_stride, size_t scales_stride, size_t ct_stride,
+                       size_t out_stride,
+                       float* __restrict__ out_base) {
+  constexpr int W = (CODE == 2) ? 8 : 12;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int i = (blockIdx.x << 1);
+  const int e = blockIdx.y;
+  const int num_ntiles = N >> 4;
+  const int ntg = K >> 4;
+  const uint32_t* wtiles = args.streams[e];
+  const float* s_row = args.srow[e];
+  const float unit = args.unit[e];
+  const float centre = args.centre[e];
+  const uint32_t* a32 = a32_base + (size_t)e * a32_stride;
+  const float* scales = scales_base + (size_t)e * scales_stride;
+  const double* centre_term = ct_base + (size_t)e * ct_stride;
+  float* out = out_base + (size_t)e * out_stride;
+
+  const int per = ntg / WARPS;
+  const int j0 = warp * per;
+  const int row = lane >> 1;
+  const int half = lane & 1;
+  int idx1, nxt1, off1;
+  uint32_t K0v1, K1v1;
+  step_params<CODE>(lane, idx1, nxt1, off1, K0v1, K1v1);
+  __shared__ double smem[WARPS][16][2];
+  const size_t stride_j = (size_t)num_ntiles * W;
+  uint32_t cur[2][2], nxtb[2][2];
+  #pragma unroll
+  for (int s = 0; s < 2; s++) {
+    const uint32_t* wp = wtiles + (size_t)(j0 >> 3) * (8 * num_ntiles * W) + (size_t)(i + s) * W;
+    cur[s][0] = __ldg(wp + idx1); cur[s][1] = __ldg(wp + nxt1);
+    if (j0 + 1 < j0 + per) {
+      nxtb[s][0] = __ldg(wp + stride_j + idx1); nxtb[s][1] = __ldg(wp + stride_j + nxt1);
+    } else { nxtb[s][0] = cur[s][0]; nxtb[s][1] = cur[s][1]; }
+  }
+  const uint32_t* ap = a32 + (size_t)j0 * 4;
+  double my_acc[2] = {0.0, 0.0};
+  for (int kb = j0 >> 3; kb < (j0 + per) >> 3; kb++) {
+    int acc[2] = {0, 0};
+    #pragma unroll
+    for (int kt = 0; kt < 8; kt++) {
+      #pragma unroll
+      for (int s = 0; s < 2; s++) {
+        uint32_t p0 = cur[s][0], p1 = cur[s][1];
+        const int abs_kt = (kb << 3) + kt;
+        if (abs_kt + 2 < j0 + per) {
+          const uint32_t* wp = wtiles + (size_t)((abs_kt + 2) >> 3) * (8 * num_ntiles * W)
+                               + (size_t)((abs_kt + 2) & 7) * num_ntiles * W + (size_t)(i + s) * W;
+          p0 = __ldg(wp + idx1); p1 = __ldg(wp + nxt1);
+        }
+        uint32_t q1 = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, 0);
+        uint32_t q2 = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, 1);
+        acc[s] = __dp4a((int)q1, (int)__ldg(ap + 2 * half), acc[s]);
+        acc[s] = __dp4a((int)q2, (int)__ldg(ap + 2 * half + 1), acc[s]);
+        cur[s][0] = nxtb[s][0]; cur[s][1] = nxtb[s][1];
+        nxtb[s][0] = p0; nxtb[s][1] = p1;
+      }
+      ap += 4;
+    }
+    #pragma unroll
+    for (int s = 0; s < 2; s++) {
+      acc[s] += __shfl_xor_sync(0xffffffffu, acc[s], 1);
+      if (half == 0) my_acc[s] += (double)__ldg(scales + kb) * (double)acc[s];
+    }
+  }
+  if (half == 0) {
+    smem[warp][row][0] = my_acc[0];
+    smem[warp][row][1] = my_acc[1];
+  }
+  __syncthreads();
+  for (int idx = threadIdx.x; idx < 32; idx += (int)blockDim.x) {
+    int s = idx >> 4, r = idx & 15;
+    double sum = 0.0;
+    #pragma unroll
+    for (int w2 = 0; w2 < WARPS; w2++) sum += smem[w2][r][s];
+    float sr = __ldg(s_row + (size_t)(i + s) * 16 + r);
+    out[(size_t)(i + s) * 16 + r] = (float)(sr * unit * (sum - (double)centre * centre_term[0]));
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_m1_batch_fq1(M1BatchArgs args, const uint32_t* a, const float* sc, const double* ct,
+                   int N, int K, size_t as, size_t ss, size_t cs, size_t os, float* o) {
+  fitq2_m1_x2_batch_impl<2, 4>(args, a, sc, ct, N, K, as, ss, cs, os, o);
+}
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_m1_batch_fq1p5(M1BatchArgs args, const uint32_t* a, const float* sc, const double* ct,
+                     int N, int K, size_t as, size_t ss, size_t cs, size_t os, float* o) {
+  fitq2_m1_x2_batch_impl<4, 4>(args, a, sc, ct, N, K, as, ss, cs, os, o);
+}
+
+// Batched unrotate (sign_first = 0: y = s_out * H_128(x)) across n_exp <= 6 experts in ONE launch!
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_had128_unrot_batch(float* __restrict__ buf, M1BatchArgs args, int cols, size_t row_stride) {
+  __shared__ float sh[128];
+  const int b = blockIdx.x;
+  const int e = blockIdx.y;
+  const float* signs = args.signs[e];
+  if (signs == nullptr) return;
+  const int t = threadIdx.x;
+  const int off = b * 128 + t;
+  if (off >= cols) return;
+  float* xp = buf + (size_t)e * row_stride;
+  sh[t] = xp[off];
+  __syncthreads();
+  for (int step = 1; step < 128; step <<= 1) {
+    int mate = t ^ step;
+    float o = sh[mate];
+    __syncthreads();
+    sh[t] = (t < mate) ? (sh[t] + o) : (o - sh[t]);
+    __syncthreads();
+  }
+  xp[off] = sh[t] * 0.08838834764831845f * __ldg(signs + off);
+}
+
+// Batched M=1 SwiGLU + dn_in_signs + H_128 + A8 block-128 quant + atomicAdd(ct[e])!
+// Grid: (pad_k/128, n_exp, 1) -> 120 blocks on 68 SMs instead of 20 blocks (29% GPU util)!
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_swiglu_had128_quant_m1_batch(const float* __restrict__ gu_base,
+                                   const float* __restrict__ wts,
+                                   M1BatchArgs args,
+                                   unsigned int* __restrict__ a32_base,
+                                   float* __restrict__ scales_base,
+                                   int* __restrict__ suma_base,
+                                   double* __restrict__ ct_base,
+                                   int inter, int pad_k, float lim) {
+  __shared__ float sh[128];
+  __shared__ float sh_abs[128];
+  __shared__ int sh_q[128];
+  __shared__ int s_sum[4];
+  const int b = blockIdx.x;
+  const int e = blockIdx.y;
+  const int t = threadIdx.x;
+  const int off = b * 128 + t;
+  if (off >= pad_k) return;
+  const float* gu = gu_base + (size_t)e * (2 * inter);
+  const float* dn_in_signs = args.signs[e];
+  unsigned int* a32_out = a32_base + (size_t)e * (pad_k >> 2);
+  float* scales_out = scales_base + (size_t)e * (pad_k >> 7);
+  int* suma_out = suma_base + (size_t)e * (pad_k >> 7);
+  double* ct_out = ct_base + e;
+  const float wt = __ldg(wts + e);
+  const float inv_s = 0.08838834764831845f;
+
+  float v = 0.0f;
+  if (off < inter) {
+    float g = fminf(__ldg(gu + off), lim);
+    float u = fminf(fmaxf(__ldg(gu + inter + off), -lim), lim);
+    float m = fq2_round_bf16_d((g / (1.0f + expf(-g))) * u * wt);
+    v = m * __ldg(dn_in_signs + off);
+  }
+  sh[t] = v;
+  __syncthreads();
+  for (int step = 1; step < 128; step <<= 1) {
+    int mate = t ^ step;
+    float o = sh[mate];
+    __syncthreads();
+    sh[t] = (t < mate) ? (sh[t] + o) : (o - sh[t]);
+    __syncthreads();
+  }
+  float rot = sh[t] * inv_s;
+  sh_abs[t] = fabsf(rot);
+  __syncthreads();
+  for (int s = 64; s > 0; s >>= 1) {
+    if (t < s) sh_abs[t] = fmaxf(sh_abs[t], sh_abs[t + s]);
+    __syncthreads();
+  }
+  float amax = fmaxf(sh_abs[0], 1e-8f);
+  float scale = amax / 127.0f;
+  float s_inv = 127.0f / amax;
+  int q = (int)fminf(127.0f, fmaxf(-127.0f, rintf(rot * s_inv)));
+  sh_q[t] = q;
+  __syncthreads();
+  if (t < 32) {
+    unsigned int w = ((unsigned int)(sh_q[t * 4 + 0] & 0xFF))
+                   | ((unsigned int)(sh_q[t * 4 + 1] & 0xFF) << 8)
+                   | ((unsigned int)(sh_q[t * 4 + 2] & 0xFF) << 16)
+                   | ((unsigned int)(sh_q[t * 4 + 3] & 0xFF) << 24);
+    a32_out[b * 32 + t] = w;
+  }
+  int lane = t & 31, wid = t >> 5;
+  int qs = q;
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) qs += __shfl_xor_sync(0xffffffffu, qs, o);
+  if (lane == 0) s_sum[wid] = qs;
+  __syncthreads();
+  if (t == 0) {
+    int total_sum = s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3];
+    scales_out[b] = scale;
+    suma_out[b] = total_sum;
+    atomicAdd(ct_out, (double)total_sum * (double)scale);
+  }
+}
+
+// Fused unrotate + sum ALL n_exp <= 6 experts' down outputs into moe_y in ONE launch!
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_unrot_reduce_m1_batch(const float* __restrict__ dn_base,
+                            M1BatchArgs args,
+                            float* __restrict__ moe_y,
+                            int dim, int n_exp) {
+  __shared__ float sh[128];
+  const int b = blockIdx.x;
+  const int t = threadIdx.x;
+  const int off = b * 128 + t;
+  if (off >= dim) return;
+  float acc = 0.0f;
+  for (int e = 0; e < n_exp; e++) {
+    const float* xp = dn_base + (size_t)e * dim;
+    const float* signs = args.signs[e];
+    if (signs != nullptr) {
+      sh[t] = xp[off];
+      __syncthreads();
+      for (int step = 1; step < 128; step <<= 1) {
+        int mate = t ^ step;
+        float o = sh[mate];
+        __syncthreads();
+        sh[t] = (t < mate) ? (sh[t] + o) : (o - sh[t]);
+        __syncthreads();
+      }
+      acc += sh[t] * 0.08838834764831845f * __ldg(signs + off);
+      __syncthreads();
+    } else {
+      acc += xp[off];
+    }
+  }
+  moe_y[off] += acc;
+}
