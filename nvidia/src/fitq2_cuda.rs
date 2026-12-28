@@ -1771,7 +1771,7 @@ impl Fitq2CudaModel {
         // fused HMMA for small batches (n_tok < 64), deq_f16+cuBLAS fallback for all other codes!
         let run_tc_mat = |streams_ptr: u64, srow_ptr: u64, x_f32_ptr: u64, out_f32_ptr: u64,
                           cidx: usize, unit: f32, centre: f32, n: usize, k: usize| -> Result<()> {
-            if n_tok >= 32 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
+            if n_tok >= 9 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
                 let n_pad = (n_tok + 3) & !3;
                 let xs_off = (n_pad * k + 255) & !255;
                 let xq_ptr = sc.exp_tc_x16.ptr;
@@ -1799,7 +1799,7 @@ impl Fitq2CudaModel {
                     0,
                     &[Arg::P(out_f32_ptr), Arg::P(xs_ptr), Arg::P(srow_ptr), Arg::F(unit * 0.5f32), Arg::I(n_tok as i32), Arg::I(n as i32)],
                 )
-            } else if n_tok < 32 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
+            } else if n_tok < 9 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
                 launch_f32_to_f16(gpu, fm, x_f32_ptr, sc.exp_tc_x16.ptr, n_tok * k)?;
                 let (kern, bm) = if n_tok <= 16 { (if cidx == 2 { fm.hmma_fq1[0] } else { fm.hmma_fq1p5[0] }, 16usize) }
                                  else if n_tok <= 32 { (if cidx == 2 { fm.hmma_fq1[1] } else { fm.hmma_fq1p5[1] }, 32usize) }
@@ -1993,7 +1993,7 @@ impl Fitq2CudaModel {
 
         let run_stream_mat = |streams_ptr: u64, srow_ptr: u64, x_f32_ptr: u64, out_f32_ptr: u64,
                               cidx: usize, unit: f32, centre: f32, n: usize, k: usize| -> Result<()> {
-            if n_tok >= 32 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
+            if n_tok >= 9 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
                 let n_pad = (n_tok + 3) & !3;
                 let xs_off = (n_pad * k + 255) & !255;
                 let xq_ptr = sc.exp_tc_x16.ptr;
@@ -2021,7 +2021,7 @@ impl Fitq2CudaModel {
                     0,
                     &[Arg::P(out_f32_ptr), Arg::P(xs_ptr), Arg::P(srow_ptr), Arg::F(unit * 0.5f32), Arg::I(n_tok as i32), Arg::I(n as i32)],
                 )
-            } else if n_tok < 32 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
+            } else if n_tok < 9 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
                 launch_f32_to_f16(gpu, fm, x_f32_ptr, sc.exp_tc_x16.ptr, n_tok * k)?;
                 let (kern, bm) = if n_tok <= 16 { (if cidx == 2 { fm.hmma_fq1[0] } else { fm.hmma_fq1p5[0] }, 16usize) }
                                  else if n_tok <= 32 { (if cidx == 2 { fm.hmma_fq1[1] } else { fm.hmma_fq1p5[1] }, 32usize) }
@@ -3305,41 +3305,48 @@ impl Fitq2CudaModel {
                     }
                 }
                 if !m8_jobs.is_empty() {
-                    // opt18: Batch uniform-idxs M=8 experts (chunks of <=6) using idle dense_w_f16 scratch (3.9 MiB / 88 MiB, ZERO extra VRAM!)
-                    // Fixes 12.5% SM occupancy (72/80 blocks -> 864/960 blocks!) and cuts ~60 launches/6-exp -> ~7!
-                    let first_ci = m8_jobs[0].1;
-                    let uniform_nv = first_ci.len();
-                    let first_c = match &lw.experts[m8_jobs[0].0] { ExpertSlot::Gpu(g) => (g.gu_code_idx, g.dn_code_idx), _ => (99, 99) };
-                    let can_m8_batch = uniform_nv >= 2 && uniform_nv <= 8
-                        && (first_c.0 == 2 || first_c.0 == 4)
-                        && (first_c.1 == 2 || first_c.1 == 4)
-                        && m8_jobs.iter().all(|&(e, ci, _)| {
-                            ci == first_ci && match &lw.experts[e] {
-                                ExpertSlot::Gpu(g) => g.gu_code_idx == first_c.0 && g.dn_code_idx == first_c.1,
-                                _ => false,
+                    // opt25: Group m8_jobs by (ci, gu_code, dn_code) so ANY >=2 experts sharing tokens use
+                    // batched m8_batch (864/960 blocks!) even when other experts in the layer diverge!
+                    let mut grouped: Vec<((&[i32], usize, usize), Vec<(usize, &[i32], &[f32])>)> = Vec::new();
+                    let mut leftovers: Vec<(usize, &[i32], &[f32])> = Vec::new();
+                    for job in &m8_jobs {
+                        let (e, ci, _) = *job;
+                        let (gc_i, dc_i) = match &lw.experts[e] { ExpertSlot::Gpu(g) => (g.gu_code_idx, g.dn_code_idx), _ => (99, 99) };
+                        if ci.len() >= 2 && ci.len() <= 8 && (gc_i == 2 || gc_i == 4) && (dc_i == 2 || dc_i == 4) {
+                            if let Some((_, v)) = grouped.iter_mut().find(|(k, _)| *k == (ci, gc_i, dc_i)) {
+                                v.push(*job);
+                            } else {
+                                grouped.push(((ci, gc_i, dc_i), vec![*job]));
                             }
-                        });
-                    if can_m8_batch {
-                        let a256 = |x: usize| (x + 255) & !255;
-                        let gu_n = 2 * c.inter;
-                        let mut boff = 0usize;
-                        let mut carve = |bytes: usize| -> u64 {
-                            let p = sc.dense_w_f16.ptr + boff as u64;
-                            boff += a256(bytes);
-                            p
-                        };
-                        let gu_out_b = carve(6 * 8 * gu_n * 4);
-                        let mid_b    = carve(6 * 8 * c.inter * 4);
-                        let rot_b    = carve(6 * 8 * DOWN_PAD_K * 4);
-                        let a32_b    = carve(6 * 8 * (DOWN_PAD_K / 4) * 4);
-                        let bp_b     = carve(6 * 8 * (DOWN_PAD_K / 16) * 32 * 4);
-                        let sc_b     = carve(6 * 8 * (DOWN_PAD_K / 128) * 4);
-                        let sm_b     = carve(6 * 8 * (DOWN_PAD_K / 128) * 4);
-                        let ct_b     = carve(6 * 8 * 8);
-                        let dn_out_b = carve(6 * 8 * d * 4);
-                        debug_assert!(boff <= sc.dense_w_f16.bytes);
-
-                        // Prep shared gu input [m_pad=8, d] ONCE for ALL experts in this layer!
+                        } else {
+                            leftovers.push(*job);
+                        }
+                    }
+                    let mut bat_groups: Vec<((&[i32], usize, usize), Vec<(usize, &[i32], &[f32])>)> = Vec::new();
+                    for (k, v) in grouped {
+                        if v.len() >= 2 { bat_groups.push((k, v)); } else { leftovers.extend(v); }
+                    }
+                    let a256 = |x: usize| (x + 255) & !255;
+                    let gu_n = 2 * c.inter;
+                    let mut boff = 0usize;
+                    let mut carve = |bytes: usize| -> u64 {
+                        let p = sc.dense_w_f16.ptr + boff as u64;
+                        boff += a256(bytes);
+                        p
+                    };
+                    let gu_out_b = carve(6 * 8 * gu_n * 4);
+                    let mid_b    = carve(6 * 8 * c.inter * 4);
+                    let rot_b    = carve(6 * 8 * DOWN_PAD_K * 4);
+                    let a32_b    = carve(6 * 8 * (DOWN_PAD_K / 4) * 4);
+                    let bp_b     = carve(6 * 8 * (DOWN_PAD_K / 16) * 32 * 4);
+                    let sc_b     = carve(6 * 8 * (DOWN_PAD_K / 128) * 4);
+                    let sm_b     = carve(6 * 8 * (DOWN_PAD_K / 128) * 4);
+                    let ct_b     = carve(6 * 8 * 8);
+                    let dn_out_b = carve(6 * 8 * d * 4);
+                    debug_assert!(boff <= sc.dense_w_f16.bytes);
+                    for ((first_ci, c0, c1), grp) in bat_groups {
+                        let uniform_nv = first_ci.len();
+                        // Prep shared gu input [m_pad=8, d] ONCE for ALL experts in this group!
                         let mut idx_pad = [0i32; 8];
                         for k in 0..uniform_nv { idx_pad[k] = first_ci[k]; }
                         gpu.htod_sync(sc.exp_idx.ptr, &idx_pad)?;
@@ -3357,11 +3364,11 @@ impl Fitq2CudaModel {
                             Arg::P(sc.exp_scales.ptr), Arg::P(sc.exp_suma.ptr), Arg::P(sc.exp_ct.ptr),
                             Arg::I(d as i32), Arg::I(8),
                         ])?;
-                        let gu_k = if first_c.0 == 2 { fm.m8_batch_fq1 } else { fm.m8_batch_fq1p5 };
-                        let dn_k = if first_c.1 == 2 { fm.m8_batch_fq1 } else { fm.m8_batch_fq1p5 };
+                        let gu_k = if c0 == 2 { fm.m8_batch_fq1 } else { fm.m8_batch_fq1p5 };
+                        let dn_k = if c1 == 2 { fm.m8_batch_fq1 } else { fm.m8_batch_fq1p5 };
                         let (z, os_gu, os_dn) = (0usize, 8 * gu_n, 8 * d);
                         let (bs_dn, ss_dn, cs_dn) = (8 * (DOWN_PAD_K / 16) * 32, 8 * (DOWN_PAD_K / 128), 8usize);
-                        for blk in m8_jobs.chunks(6) {
+                        for blk in grp.chunks(6) {
                             let ne = blk.len();
                             let mut gu_args = M1BatchArgs { streams: [0; 6], srow: [0; 6], signs: [0; 6], unit: [0.0; 6], centre: [0.0; 6] };
                             let mut dn_args = M1BatchArgs { streams: [0; 6], srow: [0; 6], signs: [0; 6], unit: [0.0; 6], centre: [0.0; 6] };
@@ -3384,7 +3391,6 @@ impl Fitq2CudaModel {
                                 for k in 0..wi.len() { wts_blk[bi * 8 + k] = wi[k]; }
                             }
                             gpu.htod_sync(sc.exp_wts_all.ptr, &wts_blk[..ne * 8])?;
-                            // 1. ALL ne gate_up in 1 launch (grid = (gu_n/32, ne) -> up to 864 blocks!)
                             gpu.launch(gu_k, ((gu_n / 32) as u32, ne as u32, 1), 128, 0, &[
                                 Arg::Raw(&gu_args as *const M1BatchArgs as usize),
                                 Arg::P(sc.exp_bp.ptr), Arg::P(sc.exp_scales.ptr), Arg::P(sc.exp_ct.ptr),
@@ -3418,7 +3424,6 @@ impl Fitq2CudaModel {
                                     Arg::I(DOWN_PAD_K as i32), Arg::I(8),
                                 ])?;
                             }
-                            // 2. ALL ne down in 1 launch (grid = (d/32, ne) -> up to 960 blocks!)
                             gpu.launch(dn_k, ((d / 32) as u32, ne as u32, 1), 128, 0, &[
                                 Arg::Raw(&dn_args as *const M1BatchArgs as usize),
                                 Arg::P(bp_b), Arg::P(sc_b), Arg::P(ct_b),
@@ -3437,11 +3442,12 @@ impl Fitq2CudaModel {
                                 Arg::I(ne as i32), Arg::I(uniform_nv as i32), Arg::I(d as i32),
                             ])?;
                         }
-                    } else {
-                        let mut flat_idx: Vec<i32> = Vec::with_capacity(m8_jobs.len() * 8);
-                        let mut flat_wts: Vec<f32> = Vec::with_capacity(m8_jobs.len() * 8);
-                        let mut offs: Vec<usize> = Vec::with_capacity(m8_jobs.len());
-                        for &(_, ci, wi) in &m8_jobs {
+                    }
+                    if !leftovers.is_empty() {
+                        let mut flat_idx: Vec<i32> = Vec::with_capacity(leftovers.len() * 8);
+                        let mut flat_wts: Vec<f32> = Vec::with_capacity(leftovers.len() * 8);
+                        let mut offs: Vec<usize> = Vec::with_capacity(leftovers.len());
+                        for &(_, ci, wi) in &leftovers {
                             let m_pad = if ci.len() == 1 { 1 } else { 8 };
                             offs.push(flat_idx.len());
                             for k in 0..m_pad {
@@ -3454,7 +3460,7 @@ impl Fitq2CudaModel {
                             gpu.htod_sync(sc.exp_idx_all.ptr, &flat_idx)?;
                             gpu.htod_sync(sc.exp_wts_all.ptr, &flat_wts)?;
                         }
-                        for (ji, &(e, ci, wi)) in m8_jobs.iter().enumerate() {
+                        for (ji, &(e, ci, wi)) in leftovers.iter().enumerate() {
                             if let ExpertSlot::Gpu(ge) = &lw.experts[e] {
                                 let pre = if use_batched {
                                     Some((sc.exp_idx_all.ptr + (offs[ji] * 4) as u64, sc.exp_wts_all.ptr + (offs[ji] * 4) as u64))
