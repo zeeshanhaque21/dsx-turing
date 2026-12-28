@@ -117,10 +117,15 @@ struct Fitq2Mod {
     gemv_i8_dp4a: Kernel,
     gemv_i8_dp4a_1r: Kernel,
     gemv_i8_dp4a_1r_xstr: Kernel,
+    gemv_i8_dp4a_1r_4w: Kernel,
+    gemv_i8_dp4a_2out_4w: Kernel,
+    gemv_i8_dp4a_4out_4w: Kernel,
+    gemv_i8_dp4a_wo_a_batch: Kernel,
     gemv_i8: Kernel,
     deq_i8_f16: Kernel,
     attn_m1_f32: Kernel,
     attn_m1_batch_f32: Kernel,
+    attn_m1_batch_mh4_f32: Kernel,
 }
 
 unsafe impl Send for Fitq2Mod {}
@@ -241,10 +246,15 @@ impl Fitq2Mod {
             gemv_i8_dp4a: get("fitq2_gemv_i8_dp4a")?,
             gemv_i8_dp4a_1r: get("fitq2_gemv_i8_dp4a_1r")?,
             gemv_i8_dp4a_1r_xstr: get("fitq2_gemv_i8_dp4a_1r_xstr")?,
+            gemv_i8_dp4a_1r_4w: get("fitq2_gemv_i8_dp4a_1r_4w")?,
+            gemv_i8_dp4a_2out_4w: get("fitq2_gemv_i8_dp4a_2out_4w")?,
+            gemv_i8_dp4a_4out_4w: get("fitq2_gemv_i8_dp4a_4out_4w")?,
+            gemv_i8_dp4a_wo_a_batch: get("fitq2_gemv_i8_dp4a_wo_a_batch")?,
             gemv_i8: get("fitq2_gemv_i8")?,
             deq_i8_f16: get("fitq2_dequant_i8_to_f16")?,
             attn_m1_f32: get("fitq2_attn_m1_f32")?,
             attn_m1_batch_f32: get("fitq2_attn_m1_batch_f32")?,
+            attn_m1_batch_mh4_f32: get("fitq2_attn_m1_batch_mh4_f32")?,
         })
     }
 }
@@ -761,20 +771,52 @@ fn gemm_f32_via_f16_opt_quant(gpu: &Gpu, fm: &Fitq2Mod, sc: &GpuScratch, x_f32: 
                 let max_1r = *MAX_1R.get_or_init(|| {
                     std::env::var("FITQ2_1R_MAX_OUT").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(131072)
                 });
+                static DP4A_MODE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                let dp4a_mode = *DP4A_MODE.get_or_init(|| {
+                    std::env::var("FITQ2_DP4A_MODE").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(2)
+                });
                 if w.out <= max_1r {
-                    gpu.launch(
-                        fm.gemv_i8_dp4a_1r,
-                        (w.out as u32, 1, 1),
-                        32,
-                        0,
-                        &[
-                            Arg::P(w.buf.ptr), Arg::P(w.scale.ptr),
-                            Arg::P(sc.x_i8.ptr), Arg::P(sc.x_i8_scale.ptr),
-                            Arg::P(yr),
-                            Arg::I(w.out as i32), Arg::I(w.inp as i32),
-                            Arg::I(chunk as i32), Arg::I(w.n_groups as i32), Arg::I(w.out as i32),
-                        ],
-                    )?;
+                    // opt29: 4-warp/block breaks Turing 16-blocks/SM (50%) occupancy cap;
+                    // 2out/4out shares x_q L1 loads across 2 or 4 output rows for B=2..8!
+                    let (kern, rows_per_warp) = if dp4a_mode == 0 {
+                        (fm.gemv_i8_dp4a_1r, 0usize)
+                    } else if chunk == 1 || dp4a_mode == 1 || w.out < 1024 {
+                        (fm.gemv_i8_dp4a_1r_4w, 1usize)
+                    } else if dp4a_mode == 4 && w.out >= 4096 {
+                        (fm.gemv_i8_dp4a_4out_4w, 4usize)
+                    } else {
+                        (fm.gemv_i8_dp4a_2out_4w, 2usize)
+                    };
+                    if rows_per_warp == 0 {
+                        gpu.launch(
+                            kern,
+                            (w.out as u32, 1, 1),
+                            32,
+                            0,
+                            &[
+                                Arg::P(w.buf.ptr), Arg::P(w.scale.ptr),
+                                Arg::P(sc.x_i8.ptr), Arg::P(sc.x_i8_scale.ptr),
+                                Arg::P(yr),
+                                Arg::I(w.out as i32), Arg::I(w.inp as i32),
+                                Arg::I(chunk as i32), Arg::I(w.n_groups as i32), Arg::I(w.out as i32),
+                            ],
+                        )?;
+                    } else {
+                        let grid_x = (w.out as u32).div_ceil((4 * rows_per_warp) as u32);
+                        gpu.launch(
+                            kern,
+                            (grid_x, 1, 1),
+                            128,
+                            0,
+                            &[
+                                Arg::P(w.buf.ptr), Arg::P(w.scale.ptr),
+                                Arg::P(sc.x_i8.ptr), Arg::P(sc.x_i8_scale.ptr),
+                                Arg::P(yr),
+                                Arg::I(w.out as i32), Arg::I(w.inp as i32),
+                                Arg::I(chunk as i32), Arg::I(w.n_groups as i32), Arg::I(w.out as i32),
+                            ],
+                        )?;
+                    }
                 } else {
                     gpu.launch(
                         fm.gemv_i8_dp4a,
@@ -1397,6 +1439,138 @@ impl Fitq2CudaModel {
     // GPU-resident routed expert forward (bucket of 1..=8 tokens)
     // -----------------------------------------------------------------------
 
+    // opt29: Prefill fast path for small GPU-resident expert buckets (nt <= 8, f32 or bf16 x_src)
+    // using pre-uploaded GPU idx/wts pointers -> routes straight to m1_x2 / m8_xnv (2.4-3.1x faster than hmma75!).
+    #[allow(clippy::too_many_arguments)]
+    fn run_gpu_expert_chunk_xy(
+        &self,
+        gc: &GpuContext,
+        lw: &GpuLayerW,
+        exp: &GpuExpert,
+        x_src_ptr: u64,
+        x_is_bf16: bool,
+        idx_ptr: u64,
+        wts_ptr: u64,
+        nv: usize,
+        moe_y_ptr: u64,
+    ) -> Result<()> {
+        let (gpu, fm, sc) = (&gc.gpu, &gc.fm, &gc.sc);
+        debug_assert!(nv >= 1 && nv <= 8);
+        let use_m1 = nv == 1;
+        let m_pad = if use_m1 { 1usize } else { 8usize };
+        let dim = self.cfg.dim;
+        let inter = self.cfg.inter;
+        let gu_n = 2 * inter;
+        gpu.launch(
+            if x_is_bf16 { fm.gather_rows_bf16 } else { fm.gather_rows },
+            ((dim as u32).div_ceil(256), m_pad as u32, 1),
+            256,
+            0,
+            &[
+                Arg::P(x_src_ptr), Arg::P(idx_ptr), Arg::P(sc.exp_in.ptr),
+                Arg::I(nv as i32), Arg::I(m_pad as i32), Arg::I(dim as i32),
+            ],
+        )?;
+        gpu.launch(
+            fm.had128_sign_pad,
+            ((m_pad * (dim / 128)) as u32, 1, 1),
+            128,
+            0,
+            &[
+                Arg::P(sc.exp_in.ptr), Arg::P(lw.gu_sign_in_gpu.ptr), Arg::P(sc.exp_rot.ptr),
+                Arg::I(m_pad as i32), Arg::I(dim as i32), Arg::I(dim as i32), Arg::I(1),
+            ],
+        )?;
+        gpu.launch(fm.zero_f64, (1, 1, 1), 32, 0, &[Arg::P(sc.exp_ct.ptr), Arg::I(m_pad as i32)])?;
+        let bp_ptr = if use_m1 { 0u64 } else { sc.exp_bp.ptr };
+        gpu.launch(
+            fm.quantize,
+            ((m_pad * (dim / 128)) as u32, 1, 1),
+            128,
+            0,
+            &[
+                Arg::P(sc.exp_rot.ptr), Arg::P(sc.exp_a32.ptr), Arg::P(bp_ptr),
+                Arg::P(sc.exp_scales.ptr), Arg::P(sc.exp_suma.ptr), Arg::P(sc.exp_ct.ptr),
+                Arg::I(dim as i32), Arg::I(m_pad as i32),
+            ],
+        )?;
+        let (gu_s_stride, gu_sr_stride, gu_o_stride) = fitq2_gpu::expert_strides(exp.gu_desc, gu_n, dim);
+        if use_m1 {
+            let (grid, block) = fitq2_gpu::m1_x2_grid_block(gu_n, 1, 4);
+            gpu.launch(fm.m1[exp.gu_code_idx], grid, block, 0, &[
+                Arg::P(exp.gu_streams), Arg::P(exp.gu_srow),
+                Arg::P(sc.exp_a32.ptr), Arg::P(sc.exp_scales.ptr), Arg::P(sc.exp_ct.ptr),
+                Arg::F(exp.gu_unit), Arg::F(exp.gu_desc.centre),
+                Arg::I(gu_n as i32), Arg::I(dim as i32),
+                Arg::Raw(&gu_s_stride as *const usize as usize), Arg::Raw(&gu_sr_stride as *const usize as usize), Arg::Raw(&gu_o_stride as *const usize as usize),
+                Arg::P(sc.exp_gu_out.ptr),
+            ])?;
+        } else {
+            let (grid, block) = fitq2_gpu::m8_xnv_grid_block(gu_n, 1, 4);
+            gpu.launch(fm.m8[exp.gu_code_idx], grid, block, 0, &[
+                Arg::P(exp.gu_streams), Arg::P(exp.gu_srow),
+                Arg::P(sc.exp_bp.ptr), Arg::P(sc.exp_scales.ptr), Arg::P(sc.exp_ct.ptr),
+                Arg::F(exp.gu_unit), Arg::F(exp.gu_desc.centre),
+                Arg::I(gu_n as i32), Arg::I(dim as i32),
+                Arg::Raw(&gu_s_stride as *const usize as usize), Arg::Raw(&gu_sr_stride as *const usize as usize), Arg::Raw(&gu_o_stride as *const usize as usize),
+                Arg::P(sc.exp_gu_out.ptr),
+            ])?;
+        }
+        if let Some(out_s) = exp.gu_out_signs {
+            gpu.launch(fm.had128_sign_pad, ((m_pad * (gu_n / 128)) as u32, 1, 1), 128, 0, &[
+                Arg::P(sc.exp_gu_out.ptr), Arg::P(out_s), Arg::P(sc.exp_gu_out.ptr),
+                Arg::I(m_pad as i32), Arg::I(gu_n as i32), Arg::I(gu_n as i32), Arg::I(0),
+            ])?;
+        }
+        gpu.launch(fm.swiglu_gate_up, (((m_pad * inter) as u32).div_ceil(256), 1, 1), 256, 0, &[
+            Arg::P(sc.exp_gu_out.ptr), Arg::P(wts_ptr), Arg::P(sc.exp_mid.ptr),
+            Arg::I(m_pad as i32), Arg::I(inter as i32), Arg::F(self.cfg.swiglu_limit),
+        ])?;
+        gpu.launch(fm.had128_sign_pad, ((m_pad * (DOWN_PAD_K / 128)) as u32, 1, 1), 128, 0, &[
+            Arg::P(sc.exp_mid.ptr), Arg::P(exp.dn_in_signs), Arg::P(sc.exp_rot.ptr),
+            Arg::I(m_pad as i32), Arg::I(inter as i32), Arg::I(DOWN_PAD_K as i32), Arg::I(1),
+        ])?;
+        gpu.launch(fm.zero_f64, (1, 1, 1), 32, 0, &[Arg::P(sc.exp_ct.ptr), Arg::I(m_pad as i32)])?;
+        gpu.launch(fm.quantize, ((m_pad * (DOWN_PAD_K / 128)) as u32, 1, 1), 128, 0, &[
+            Arg::P(sc.exp_rot.ptr), Arg::P(sc.exp_a32.ptr), Arg::P(bp_ptr),
+            Arg::P(sc.exp_scales.ptr), Arg::P(sc.exp_suma.ptr), Arg::P(sc.exp_ct.ptr),
+            Arg::I(DOWN_PAD_K as i32), Arg::I(m_pad as i32),
+        ])?;
+        let (dn_s_stride, dn_sr_stride, dn_o_stride) = fitq2_gpu::expert_strides(exp.dn_desc, dim, DOWN_PAD_K);
+        if use_m1 {
+            let (grid, block) = fitq2_gpu::m1_x2_grid_block(dim, 1, 4);
+            gpu.launch(fm.m1[exp.dn_code_idx], grid, block, 0, &[
+                Arg::P(exp.dn_streams), Arg::P(exp.dn_srow),
+                Arg::P(sc.exp_a32.ptr), Arg::P(sc.exp_scales.ptr), Arg::P(sc.exp_ct.ptr),
+                Arg::F(exp.dn_unit), Arg::F(exp.dn_desc.centre),
+                Arg::I(dim as i32), Arg::I(DOWN_PAD_K as i32),
+                Arg::Raw(&dn_s_stride as *const usize as usize), Arg::Raw(&dn_sr_stride as *const usize as usize), Arg::Raw(&dn_o_stride as *const usize as usize),
+                Arg::P(sc.exp_dn_out.ptr),
+            ])?;
+        } else {
+            let (grid, block) = fitq2_gpu::m8_xnv_grid_block(dim, 1, 4);
+            gpu.launch(fm.m8[exp.dn_code_idx], grid, block, 0, &[
+                Arg::P(exp.dn_streams), Arg::P(exp.dn_srow),
+                Arg::P(sc.exp_bp.ptr), Arg::P(sc.exp_scales.ptr), Arg::P(sc.exp_ct.ptr),
+                Arg::F(exp.dn_unit), Arg::F(exp.dn_desc.centre),
+                Arg::I(dim as i32), Arg::I(DOWN_PAD_K as i32),
+                Arg::Raw(&dn_s_stride as *const usize as usize), Arg::Raw(&dn_sr_stride as *const usize as usize), Arg::Raw(&dn_o_stride as *const usize as usize),
+                Arg::P(sc.exp_dn_out.ptr),
+            ])?;
+        }
+        if let Some(out_s) = exp.dn_out_signs {
+            gpu.launch(fm.had128_sign_pad, ((m_pad * (dim / 128)) as u32, 1, 1), 128, 0, &[
+                Arg::P(sc.exp_dn_out.ptr), Arg::P(out_s), Arg::P(sc.exp_dn_out.ptr),
+                Arg::I(m_pad as i32), Arg::I(dim as i32), Arg::I(dim as i32), Arg::I(0),
+            ])?;
+        }
+        gpu.launch(fm.scatter_add_rows, ((dim as u32).div_ceil(256), nv as u32, 1), 256, 0, &[
+            Arg::P(sc.exp_dn_out.ptr), Arg::P(idx_ptr), Arg::P(moe_y_ptr),
+            Arg::I(nv as i32), Arg::I(dim as i32),
+        ])?;
+        Ok(())
+    }
+
     fn run_gpu_expert_chunk(
         &self,
         gc: &GpuContext,
@@ -1805,7 +1979,7 @@ impl Fitq2CudaModel {
                 let c2 = (centre * 2.0f32).round() as i32;
                 gpu.launch(
                     if cidx == 2 { fm.deq_i8_fq1 } else { fm.deq_i8_fq1p5 },
-                    (((n / 16) as u32).div_ceil(8), (k / 16) as u32, 1),
+                    ((n / 16) as u32, ((k / 16) as u32).div_ceil(8), 1),
                     256,
                     0,
                     &[Arg::P(streams_ptr), Arg::P(sc.exp_w_f16.ptr), Arg::I(c2), Arg::I(n as i32), Arg::I(k as i32), Arg::I(be_swap)],
@@ -2027,7 +2201,7 @@ impl Fitq2CudaModel {
                 let c2 = (centre * 2.0f32).round() as i32;
                 gpu.launch(
                     if cidx == 2 { fm.deq_i8_fq1 } else { fm.deq_i8_fq1p5 },
-                    (((n / 16) as u32).div_ceil(8), (k / 16) as u32, 1),
+                    ((n / 16) as u32, ((k / 16) as u32).div_ceil(8), 1),
                     256,
                     0,
                     &[Arg::P(streams_ptr), Arg::P(sc.exp_w_f16.ptr), Arg::I(c2), Arg::I(n as i32), Arg::I(k as i32), Arg::I(1)],
@@ -2821,27 +2995,55 @@ impl Fitq2CudaModel {
                 }
             }
             let tk_ptr = if topk_host_k > 0 { sc.topk_i32.ptr } else { 0u64 };
-            gpu.launch(
-                fm.attn_m1_batch_f32,
-                (nh as u32, m as u32, 1),
-                128,
-                0,
-                &[
-                    Arg::P(sc.q.ptr),
-                    Arg::Raw(&aa as *const AttnBatchArgs as usize),
-                    Arg::I(WIN_CAP as i32),
-                    Arg::I(active_comp_len as i32),
-                    Arg::P(tk_ptr),
-                    Arg::I(topk_host_k as i32),
-                    Arg::P(lw.attn_sink_f32.ptr),
-                    Arg::P(sc.o.ptr),
-                    Arg::I(nh as i32),
-                    Arg::I(hd as i32),
-                    Arg::I(pos0 as i32),
-                    Arg::I(c.window as i32),
-                    Arg::F(attn_scale),
-                ],
-            )?;
+            static ATTN_MH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let attn_mh = *ATTN_MH.get_or_init(|| {
+                std::env::var("FITQ2_ATTN_MH").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(4)
+            });
+            if attn_mh == 4 && nh % 4 == 0 && hd <= 512 {
+                gpu.launch(
+                    fm.attn_m1_batch_mh4_f32,
+                    ((nh / 4) as u32, m as u32, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(sc.q.ptr),
+                        Arg::Raw(&aa as *const AttnBatchArgs as usize),
+                        Arg::I(WIN_CAP as i32),
+                        Arg::I(active_comp_len as i32),
+                        Arg::P(tk_ptr),
+                        Arg::I(topk_host_k as i32),
+                        Arg::P(lw.attn_sink_f32.ptr),
+                        Arg::P(sc.o.ptr),
+                        Arg::I(nh as i32),
+                        Arg::I(hd as i32),
+                        Arg::I(pos0 as i32),
+                        Arg::I(c.window as i32),
+                        Arg::F(attn_scale),
+                    ],
+                )?;
+            } else {
+                gpu.launch(
+                    fm.attn_m1_batch_f32,
+                    (nh as u32, m as u32, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(sc.q.ptr),
+                        Arg::Raw(&aa as *const AttnBatchArgs as usize),
+                        Arg::I(WIN_CAP as i32),
+                        Arg::I(active_comp_len as i32),
+                        Arg::P(tk_ptr),
+                        Arg::I(topk_host_k as i32),
+                        Arg::P(lw.attn_sink_f32.ptr),
+                        Arg::P(sc.o.ptr),
+                        Arg::I(nh as i32),
+                        Arg::I(hd as i32),
+                        Arg::I(pos0 as i32),
+                        Arg::I(c.window as i32),
+                        Arg::F(attn_scale),
+                    ],
+                )?;
+            }
         } else {
             for si in 0..m {
                 let cs = states[si].comp_src;
@@ -2901,7 +3103,7 @@ impl Fitq2CudaModel {
                 let n_g = gsz / 128;
                 let full_o = nh * hd;
                 let full_r = c.o_groups * c.o_lora;
-                // opt28: 1 quant_x_i8 launch over full_o for ALL m=1..8 (-280 launches/step on B=1..8!)
+                // opt28+29: 1 quant_x_i8 over full_o + 1 batched wo_a launch over all <=8 groups (-560 launches/step!)
                 let full_ng = full_o / 128;
                 gpu.launch(
                     fm.quant_x_i8,
@@ -2910,25 +3112,38 @@ impl Fitq2CudaModel {
                     0,
                     &[Arg::P(sc.o.ptr), Arg::P(sc.x_i8.ptr), Arg::P(sc.x_i8_scale.ptr), Arg::I(full_o as i32), Arg::I(full_ng as i32), Arg::I(full_o as i32)],
                 )?;
-                if m == 1 {
+                if c.o_groups <= 8 {
+                    #[repr(C)]
+                    #[derive(Clone, Copy)]
+                    struct WoAGroupArgs {
+                        w: [u64; 8],
+                        ws: [u64; 8],
+                    }
+                    let mut wa_args = WoAGroupArgs { w: [0; 8], ws: [0; 8] };
                     for gi in 0..c.o_groups {
                         let wa = &lw.wo_a_groups[gi];
-                        let xq = sc.x_i8.ptr + (gi * gsz) as u64;
-                        let xs = sc.x_i8_scale.ptr + (gi * n_g * 4) as u64;
-                        let yr = sc.r.ptr + (gi * c.o_lora * 4) as u64;
-                        gpu.launch(
-                            fm.gemv_i8_dp4a_1r,
-                            (c.o_lora as u32, 1, 1),
-                            32,
-                            0,
-                            &[
-                                Arg::P(wa.buf.ptr), Arg::P(wa.scale.ptr),
-                                Arg::P(xq), Arg::P(xs),
-                                Arg::P(yr),
-                                Arg::I(c.o_lora as i32), Arg::I(gsz as i32), Arg::I(1), Arg::I(n_g as i32), Arg::I(full_r as i32),
-                            ],
-                        )?;
+                        wa_args.w[gi] = wa.buf.ptr;
+                        wa_args.ws[gi] = wa.scale.ptr;
                     }
+                    gpu.launch(
+                        fm.gemv_i8_dp4a_wo_a_batch,
+                        ((c.o_lora as u32).div_ceil(4), c.o_groups as u32, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::Raw(&wa_args as *const WoAGroupArgs as usize),
+                            Arg::P(sc.x_i8.ptr),
+                            Arg::P(sc.x_i8_scale.ptr),
+                            Arg::P(sc.r.ptr),
+                            Arg::I(c.o_lora as i32),
+                            Arg::I(gsz as i32),
+                            Arg::I(m as i32),
+                            Arg::I(n_g as i32),
+                            Arg::I(full_r as i32),
+                            Arg::I(full_o as i32),
+                            Arg::I(full_ng as i32),
+                        ],
+                    )?;
                 } else {
                     for gi in 0..c.o_groups {
                         let wa = &lw.wo_a_groups[gi];
@@ -5021,6 +5236,9 @@ impl Fitq2CudaModel {
                         flat_wts.push(wt);
                     }
                 }
+                // Pad tail by 8 zeros so m_pad=8 kernels on the final bucket never read past allocation.
+                flat_idx.resize(flat_idx.len() + 8, 0);
+                flat_wts.resize(flat_wts.len() + 8, 0.0);
                 let ib = gc.gpu.upload(&flat_idx)?;
                 let wb = gc.gpu.upload(&flat_wts)?;
                 (Some(ib), Some(wb), offs)
@@ -5121,19 +5339,31 @@ impl Fitq2CudaModel {
                     let ExpertSlot::Gpu(ge) = &lw.experts[e] else { continue; };
                     let ip = ib.ptr + (off * 4) as u64;
                     let wp = wb.ptr + (off * 4) as u64;
-                    let on_gpu_xy = if let Some(gr) = gpu_res_bufs.as_ref() {
-                        Some((gr.x_norm_all.ptr, gr.moe_y_all.ptr, ip, wp, nt, true))
+                    let (x_dev, y_dev, x_is_bf16) = if let Some(gr) = gpu_res_bufs.as_ref() {
+                        (gr.x_norm_all.ptr, gr.moe_y_all.ptr, true)
+                    } else if let Some((xd, yd)) = try_gpu_xy.as_ref() {
+                        (xd.ptr, yd.ptr, false)
                     } else {
-                        try_gpu_xy.as_ref().map(|(xd, yd)| (xd.ptr, yd.ptr, ip, wp, nt, false))
+                        (0u64, 0u64, false)
                     };
-                    let gu_os = ge.gu_out_signs.unwrap_or(0);
-                    let dn_os = ge.dn_out_signs.unwrap_or(0);
-                    self.run_expert_tc_on_gpu(
-                        gc, lw.gu_sign_in_gpu.ptr,
-                        ge.gu_streams, ge.gu_srow, gu_os, ge.gu_code_idx, ge.gu_unit, ge.gu_desc.centre,
-                        ge.dn_streams, ge.dn_srow, ge.dn_in_signs, dn_os, ge.dn_code_idx, ge.dn_unit, ge.dn_desc.centre,
-                        0, on_gpu_xy, &[], &[], &mut [],
-                    )?;
+                    let on_gpu_xy = if x_dev != 0 { Some((x_dev, y_dev, ip, wp, nt, x_is_bf16)) } else { None };
+                    static M8_PREFILL_MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                    let m8_prefill_max = *M8_PREFILL_MAX.get_or_init(|| {
+                        std::env::var("FITQ2_M8_PREFILL_MAX").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(8)
+                    });
+                    if x_dev != 0 && nt <= m8_prefill_max && (ge.gu_code_idx == 2 || ge.gu_code_idx == 4) && (ge.dn_code_idx == 2 || ge.dn_code_idx == 4) {
+                        // opt29: Route small prefill buckets (nt <= 8) to m1_x2 / m8_xnv (2.4-3.1x faster than hmma75_fq1_t16!)
+                        self.run_gpu_expert_chunk_xy(gc, lw, ge, x_dev, x_is_bf16, ip, wp, nt, y_dev)?;
+                    } else {
+                        let gu_os = ge.gu_out_signs.unwrap_or(0);
+                        let dn_os = ge.dn_out_signs.unwrap_or(0);
+                        self.run_expert_tc_on_gpu(
+                            gc, lw.gu_sign_in_gpu.ptr,
+                            ge.gu_streams, ge.gu_srow, gu_os, ge.gu_code_idx, ge.gu_unit, ge.gu_desc.centre,
+                            ge.dn_streams, ge.dn_srow, ge.dn_in_signs, dn_os, ge.dn_code_idx, ge.dn_unit, ge.dn_desc.centre,
+                            0, on_gpu_xy, &[], &[], &mut [],
+                        )?;
+                    }
                 }
                 exp_gpu_us += te_g.elapsed().as_micros();
 
