@@ -826,6 +826,90 @@ template __global__ void fitq2_m1_x2_kernel<11, 4>(const uint32_t*, const float*
 template __global__ void fitq2_m1_x2_kernel<12, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
 template __global__ void fitq2_m1_x2_kernel<13, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
 template __global__ void fitq2_m1_x2_kernel<14, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
+
+// opt14: Fast M=1 single-tile-per-block V=8 kernel (fq1 CODE=2, fq1p5 CODE=4) in FP32!
+// On TU102 (FP64 is 1/32 of FP32), switching from double->float + 2x more blocks (288/320 on 68 SMs)
+// + 16x less SMEM (256 B) + deleting serial lane==0 SMEM zeroing unlocks much higher HBM bandwidth.
+template <int CODE, int WARPS>
+__device__ __forceinline__ void
+fitq2_m1_fast_v8_kernel(const uint32_t* __restrict__ streams, const float* __restrict__ s_row,
+                        const uint32_t* __restrict__ a32, const float* __restrict__ scales,
+                        const double* __restrict__ centre_term, float unit, float centre,
+                        int N, int K, size_t streams_expert_stride, size_t srow_expert_stride,
+                        size_t out_expert_stride, float* __restrict__ out) {
+  constexpr int W = (CODE == 2) ? 8 : 12;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int i = blockIdx.x;
+  const int e = blockIdx.y;
+  const int num_ntiles = N >> 4;
+  const int ntg = K >> 4;
+  const uint32_t* wtiles = streams + (size_t)e * streams_expert_stride;
+  const int per = ntg / WARPS;
+  const int j0 = warp * per;
+  const int row = lane >> 1;
+  const int half = lane & 1;
+  int idx1, nxt1, off1;
+  uint32_t K0v1, K1v1;
+  step_params<CODE>(lane, idx1, nxt1, off1, K0v1, K1v1);
+  __shared__ float smem[WARPS][16];
+  const size_t stride_j = (size_t)num_ntiles * W;
+  const uint32_t* wp0 = wtiles + (size_t)(j0 >> 3) * (8 * num_ntiles * W) + (size_t)i * W;
+  uint32_t c0 = __ldg(wp0 + idx1);
+  uint32_t c1 = __ldg(wp0 + nxt1);
+  uint32_t n0 = c0, n1 = c1;
+  if (j0 + 1 < j0 + per) {
+    n0 = __ldg(wp0 + stride_j + idx1);
+    n1 = __ldg(wp0 + stride_j + nxt1);
+  }
+  const uint32_t* ap = a32 + (size_t)j0 * 4;
+  float my_acc = 0.0f;
+  for (int kb = j0 >> 3; kb < (j0 + per) >> 3; kb++) {
+    int acc = 0;
+    #pragma unroll
+    for (int kt = 0; kt < 8; kt++) {
+      const int abs_kt = (kb << 3) + kt;
+      uint32_t p0 = c0, p1 = c1;
+      if (abs_kt + 2 < j0 + per) {
+        const uint32_t* wp = wtiles + (size_t)((abs_kt + 2) >> 3) * (8 * num_ntiles * W)
+                             + (size_t)((abs_kt + 2) & 7) * num_ntiles * W + (size_t)i * W;
+        p0 = __ldg(wp + idx1);
+        p1 = __ldg(wp + nxt1);
+      }
+      uint32_t q1 = decode_quad<CODE>(c0, c1, off1, K0v1, K1v1, 0);
+      uint32_t q2 = decode_quad<CODE>(c0, c1, off1, K0v1, K1v1, 1);
+      acc = __dp4a((int)q1, (int)__ldg(ap + 2 * half), acc);
+      acc = __dp4a((int)q2, (int)__ldg(ap + 2 * half + 1), acc);
+      c0 = n0; c1 = n1;
+      n0 = p0; n1 = p1;
+      ap += 4;
+    }
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+    if (half == 0) my_acc = fmaf(__ldg(scales + kb), (float)acc, my_acc);
+  }
+  if (half == 0) smem[warp][row] = my_acc;
+  __syncthreads();
+  if (threadIdx.x < 16) {
+    int r = threadIdx.x;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int w2 = 0; w2 < WARPS; w2++) sum += smem[w2][r];
+    float sr = __ldg(s_row + (size_t)e * srow_expert_stride + (size_t)i * 16 + r);
+    out[(size_t)e * out_expert_stride + (size_t)i * 16 + r] =
+        sr * unit * (sum - centre * (float)centre_term[0]);
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_m1_fast_fq1(const uint32_t* s, const float* sr, const uint32_t* a, const float* sc, const double* ct,
+                  float u, float c, int N, int K, size_t ss, size_t srs, size_t os, float* o) {
+  fitq2_m1_fast_v8_kernel<2, 4>(s, sr, a, sc, ct, u, c, N, K, ss, srs, os, o);
+}
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_m1_fast_fq1p5(const uint32_t* s, const float* sr, const uint32_t* a, const float* sc, const double* ct,
+                    float u, float c, int N, int K, size_t ss, size_t srs, size_t os, float* o) {
+  fitq2_m1_fast_v8_kernel<4, 4>(s, sr, a, sc, ct, u, c, N, K, ss, srs, os, o);
+}
 template __global__ void fitq2_m4_kernel<0, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
 template __global__ void fitq2_m4_kernel<1, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
 template __global__ void fitq2_m4_kernel<2, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);

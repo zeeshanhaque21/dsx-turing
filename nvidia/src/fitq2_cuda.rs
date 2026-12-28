@@ -39,7 +39,7 @@ use crate::fitq2_engine::{
     dequant_int8row, load_signs, part_bytes, sign_vec_pub,
 };
 use crate::fitq2_gpu;
-use crate::gpu::{Arg, Buf, CudaGraph, Gpu, Kernel, check};
+use crate::gpu::{Arg, Buf, CudaGraph, Event, Gpu, HostBuf, Kernel, check};
 
 const FITQ2_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fitq2.fatbin"));
 const SPLIT_LAYER: usize = 20;
@@ -56,6 +56,8 @@ struct Fitq2Mod {
     module: cu::CUmodule,
     quantize: Kernel,
     m1: [Kernel; 15],
+    m1_fast_fq1: Kernel,
+    m1_fast_fq1p5: Kernel,
     m8: [Kernel; 15],
     f32_to_f16: Kernel,
     round_bf16: Kernel,
@@ -153,6 +155,8 @@ impl Fitq2Mod {
             module,
             quantize: dummy,
             m1,
+            m1_fast_fq1: get("fitq2_m1_fast_fq1")?,
+            m1_fast_fq1p5: get("fitq2_m1_fast_fq1p5")?,
             m8,
             f32_to_f16: get("fitq2_f32_to_f16")?,
             round_bf16: get("fitq2_round_bf16")?,
@@ -399,7 +403,9 @@ struct GpuScratch {
     rope_freqs: Buf,
     comp_rope_freqs: Buf,
     // Streaming / Tensor-Core expert dequant scratch (reused across all experts!)
-    exp_stream_raw: Buf, // 20 MiB raw packed expert staging (BE or LE)
+    exp_stream_raw: Buf, // 20 MiB raw packed expert staging (2x 10 MiB ping-pong slots for async DMA!)
+    dma_done: [Event; 2],
+    comp_done: [Event; 2],
     exp_w_f16: Buf,      // 2*inter * dim * 2 = 47.2 MiB FP16 weight scratch
     exp_srow_tmp: Buf,   // 2*inter * 4 (also >= dim * 4)
     exp_sin_tmp: Buf,    // dim * 4
@@ -478,6 +484,8 @@ impl GpuScratch {
             rope_freqs: gpu.upload(&rope.freqs)?,
             comp_rope_freqs: gpu.upload(&comp_rope.freqs)?,
             exp_stream_raw: gpu.alloc(20 * 1024 * 1024)?,
+            dma_done: [gpu.event()?, gpu.event()?],
+            comp_done: [gpu.event()?, gpu.event()?],
             exp_w_f16: gpu.alloc((2 * cfg.inter).max(cfg.dim) * cfg.dim * 2)?,
             exp_srow_tmp: gpu.alloc((2 * cfg.inter).max(cfg.dim) * 4)?,
             exp_sin_tmp: gpu.alloc(cfg.dim * 4)?,
@@ -1854,6 +1862,8 @@ impl Fitq2CudaModel {
     }
 
     // Stream a CPU-resident expert's raw BE bytes + srow + signs to GPU and run Tensor-Core GEMM!
+    // When `pre_staged` is Some((slot_base_ptr, offs)), reads EVERYTHING directly from the async-DMA'd
+    // device slot with ZERO htod_sync calls!
     #[allow(clippy::too_many_arguments)]
     fn run_cpu_expert_stream_tc(
         &self,
@@ -1861,6 +1871,7 @@ impl Fitq2CudaModel {
         gu_sign_in_gpu: u64,
         ce: &CpuExpert,
         on_gpu_xy: Option<(u64, u64, u64, u64, usize, bool)>,
+        pre_staged: Option<(u64, [usize; 7])>,
         x_rows_h: &[f32],
         wts_h: &[f32],
         out_rows_h: &mut [f32],
@@ -1874,21 +1885,31 @@ impl Fitq2CudaModel {
         let inter = self.cfg.inter;
         let gu_n = 2 * inter;
         let n_tok = on_gpu_xy.map_or(wts_h.len(), |t| t.4);
-        // Pack gu_tiles + dn_tiles into single raw staging buffer (both < 20 MiB combined!)
-        let gu_ptr = sc.exp_stream_raw.ptr;
-        let dn_off = gu_bytes.div_ceil(256) * 256;
-        let dn_ptr = gu_ptr + dn_off as u64;
-        anyhow::ensure!(dn_off + dn_bytes <= sc.exp_stream_raw.bytes, "expert exceeds 20 MiB staging buf");
-        gpu.htod_sync(gu_ptr, &ce.gu_tiles)?;
-        gpu.htod_sync(dn_ptr, &ce.dn_tiles)?;
-
-        // Pack gate_up srow/signs then run deq + gemm for gate_up, then down
         let (fm, _) = (&gc.fm, &gc.gpu);
-        gpu.htod_sync(sc.exp_srow_tmp.ptr, &ce.gu_srow)?;
-        let gu_os_ptr = if let Some(os) = &ce.gu_out_signs {
-            gpu.htod_sync(sc.exp_sout_tmp.ptr, os)?;
-            sc.exp_sout_tmp.ptr
-        } else { 0u64 };
+        let (gu_ptr, dn_ptr, gu_sr_ptr, gu_os_ptr, dn_sr_ptr, dn_in_ptr, dn_os_ptr) = if let Some((base, o)) = pre_staged {
+            (
+                base + o[0] as u64,
+                base + o[1] as u64,
+                base + o[2] as u64,
+                if ce.gu_out_signs.is_some() { base + o[3] as u64 } else { 0u64 },
+                base + o[4] as u64,
+                base + o[5] as u64,
+                if ce.dn_out_signs.is_some() { base + o[6] as u64 } else { 0u64 },
+            )
+        } else {
+            let gu_p = sc.exp_stream_raw.ptr;
+            let dn_off = gu_bytes.div_ceil(256) * 256;
+            let dn_p = gu_p + dn_off as u64;
+            anyhow::ensure!(dn_off + dn_bytes <= sc.exp_stream_raw.bytes, "expert exceeds 20 MiB staging buf");
+            gpu.htod_sync(gu_p, &ce.gu_tiles)?;
+            gpu.htod_sync(dn_p, &ce.dn_tiles)?;
+            gpu.htod_sync(sc.exp_srow_tmp.ptr, &ce.gu_srow)?;
+            let gos = if let Some(os) = &ce.gu_out_signs {
+                gpu.htod_sync(sc.exp_sout_tmp.ptr, os)?;
+                sc.exp_sout_tmp.ptr
+            } else { 0u64 };
+            (gu_p, dn_p, sc.exp_srow_tmp.ptr, gos, 0u64, 0u64, 0u64)
+        };
 
         let run_stream_mat = |streams_ptr: u64, srow_ptr: u64, x_f16_ptr: u64, out_f32_ptr: u64,
                               cidx: usize, unit: f32, centre: f32, n: usize, k: usize| -> Result<()> {
@@ -1934,7 +1955,7 @@ impl Fitq2CudaModel {
             Arg::I(n_tok as i32), Arg::I(dim as i32), Arg::I(dim as i32), Arg::I(1),
         ])?;
         launch_f32_to_f16(gpu, fm, sc.exp_tc_rot.ptr, sc.exp_tc_x16.ptr, n_tok * dim)?;
-        run_stream_mat(gu_ptr, sc.exp_srow_tmp.ptr, sc.exp_tc_x16.ptr, sc.exp_tc_gu.ptr, gu_cidx, ce.gu_unit, ce.gu_desc.centre, gu_n, dim)?;
+        run_stream_mat(gu_ptr, gu_sr_ptr, sc.exp_tc_x16.ptr, sc.exp_tc_gu.ptr, gu_cidx, ce.gu_unit, ce.gu_desc.centre, gu_n, dim)?;
         if gu_os_ptr != 0 {
             gpu.launch(fm.had128_sign_pad, ((n_tok * (gu_n / 128)) as u32, 1, 1), 128, 0, &[
                 Arg::P(sc.exp_tc_gu.ptr), Arg::P(gu_os_ptr), Arg::P(sc.exp_tc_gu.ptr),
@@ -1945,21 +1966,26 @@ impl Fitq2CudaModel {
             Arg::P(sc.exp_tc_gu.ptr), Arg::P(wts_ptr), Arg::P(sc.exp_tc_mid.ptr),
             Arg::I(n_tok as i32), Arg::I(inter as i32), Arg::F(self.cfg.swiglu_limit),
         ])?;
-        gpu.htod_sync(sc.exp_srow_tmp.ptr, &ce.dn_srow)?;
-        gpu.htod_sync(sc.exp_sin_tmp.ptr, &ce.dn_in_signs)?;
-        let dn_os_ptr = if let Some(os) = &ce.dn_out_signs {
-            gpu.htod_sync(sc.exp_sout_tmp.ptr, os)?;
-            sc.exp_sout_tmp.ptr
-        } else { 0u64 };
+        let (dsr_p, dis_p, dos_p) = if pre_staged.is_some() {
+            (dn_sr_ptr, dn_in_ptr, dn_os_ptr)
+        } else {
+            gpu.htod_sync(sc.exp_srow_tmp.ptr, &ce.dn_srow)?;
+            gpu.htod_sync(sc.exp_sin_tmp.ptr, &ce.dn_in_signs)?;
+            let dos = if let Some(os) = &ce.dn_out_signs {
+                gpu.htod_sync(sc.exp_sout_tmp.ptr, os)?;
+                sc.exp_sout_tmp.ptr
+            } else { 0u64 };
+            (sc.exp_srow_tmp.ptr, sc.exp_sin_tmp.ptr, dos)
+        };
         gpu.launch(fm.had128_sign_pad, ((n_tok * (inter / 128)) as u32, 1, 1), 128, 0, &[
-            Arg::P(sc.exp_tc_mid.ptr), Arg::P(sc.exp_sin_tmp.ptr), Arg::P(sc.exp_tc_rot.ptr),
+            Arg::P(sc.exp_tc_mid.ptr), Arg::P(dis_p), Arg::P(sc.exp_tc_rot.ptr),
             Arg::I(n_tok as i32), Arg::I(inter as i32), Arg::I(inter as i32), Arg::I(1),
         ])?;
         launch_f32_to_f16(gpu, fm, sc.exp_tc_rot.ptr, sc.exp_tc_x16.ptr, n_tok * inter)?;
-        run_stream_mat(dn_ptr, sc.exp_srow_tmp.ptr, sc.exp_tc_x16.ptr, sc.exp_tc_dn.ptr, dn_cidx, ce.dn_unit, ce.dn_desc.centre, dim, inter)?;
-        if dn_os_ptr != 0 {
+        run_stream_mat(dn_ptr, dsr_p, sc.exp_tc_x16.ptr, sc.exp_tc_dn.ptr, dn_cidx, ce.dn_unit, ce.dn_desc.centre, dim, inter)?;
+        if dos_p != 0 {
             gpu.launch(fm.had128_sign_pad, ((n_tok * (dim / 128)) as u32, 1, 1), 128, 0, &[
-                Arg::P(sc.exp_tc_dn.ptr), Arg::P(dn_os_ptr), Arg::P(sc.exp_tc_dn.ptr),
+                Arg::P(sc.exp_tc_dn.ptr), Arg::P(dos_p), Arg::P(sc.exp_tc_dn.ptr),
                 Arg::I(n_tok as i32), Arg::I(dim as i32), Arg::I(dim as i32), Arg::I(0),
             ])?;
         }
@@ -3855,6 +3881,7 @@ impl Fitq2CudaModel {
         let mut x_norm_all = if use_gpu_res { Vec::new() } else { vec![0.0f32; total_tok * d] };
         let mut moe_y_all = if use_gpu_res { Vec::new() } else { vec![0.0f32; total_tok * d] };
         let mut g_logits_all = vec![0.0f32; total_tok * c.n_experts];
+        let mut pinned_stage: Option<HostBuf> = HostBuf::new(20 * 1024 * 1024).ok();
         let mut f_pre_all = if use_gpu_res { Vec::new() } else { vec![0.0f32; total_tok * hc] };
         let mut f_post_all = if use_gpu_res { Vec::new() } else { vec![0.0f32; total_tok * hc] };
         let mut f_comb_all = if use_gpu_res { Vec::new() } else { vec![0.0f32; total_tok * hc * hc] };
@@ -4118,76 +4145,229 @@ impl Fitq2CudaModel {
             let mut w_pack = if need_host_pack { vec![0.0f32; MAX_EXP_TOK] } else { Vec::new() };
             let mut o_pack = if need_host_pack { vec![0.0f32; MAX_EXP_TOK * d] } else { Vec::new() };
 
-            for (e, items) in buckets.iter().enumerate() {
-                if items.is_empty() {
-                    continue;
+            if use_batched_iw && pinned_stage.is_some() {
+                const SLOT_BYTES: usize = 10 * 1024 * 1024;
+                let pack_cpu = |dst: &mut [u8], ce: &CpuExpert| -> Option<(usize, [usize; 7])> {
+                    let a256 = |x: usize| (x + 255) & !255;
+                    let mut off = 0usize;
+                    let mut offs = [0usize; 7];
+                    let put = |dst: &mut [u8], off: &mut usize, src: &[u8]| -> Option<usize> {
+                        let start = *off;
+                        let end = start + src.len();
+                        if end > SLOT_BYTES { return None; }
+                        dst[start..end].copy_from_slice(src);
+                        *off = a256(end);
+                        Some(start)
+                    };
+                    let f32_bytes = |s: &[f32]| -> &[u8] {
+                        unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) }
+                    };
+                    offs[0] = put(dst, &mut off, &ce.gu_tiles)?;
+                    offs[1] = put(dst, &mut off, &ce.dn_tiles)?;
+                    offs[2] = put(dst, &mut off, f32_bytes(&ce.gu_srow))?;
+                    offs[3] = if let Some(s) = &ce.gu_out_signs { put(dst, &mut off, f32_bytes(s))? } else { 0 };
+                    offs[4] = put(dst, &mut off, f32_bytes(&ce.dn_srow))?;
+                    offs[5] = put(dst, &mut off, f32_bytes(&ce.dn_in_signs))?;
+                    offs[6] = if let Some(s) = &ce.dn_out_signs { put(dst, &mut off, f32_bytes(s))? } else { 0 };
+                    Some((off.min(SLOT_BYTES), offs))
+                };
+                let (Some(ib), Some(wb)) = (all_idx_buf.as_ref(), all_wts_buf.as_ref()) else {
+                    unreachable!();
+                };
+                let mut gpu_items: Vec<(usize, usize, usize)> = Vec::new();
+                let mut cpu_items: Vec<(usize, usize, usize)> = Vec::new();
+                for (e, items) in buckets.iter().enumerate() {
+                    if items.is_empty() { continue; }
+                    let base_off = bucket_offs[e];
+                    let is_gpu = matches!(lw.experts[e], ExpertSlot::Gpu(_));
+                    for (ci_blk, ch_items) in items.chunks(MAX_EXP_TOK).enumerate() {
+                        let rec = (e, base_off + ci_blk * MAX_EXP_TOK, ch_items.len());
+                        if is_gpu { gpu_items.push(rec); } else { cpu_items.push(rec); }
+                    }
                 }
-                let base_off = if use_batched_iw { bucket_offs[e] } else { 0 };
-                for (ci_blk, ch_items) in items.chunks(MAX_EXP_TOK).enumerate() {
-                    let nt = ch_items.len();
-                    let off = base_off + ci_blk * MAX_EXP_TOK;
-                    let on_gpu_xy = if let (Some(ib), Some(wb)) = (all_idx_buf.as_ref(), all_wts_buf.as_ref()) {
-                        let ip = ib.ptr + (off * 4) as u64;
-                        let wp = wb.ptr + (off * 4) as u64;
-                        if let Some(gr) = gpu_res_bufs.as_ref() {
-                            Some((gr.x_norm_all.ptr, gr.moe_y_all.ptr, ip, wp, nt, true))
-                        } else {
-                            try_gpu_xy.as_ref().map(|(xd, yd)| (xd.ptr, yd.ptr, ip, wp, nt, false))
-                        }
+                let dev_slots = [gc.sc.exp_stream_raw.ptr, gc.sc.exp_stream_raw.ptr + SLOT_BYTES as u64];
+                let pbuf = pinned_stage.as_mut().unwrap().as_mut_slice::<u8>();
+                let (hslot0, hslot1) = pbuf.split_at_mut(SLOT_BYTES);
+                let mut hslots: [&mut [u8]; 2] = [hslot0, hslot1];
+                let mut slot_busy = [false, false];
+                let mut slot_staged: [Option<(u64, [usize; 7])>; 2] = [None, None];
+                let mut slot_exp: [Option<usize>; 2] = [None, None];
+
+                // Helper: stage cpu_items[ci] into slot s on side DMA engine (free fn to avoid closure borrow overlap)
+                let enqueue_cpu = |ci: usize, s: usize,
+                                   hslots: &mut [&mut [u8]; 2],
+                                   slot_busy: &mut [bool; 2],
+                                   slot_staged: &mut [Option<(u64, [usize; 7])>; 2],
+                                   slot_exp: &mut [Option<usize>; 2]| -> Result<bool> {
+                    let (e, _, _) = cpu_items[ci];
+                    let ExpertSlot::Cpu(ce) = &lw.experts[e] else { return Ok(false); };
+                    if slot_busy[s] {
+                        gc.gpu.event_sync(gc.sc.dma_done[s])?;
+                    }
+                    let Some((nbytes, offs)) = pack_cpu(hslots[s], ce) else {
+                        slot_staged[s] = None;
+                        slot_exp[s] = None;
+                        return Ok(false);
+                    };
+                    if slot_busy[s] {
+                        gc.gpu.wait(gc.sc.comp_done[s], true)?;
+                    }
+                    gc.gpu.htod_side(dev_slots[s], &hslots[s][..nbytes])?;
+                    gc.gpu.record(gc.sc.dma_done[s], true)?;
+                    slot_busy[s] = true;
+                    slot_staged[s] = Some((dev_slots[s], offs));
+                    slot_exp[s] = Some(e);
+                    Ok(true)
+                };
+
+                // 1. Kick off cpu_items[0] async pinned DMA BEFORE launching ALL GPU-resident experts!
+                let mut cur_slot = 0usize;
+                let mut staged_ok = false;
+                if !cpu_items.is_empty() {
+                    staged_ok = enqueue_cpu(0, 0, &mut hslots, &mut slot_busy, &mut slot_staged, &mut slot_exp)?;
+                }
+
+                // 2. Launch ALL GPU-resident experts asynchronously (overlaps completely with cpu_items[0] DMA!)
+                let te_g = Instant::now();
+                for &(e, off, nt) in &gpu_items {
+                    gpu_hits += nt as u64;
+                    let ExpertSlot::Gpu(ge) = &lw.experts[e] else { continue; };
+                    let ip = ib.ptr + (off * 4) as u64;
+                    let wp = wb.ptr + (off * 4) as u64;
+                    let on_gpu_xy = if let Some(gr) = gpu_res_bufs.as_ref() {
+                        Some((gr.x_norm_all.ptr, gr.moe_y_all.ptr, ip, wp, nt, true))
                     } else {
+                        try_gpu_xy.as_ref().map(|(xd, yd)| (xd.ptr, yd.ptr, ip, wp, nt, false))
+                    };
+                    let gu_os = ge.gu_out_signs.unwrap_or(0);
+                    let dn_os = ge.dn_out_signs.unwrap_or(0);
+                    self.run_expert_tc_on_gpu(
+                        gc, lw.gu_sign_in_gpu.ptr,
+                        ge.gu_streams, ge.gu_srow, gu_os, ge.gu_code_idx, ge.gu_unit, ge.gu_desc.centre,
+                        ge.dn_streams, ge.dn_srow, ge.dn_in_signs, dn_os, ge.dn_code_idx, ge.dn_unit, ge.dn_desc.centre,
+                        0, on_gpu_xy, &[], &[], &mut [],
+                    )?;
+                }
+                exp_gpu_us += te_g.elapsed().as_micros();
+
+                // 3. Ping-pong CPU experts: compute slot cur_slot while DMAing cpu_items[ci+1] into slot 1-cur_slot!
+                let te_c = Instant::now();
+                for ci in 0..cpu_items.len() {
+                    let (e, off, nt) = cpu_items[ci];
+                    cpu_hits += nt as u64;
+                    let ExpertSlot::Cpu(ce) = &lw.experts[e] else { continue; };
+                    let ip = ib.ptr + (off * 4) as u64;
+                    let wp = wb.ptr + (off * 4) as u64;
+                    let on_gpu_xy = if let Some(gr) = gpu_res_bufs.as_ref() {
+                        Some((gr.x_norm_all.ptr, gr.moe_y_all.ptr, ip, wp, nt, true))
+                    } else {
+                        try_gpu_xy.as_ref().map(|(xd, yd)| (xd.ptr, yd.ptr, ip, wp, nt, false))
+                    };
+                    let this_staged = if staged_ok && slot_exp[cur_slot] == Some(e) {
+                        gc.gpu.wait(gc.sc.dma_done[cur_slot], false)?;
+                        slot_staged[cur_slot]
+                    } else {
+                        gc.gpu.side_sync()?;
                         None
                     };
-                    if on_gpu_xy.is_none() {
-                        for (ci, &(_, wt)) in ch_items.iter().enumerate() {
-                            w_pack[ci] = wt;
-                        }
-                        x_pack[..nt * d]
-                            .par_chunks_mut(d)
-                            .enumerate()
-                            .for_each(|(ci, dst)| {
-                                let ti = ch_items[ci].0;
-                                dst.copy_from_slice(&x_norm_all[ti * d..(ti + 1) * d]);
-                            });
-                    }
-                    let te = Instant::now();
-                    match &lw.experts[e] {
-                        ExpertSlot::Gpu(ge) => {
-                            gpu_hits += nt as u64;
-                            let gu_os = ge.gu_out_signs.unwrap_or(0);
-                            let dn_os = ge.dn_out_signs.unwrap_or(0);
-                            self.run_expert_tc_on_gpu(
-                                gc,
-                                lw.gu_sign_in_gpu.ptr,
-                                ge.gu_streams, ge.gu_srow, gu_os, ge.gu_code_idx, ge.gu_unit, ge.gu_desc.centre,
-                                ge.dn_streams, ge.dn_srow, ge.dn_in_signs, dn_os, ge.dn_code_idx, ge.dn_unit, ge.dn_desc.centre,
-                                0,
-                                on_gpu_xy,
-                                if on_gpu_xy.is_some() { &[] } else { &x_pack[..nt * d] },
-                                if on_gpu_xy.is_some() { &[] } else { &w_pack[..nt] },
-                                if on_gpu_xy.is_some() { &mut [] } else { &mut o_pack[..nt * d] },
-                            )?;
-                            exp_gpu_us += te.elapsed().as_micros();
-                        }
-                        ExpertSlot::Cpu(ce) => {
-                            cpu_hits += nt as u64;
-                            self.run_cpu_expert_stream_tc(
-                                gc,
-                                lw.gu_sign_in_gpu.ptr,
-                                ce,
-                                on_gpu_xy,
-                                if on_gpu_xy.is_some() { &[] } else { &x_pack[..nt * d] },
-                                if on_gpu_xy.is_some() { &[] } else { &w_pack[..nt] },
-                                if on_gpu_xy.is_some() { &mut [] } else { &mut o_pack[..nt * d] },
-                            )?;
-                            exp_cpu_us += te.elapsed().as_micros();
+                    let mut next_slot = cur_slot;
+                    let mut next_ok = false;
+                    if ci + 1 < cpu_items.len() {
+                        if cpu_items[ci + 1].0 == e && this_staged.is_some() {
+                            next_slot = cur_slot;
+                            next_ok = true;
+                        } else {
+                            next_slot = 1 - cur_slot;
+                            next_ok = enqueue_cpu(ci + 1, next_slot, &mut hslots, &mut slot_busy, &mut slot_staged, &mut slot_exp)?;
                         }
                     }
-                    if on_gpu_xy.is_none() {
-                        for (ci, &(ti, _)) in ch_items.iter().enumerate() {
-                            let dst = &mut moe_y_all[ti * d..(ti + 1) * d];
-                            let src = &o_pack[ci * d..(ci + 1) * d];
-                            for j in 0..d {
-                                dst[j] += src[j];
+                    self.run_cpu_expert_stream_tc(
+                        gc, lw.gu_sign_in_gpu.ptr, ce, on_gpu_xy, this_staged, &[], &[], &mut [],
+                    )?;
+                    if this_staged.is_some() && next_slot != cur_slot {
+                        gc.gpu.record(gc.sc.comp_done[cur_slot], false)?;
+                    } else if this_staged.is_some() {
+                        // Same expert reused next iteration; will record when slot flips or loop ends
+                        gc.gpu.record(gc.sc.comp_done[cur_slot], false)?;
+                    }
+                    cur_slot = next_slot;
+                    staged_ok = next_ok;
+                }
+                gc.gpu.side_sync()?;
+                exp_cpu_us += te_c.elapsed().as_micros();
+            } else {
+                for (e, items) in buckets.iter().enumerate() {
+                    if items.is_empty() {
+                        continue;
+                    }
+                    let base_off = if use_batched_iw { bucket_offs[e] } else { 0 };
+                    for (ci_blk, ch_items) in items.chunks(MAX_EXP_TOK).enumerate() {
+                        let nt = ch_items.len();
+                        let off = base_off + ci_blk * MAX_EXP_TOK;
+                        let on_gpu_xy = if let (Some(ib), Some(wb)) = (all_idx_buf.as_ref(), all_wts_buf.as_ref()) {
+                            let ip = ib.ptr + (off * 4) as u64;
+                            let wp = wb.ptr + (off * 4) as u64;
+                            if let Some(gr) = gpu_res_bufs.as_ref() {
+                                Some((gr.x_norm_all.ptr, gr.moe_y_all.ptr, ip, wp, nt, true))
+                            } else {
+                                try_gpu_xy.as_ref().map(|(xd, yd)| (xd.ptr, yd.ptr, ip, wp, nt, false))
+                            }
+                        } else {
+                            None
+                        };
+                        if on_gpu_xy.is_none() {
+                            for (ci, &(_, wt)) in ch_items.iter().enumerate() {
+                                w_pack[ci] = wt;
+                            }
+                            x_pack[..nt * d]
+                                .par_chunks_mut(d)
+                                .enumerate()
+                                .for_each(|(ci, dst)| {
+                                    let ti = ch_items[ci].0;
+                                    dst.copy_from_slice(&x_norm_all[ti * d..(ti + 1) * d]);
+                                });
+                        }
+                        let te = Instant::now();
+                        match &lw.experts[e] {
+                            ExpertSlot::Gpu(ge) => {
+                                gpu_hits += nt as u64;
+                                let gu_os = ge.gu_out_signs.unwrap_or(0);
+                                let dn_os = ge.dn_out_signs.unwrap_or(0);
+                                self.run_expert_tc_on_gpu(
+                                    gc,
+                                    lw.gu_sign_in_gpu.ptr,
+                                    ge.gu_streams, ge.gu_srow, gu_os, ge.gu_code_idx, ge.gu_unit, ge.gu_desc.centre,
+                                    ge.dn_streams, ge.dn_srow, ge.dn_in_signs, dn_os, ge.dn_code_idx, ge.dn_unit, ge.dn_desc.centre,
+                                    0,
+                                    on_gpu_xy,
+                                    if on_gpu_xy.is_some() { &[] } else { &x_pack[..nt * d] },
+                                    if on_gpu_xy.is_some() { &[] } else { &w_pack[..nt] },
+                                    if on_gpu_xy.is_some() { &mut [] } else { &mut o_pack[..nt * d] },
+                                )?;
+                                exp_gpu_us += te.elapsed().as_micros();
+                            }
+                            ExpertSlot::Cpu(ce) => {
+                                cpu_hits += nt as u64;
+                                self.run_cpu_expert_stream_tc(
+                                    gc,
+                                    lw.gu_sign_in_gpu.ptr,
+                                    ce,
+                                    on_gpu_xy,
+                                    None,
+                                    if on_gpu_xy.is_some() { &[] } else { &x_pack[..nt * d] },
+                                    if on_gpu_xy.is_some() { &[] } else { &w_pack[..nt] },
+                                    if on_gpu_xy.is_some() { &mut [] } else { &mut o_pack[..nt * d] },
+                                )?;
+                                exp_cpu_us += te.elapsed().as_micros();
+                            }
+                        }
+                        if on_gpu_xy.is_none() {
+                            for (ci, &(ti, _)) in ch_items.iter().enumerate() {
+                                let dst = &mut moe_y_all[ti * d..(ti + 1) * d];
+                                let src = &o_pack[ci * d..(ci + 1) * d];
+                                for j in 0..d {
+                                    dst[j] += src[j];
+                                }
                             }
                         }
                     }
