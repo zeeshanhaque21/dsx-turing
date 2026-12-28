@@ -4411,7 +4411,7 @@ impl Fitq2CudaModel {
         let pp_mb = std::env::var("FITQ2_PP_MB")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(if b >= 4 { b / 2 } else { 1 });
+            .unwrap_or(if b >= 4 { b / 2 } else { 0 });
         if b < 2 || pp_mb == 0 || pp_mb >= b {
             let (_, logits, delta) = self.prefill_one_pass_range(states, prompt, chunk, 0, self.cfg.n_layers, None)?;
             return Ok((logits, delta));
