@@ -121,6 +121,7 @@ struct Fitq2Mod {
     gemv_i8_dp4a_2out_4w: Kernel,
     gemv_i8_dp4a_4out_4w: Kernel,
     gemv_i8_dp4a_wo_a_batch: Kernel,
+    gemv_i8_dp4a_wo_a_batch_4: Kernel,
     rope_batch_pos0: Kernel,
     hc_mixes_p1_sh6: Kernel,
     hc_mixes_p1_sh24: Kernel,
@@ -131,6 +132,7 @@ struct Fitq2Mod {
     attn_m1_batch_mh2_f32: Kernel,
     attn_m1_batch_mh4_f32: Kernel,
     attn_m1_batch_mh4_h2: Kernel,
+    attn_m1_batch_mh2_h2: Kernel,
     argmax_rows_f32: Kernel,
 }
 
@@ -256,6 +258,7 @@ impl Fitq2Mod {
             gemv_i8_dp4a_2out_4w: get("fitq2_gemv_i8_dp4a_2out_4w")?,
             gemv_i8_dp4a_4out_4w: get("fitq2_gemv_i8_dp4a_4out_4w")?,
             gemv_i8_dp4a_wo_a_batch: get("fitq2_gemv_i8_dp4a_wo_a_batch")?,
+            gemv_i8_dp4a_wo_a_batch_4: get("fitq2_gemv_i8_dp4a_wo_a_batch_4")?,
             rope_batch_pos0: get("fitq2_rope_batch_pos0")?,
             hc_mixes_p1_sh6: get("fitq2_hc_mixes_p1_sh6")?,
             hc_mixes_p1_sh24: get("fitq2_hc_mixes_p1_sh24")?,
@@ -266,6 +269,7 @@ impl Fitq2Mod {
             attn_m1_batch_mh2_f32: get("fitq2_attn_m1_batch_mh2_f32")?,
             attn_m1_batch_mh4_f32: get("fitq2_attn_m1_batch_mh4_f32")?,
             attn_m1_batch_mh4_h2: get("fitq2_attn_m1_batch_mh4_h2")?,
+            attn_m1_batch_mh2_h2: get("fitq2_attn_m1_batch_mh2_h2")?,
             argmax_rows_f32: get("fitq2_argmax_rows_f32")?,
         })
     }
@@ -1149,9 +1153,18 @@ impl Fitq2CudaModel {
             gu_st + gu_sr + gu_os + dn_st + dn_sr + dn_is + dn_os
         };
         let heat_scores: Option<Vec<Vec<f64>>> = tier_file.and_then(|tf| {
-            let raw = std::fs::read(tf).ok()?;
-            let j: Value = serde_json::from_slice(&raw).ok()?;
-            let arr = j["usage"]["score"].as_array()?;
+            let raw = match std::fs::read(tf) {
+                Ok(b) => b,
+                Err(e) => { eprintln!("fitq2-cuda: WARNING failed to read tier file {}: {e}", tf.display()); return None; }
+            };
+            let j: Value = match serde_json::from_slice(&raw) {
+                Ok(v) => v,
+                Err(e) => { eprintln!("fitq2-cuda: WARNING failed to parse tier file {}: {e}", tf.display()); return None; }
+            };
+            let Some(arr) = j["usage"]["score"].as_array() else {
+                eprintln!("fitq2-cuda: WARNING tier file {} missing usage.score array", tf.display());
+                return None;
+            };
             let mut out = vec![vec![0.0f64; cfg.n_experts]; cfg.n_layers];
             for (li, row) in arr.iter().enumerate().take(cfg.n_layers) {
                 if let Some(ra) = row.as_array() {
@@ -2983,9 +2996,33 @@ impl Fitq2CudaModel {
             let tk_ptr = if topk_host_k > 0 { sc.topk_i32.ptr } else { 0u64 };
             static ATTN_MH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             let attn_mh = *ATTN_MH.get_or_init(|| {
-                std::env::var("FITQ2_ATTN_MH").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(42)
+                std::env::var("FITQ2_ATTN_MH").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0)
             });
-            if attn_mh == 42 && nh % 4 == 0 && hd == 512 {
+            let eff_mh = if attn_mh == 0 { if m <= 4 { 22 } else { 42 } } else { attn_mh };
+            if eff_mh == 22 && nh % 2 == 0 && hd == 512 {
+                // opt34: 2-heads/block __hfma2 FP16 QK-dot + FP32 softmax/PV (256 blocks = 3.76/SM, zero s_q SMEM!)
+                gpu.launch(
+                    fm.attn_m1_batch_mh2_h2,
+                    ((nh / 2) as u32, m as u32, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(sc.q.ptr),
+                        Arg::Raw(&aa as *const AttnBatchArgs as usize),
+                        Arg::I(WIN_CAP as i32),
+                        Arg::I(active_comp_len as i32),
+                        Arg::P(tk_ptr),
+                        Arg::I(topk_host_k as i32),
+                        Arg::P(lw.attn_sink_f32.ptr),
+                        Arg::P(sc.o.ptr),
+                        Arg::I(nh as i32),
+                        Arg::I(hd as i32),
+                        Arg::I(pos0 as i32),
+                        Arg::I(c.window as i32),
+                        Arg::F(attn_scale),
+                    ],
+                )?;
+            } else if eff_mh == 42 && nh % 4 == 0 && hd == 512 {
                 // opt33: 4-heads/block __hfma2 FP16 QK-dot + FP32 softmax/PV (2.68x faster on sm_75!)
                 gpu.launch(
                     fm.attn_m1_batch_mh4_h2,
@@ -3008,7 +3045,7 @@ impl Fitq2CudaModel {
                         Arg::F(attn_scale),
                     ],
                 )?;
-            } else if attn_mh == 2 && nh % 2 == 0 && hd <= 512 {
+            } else if eff_mh == 2 && nh % 2 == 0 && hd <= 512 {
                 gpu.launch(
                     fm.attn_m1_batch_mh2_f32,
                     ((nh / 2) as u32, m as u32, 1),
@@ -3030,7 +3067,7 @@ impl Fitq2CudaModel {
                         Arg::F(attn_scale),
                     ],
                 )?;
-            } else if attn_mh == 4 && nh % 4 == 0 && hd <= 512 {
+            } else if eff_mh == 4 && nh % 4 == 0 && hd <= 512 {
                 gpu.launch(
                     fm.attn_m1_batch_mh4_f32,
                     ((nh / 4) as u32, m as u32, 1),
@@ -3154,10 +3191,11 @@ impl Fitq2CudaModel {
                         wa_args.w[gi] = wa.buf.ptr;
                         wa_args.ws[gi] = wa.scale.ptr;
                     }
+                    let (wo_k, wo_blk) = if m == 8 { (fm.gemv_i8_dp4a_wo_a_batch, 64u32) } else { (fm.gemv_i8_dp4a_wo_a_batch_4, 128u32) };
                     gpu.launch(
-                        fm.gemv_i8_dp4a_wo_a_batch,
+                        wo_k,
                         ((c.o_lora as u32).div_ceil(16), c.o_groups as u32, 1),
-                        64,
+                        wo_blk,
                         0,
                         &[
                             Arg::Raw(&wa_args as *const WoAGroupArgs as usize),
@@ -3775,30 +3813,188 @@ impl Fitq2CudaModel {
                         }
                     }
                     if !leftovers.is_empty() {
-                        let mut flat_idx: Vec<i32> = Vec::with_capacity(leftovers.len() * 8);
-                        let mut flat_wts: Vec<f32> = Vec::with_capacity(leftovers.len() * 8);
-                        let mut offs: Vec<usize> = Vec::with_capacity(leftovers.len());
-                        for &(_, ci, wi) in &leftovers {
-                            let m_pad = if ci.len() == 1 { 1 } else { 8 };
-                            offs.push(flat_idx.len());
-                            for k in 0..m_pad {
-                                flat_idx.push(if k < ci.len() { ci[k] } else { 0 });
-                                flat_wts.push(if k < wi.len() { wi[k] } else { 0.0 });
+                        // opt34: Batch leftovers with ci.len() >= 2 sharing (gu_code, dn_code) via per-expert
+                        // bp_stride != 0 in m8_batch! Eliminates ~1,530 unbatched m8_xnv calls (~1.93 ms/step!).
+                        let mut lo_by_code: Vec<((usize, usize), Vec<(usize, &[i32], &[f32])>)> = Vec::new();
+                        let mut singletons: Vec<(usize, &[i32], &[f32])> = Vec::new();
+                        for job in leftovers {
+                            let (e, ci, _) = job;
+                            let (gc_i, dc_i) = match &lw.experts[e] { ExpertSlot::Gpu(g) => (g.gu_code_idx, g.dn_code_idx), _ => (99, 99) };
+                            if ci.len() >= 2 && ci.len() <= 8 && (gc_i == 2 || gc_i == 4) && (dc_i == 2 || dc_i == 4) {
+                                if let Some((_, v)) = lo_by_code.iter_mut().find(|(k, _)| *k == (gc_i, dc_i)) {
+                                    v.push(job);
+                                } else {
+                                    lo_by_code.push(((gc_i, dc_i), vec![job]));
+                                }
+                            } else {
+                                singletons.push(job);
                             }
                         }
-                        let use_batched = flat_idx.len() <= 512;
-                        if use_batched {
-                            gpu.htod_sync(sc.exp_idx_all.ptr, &flat_idx)?;
-                            gpu.htod_sync(sc.exp_wts_all.ptr, &flat_wts)?;
+                        let (bs_gu, ss_gu, cs_gu) = (8 * (d / 16) * 32, 8 * (d / 128), 8usize);
+                        let (bs_dn, ss_dn, cs_dn) = (8 * (DOWN_PAD_K / 16) * 32, 8 * (DOWN_PAD_K / 128), 8usize);
+                        let (os_gu, os_dn) = (8 * gu_n, 8 * d);
+                        let gu_need = a256(6 * 8 * d * 4) + a256(6 * 8 * d * 4) + a256(6 * 8 * (d / 4) * 4)
+                            + a256(6 * bs_gu * 4) + a256(6 * ss_gu * 4) + a256(6 * ss_gu * 4) + a256(6 * cs_gu * 8);
+                        let can_lo_batch = boff + gu_need <= sc.dense_w_f16.bytes;
+                        let mut lo_off = boff;
+                        let mut carve_lo = |bytes: usize| -> u64 {
+                            let p = sc.dense_w_f16.ptr + lo_off as u64;
+                            lo_off += a256(bytes);
+                            p
+                        };
+                        let (in_gb, rot_gb, a32_gb, bp_gb, sc_gb, sm_gb, ct_gb) = if can_lo_batch {
+                            (
+                                carve_lo(6 * 8 * d * 4),
+                                carve_lo(6 * 8 * d * 4),
+                                carve_lo(6 * 8 * (d / 4) * 4),
+                                carve_lo(6 * bs_gu * 4),
+                                carve_lo(6 * ss_gu * 4),
+                                carve_lo(6 * ss_gu * 4),
+                                carve_lo(6 * cs_gu * 8),
+                            )
+                        } else { (0, 0, 0, 0, 0, 0, 0) };
+                        for ((c0, c1), grp) in lo_by_code {
+                            if !can_lo_batch || grp.len() < 2 {
+                                singletons.extend(grp);
+                                continue;
+                            }
+                            let gu_k = if c0 == 2 { fm.m8_batch_fq1 } else { fm.m8_batch_fq1p5 };
+                            let dn_k = if c1 == 2 { fm.m8_batch_fq1 } else { fm.m8_batch_fq1p5 };
+                            for blk in grp.chunks(6) {
+                                if blk.len() < 2 {
+                                    singletons.extend_from_slice(blk);
+                                    continue;
+                                }
+                                let ne = blk.len();
+                                let mut gu_args = M1BatchArgs { streams: [0; 6], srow: [0; 6], signs: [0; 6], unit: [0.0; 6], centre: [0.0; 6] };
+                                let mut dn_args = M1BatchArgs { streams: [0; 6], srow: [0; 6], signs: [0; 6], unit: [0.0; 6], centre: [0.0; 6] };
+                                let mut dn_out_args = M1BatchArgs { streams: [0; 6], srow: [0; 6], signs: [0; 6], unit: [0.0; 6], centre: [0.0; 6] };
+                                let mut idx_blk = [0i32; 48];
+                                let mut wts_blk = [0.0f32; 48];
+                                let mut any_gu_out = false;
+                                let mut any_dn_out = false;
+                                for (bi, &(e, ci, wi)) in blk.iter().enumerate() {
+                                    if let ExpertSlot::Gpu(ge) = &lw.experts[e] {
+                                        gu_args.streams[bi] = ge.gu_streams; gu_args.srow[bi] = ge.gu_srow;
+                                        gu_args.signs[bi] = ge.gu_out_signs.unwrap_or(0);
+                                        if ge.gu_out_signs.is_some() { any_gu_out = true; }
+                                        gu_args.unit[bi] = ge.gu_unit; gu_args.centre[bi] = ge.gu_desc.centre;
+                                        dn_args.streams[bi] = ge.dn_streams; dn_args.srow[bi] = ge.dn_srow;
+                                        dn_args.signs[bi] = ge.dn_in_signs;
+                                        dn_args.unit[bi] = ge.dn_unit; dn_args.centre[bi] = ge.dn_desc.centre;
+                                        dn_out_args.signs[bi] = ge.dn_out_signs.unwrap_or(0);
+                                        if ge.dn_out_signs.is_some() { any_dn_out = true; }
+                                    }
+                                    for k in 0..ci.len() { idx_blk[bi * 8 + k] = ci[k]; }
+                                    for k in 0..wi.len() { wts_blk[bi * 8 + k] = wi[k]; }
+                                }
+                                gpu.htod_sync(sc.exp_idx_all.ptr, &idx_blk[..ne * 8])?;
+                                gpu.htod_sync(sc.exp_wts_all.ptr, &wts_blk[..ne * 8])?;
+                                gpu.launch(fm.zero_f64, (((ne * 8) as u32).div_ceil(64), 1, 1), 64, 0, &[Arg::P(ct_gb), Arg::I((ne * 8) as i32)])?;
+                                for (bi, &(_, ci, _)) in blk.iter().enumerate() {
+                                    let ip = sc.exp_idx_all.ptr + (bi * 8 * 4) as u64;
+                                    gpu.launch(fm.gather_rows, ((d as u32).div_ceil(256), 8, 1), 256, 0, &[
+                                        Arg::P(sc.x_f32.ptr), Arg::P(ip), Arg::P(in_gb + (bi * 8 * d * 4) as u64),
+                                        Arg::I(ci.len() as i32), Arg::I(8), Arg::I(d as i32),
+                                    ])?;
+                                }
+                                gpu.launch(fm.had128_sign_pad, ((ne * 8 * (d / 128)) as u32, 1, 1), 32, 0, &[
+                                    Arg::P(in_gb), Arg::P(lw.gu_sign_in_gpu.ptr), Arg::P(rot_gb),
+                                    Arg::I((ne * 8) as i32), Arg::I(d as i32), Arg::I(d as i32), Arg::I(1),
+                                ])?;
+                                for bi in 0..ne {
+                                    gpu.launch(fm.quantize, ((8 * (d / 128)) as u32, 1, 1), 128, 0, &[
+                                        Arg::P(rot_gb + (bi * 8 * d * 4) as u64),
+                                        Arg::P(a32_gb + (bi * 8 * (d / 4) * 4) as u64),
+                                        Arg::P(bp_gb + (bi * bs_gu * 4) as u64),
+                                        Arg::P(sc_gb + (bi * ss_gu * 4) as u64),
+                                        Arg::P(sm_gb + (bi * ss_gu * 4) as u64),
+                                        Arg::P(ct_gb + (bi * cs_gu * 8) as u64),
+                                        Arg::I(d as i32), Arg::I(8),
+                                    ])?;
+                                }
+                                gpu.launch(gu_k, ((gu_n / 32) as u32, ne as u32, 1), 128, 0, &[
+                                    Arg::Raw(&gu_args as *const M1BatchArgs as usize),
+                                    Arg::P(bp_gb), Arg::P(sc_gb), Arg::P(ct_gb),
+                                    Arg::I(gu_n as i32), Arg::I(d as i32),
+                                    Arg::Raw(&bs_gu as *const usize as usize), Arg::Raw(&ss_gu as *const usize as usize), Arg::Raw(&cs_gu as *const usize as usize),
+                                    Arg::Raw(&os_gu as *const usize as usize), Arg::P(gu_out_b),
+                                ])?;
+                                if any_gu_out {
+                                    gpu.launch(fm.had128_sign_batch_m8, ((gu_n / 128) as u32, 8, ne as u32), 32, 0, &[
+                                        Arg::P(gu_out_b), Arg::Raw(&gu_args as *const M1BatchArgs as usize), Arg::P(gu_out_b),
+                                        Arg::I(gu_n as i32), Arg::I(gu_n as i32), Arg::I(0),
+                                    ])?;
+                                }
+                                gpu.launch(fm.swiglu_m8_batch, (((ne * 8 * c.inter) as u32).div_ceil(256), 1, 1), 256, 0, &[
+                                    Arg::P(gu_out_b), Arg::P(sc.exp_wts_all.ptr), Arg::P(mid_b),
+                                    Arg::I(ne as i32), Arg::I(c.inter as i32), Arg::F(c.swiglu_limit),
+                                ])?;
+                                gpu.launch(fm.had128_sign_batch_m8, ((DOWN_PAD_K / 128) as u32, 8, ne as u32), 32, 0, &[
+                                    Arg::P(mid_b), Arg::Raw(&dn_args as *const M1BatchArgs as usize), Arg::P(rot_b),
+                                    Arg::I(c.inter as i32), Arg::I(DOWN_PAD_K as i32), Arg::I(1),
+                                ])?;
+                                gpu.launch(fm.zero_f64, (((ne * 8) as u32).div_ceil(64), 1, 1), 64, 0, &[Arg::P(ct_b), Arg::I((ne * 8) as i32)])?;
+                                for bi in 0..ne {
+                                    gpu.launch(fm.quantize, ((8 * (DOWN_PAD_K / 128)) as u32, 1, 1), 128, 0, &[
+                                        Arg::P(rot_b + (bi * 8 * DOWN_PAD_K * 4) as u64),
+                                        Arg::P(a32_b + (bi * 8 * (DOWN_PAD_K / 4) * 4) as u64),
+                                        Arg::P(bp_b + (bi * bs_dn * 4) as u64),
+                                        Arg::P(sc_b + (bi * ss_dn * 4) as u64),
+                                        Arg::P(sm_b + (bi * ss_dn * 4) as u64),
+                                        Arg::P(ct_b + (bi * cs_dn * 8) as u64),
+                                        Arg::I(DOWN_PAD_K as i32), Arg::I(8),
+                                    ])?;
+                                }
+                                gpu.launch(dn_k, ((d / 32) as u32, ne as u32, 1), 128, 0, &[
+                                    Arg::Raw(&dn_args as *const M1BatchArgs as usize),
+                                    Arg::P(bp_b), Arg::P(sc_b), Arg::P(ct_b),
+                                    Arg::I(d as i32), Arg::I(DOWN_PAD_K as i32),
+                                    Arg::Raw(&bs_dn as *const usize as usize), Arg::Raw(&ss_dn as *const usize as usize), Arg::Raw(&cs_dn as *const usize as usize),
+                                    Arg::Raw(&os_dn as *const usize as usize), Arg::P(dn_out_b),
+                                ])?;
+                                if any_dn_out {
+                                    gpu.launch(fm.had128_sign_batch_m8, ((d / 128) as u32, 8, ne as u32), 32, 0, &[
+                                        Arg::P(dn_out_b), Arg::Raw(&dn_out_args as *const M1BatchArgs as usize), Arg::P(dn_out_b),
+                                        Arg::I(d as i32), Arg::I(d as i32), Arg::I(0),
+                                    ])?;
+                                }
+                                for (bi, &(_, ci, _)) in blk.iter().enumerate() {
+                                    let ip = sc.exp_idx_all.ptr + (bi * 8 * 4) as u64;
+                                    gpu.launch(fm.scatter_add_rows, ((d as u32).div_ceil(256), ci.len() as u32, 1), 256, 0, &[
+                                        Arg::P(dn_out_b + (bi * os_dn * 4) as u64),
+                                        Arg::P(ip), Arg::P(sc.moe_y.ptr),
+                                        Arg::I(ci.len() as i32), Arg::I(d as i32),
+                                    ])?;
+                                }
+                            }
                         }
-                        for (ji, &(e, ci, wi)) in leftovers.iter().enumerate() {
-                            if let ExpertSlot::Gpu(ge) = &lw.experts[e] {
-                                let pre = if use_batched {
-                                    Some((sc.exp_idx_all.ptr + (offs[ji] * 4) as u64, sc.exp_wts_all.ptr + (offs[ji] * 4) as u64))
-                                } else {
-                                    None
-                                };
-                                self.run_gpu_expert_chunk(gc, lw, ge, sc.x_f32.ptr, ci, wi, sc.moe_y.ptr, None, pre)?;
+                        if !singletons.is_empty() {
+                            let mut flat_idx: Vec<i32> = Vec::with_capacity(singletons.len() * 8);
+                            let mut flat_wts: Vec<f32> = Vec::with_capacity(singletons.len() * 8);
+                            let mut offs: Vec<usize> = Vec::with_capacity(singletons.len());
+                            for &(_, ci, wi) in &singletons {
+                                let m_pad = if ci.len() == 1 { 1 } else { 8 };
+                                offs.push(flat_idx.len());
+                                for k in 0..m_pad {
+                                    flat_idx.push(if k < ci.len() { ci[k] } else { 0 });
+                                    flat_wts.push(if k < wi.len() { wi[k] } else { 0.0 });
+                                }
+                            }
+                            let use_batched = flat_idx.len() <= 512;
+                            if use_batched {
+                                gpu.htod_sync(sc.exp_idx_all.ptr, &flat_idx)?;
+                                gpu.htod_sync(sc.exp_wts_all.ptr, &flat_wts)?;
+                            }
+                            for (ji, &(e, ci, wi)) in singletons.iter().enumerate() {
+                                if let ExpertSlot::Gpu(ge) = &lw.experts[e] {
+                                    let pre = if use_batched {
+                                        Some((sc.exp_idx_all.ptr + (offs[ji] * 4) as u64, sc.exp_wts_all.ptr + (offs[ji] * 4) as u64))
+                                    } else {
+                                        None
+                                    };
+                                    self.run_gpu_expert_chunk(gc, lw, ge, sc.x_f32.ptr, ci, wi, sc.moe_y.ptr, None, pre)?;
+                                }
                             }
                         }
                     }
@@ -5565,11 +5761,17 @@ impl Fitq2CudaModel {
                     let on_gpu_xy = if x_dev != 0 { Some((x_dev, y_dev, ip, wp, nt, x_is_bf16)) } else { None };
                     static M8_PREFILL_MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
                     let m8_prefill_max = *M8_PREFILL_MAX.get_or_init(|| {
-                        std::env::var("FITQ2_M8_PREFILL_MAX").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(8)
+                        std::env::var("FITQ2_M8_PREFILL_MAX").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(16)
                     });
                     if x_dev != 0 && nt <= m8_prefill_max && (ge.gu_code_idx == 2 || ge.gu_code_idx == 4) && (ge.dn_code_idx == 2 || ge.dn_code_idx == 4) {
-                        // opt29: Route small prefill buckets (nt <= 8) to m1_x2 / m8_xnv (2.4-3.1x faster than hmma75_fq1_t16!)
-                        self.run_gpu_expert_chunk_xy(gc, lw, ge, x_dev, x_is_bf16, ip, wp, nt, y_dev)?;
+                        // opt29+34: Route small prefill buckets (nt <= m8_prefill_max, chunks of <=8) to m1_x2 / m8_xnv
+                        // (40.4 us vs hmma75_fq1_t16 141.1 us -> 1.74-3.5x faster even at nt=9..16!)
+                        let mut ch0 = 0usize;
+                        while ch0 < nt {
+                            let cnt = (nt - ch0).min(8);
+                            self.run_gpu_expert_chunk_xy(gc, lw, ge, x_dev, x_is_bf16, ip + (ch0 * 4) as u64, wp + (ch0 * 4) as u64, cnt, y_dev)?;
+                            ch0 += cnt;
+                        }
                     } else {
                         let gu_os = ge.gu_out_signs.unwrap_or(0);
                         let dn_os = ge.dn_out_signs.unwrap_or(0);
