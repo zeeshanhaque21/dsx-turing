@@ -1227,10 +1227,20 @@ extern "C" __global__ void fitq2_scatter_add_rows(const float* __restrict__ src,
 // Block: 128 threads = 4 warps -> 4 (m, h_pair) pairs per block.
 // Each warp loads every win_kv / comp_kv row ONCE and updates 2 heads (2x less KV bandwidth & __ldg!).
 // Each lane owns 4 float4s = 16 floats of head_dim=512 (32 lanes * 16 = 512).
+__device__ __forceinline__ float4 load_kv_f16_as_f4(const __half* __restrict__ row, int idx, int hd4) {
+  if (idx >= hd4) return make_float4(0.f, 0.f, 0.f, 0.f);
+  uint2 pk = __ldg(reinterpret_cast<const uint2*>(row) + idx);
+  __half2 h0 = *reinterpret_cast<const __half2*>(&pk.x);
+  __half2 h1 = *reinterpret_cast<const __half2*>(&pk.y);
+  float2 f0 = __half22float2(h0);
+  float2 f1 = __half22float2(h1);
+  return make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+
 extern "C" __global__ void __launch_bounds__(128)
 fitq2_attn_batch_f32(const float* __restrict__ q,
-                     const float* __restrict__ win_kv, int win_cap,
-                     const float* __restrict__ comp_kv, int comp_cap,
+                     const __half* __restrict__ win_kv, int win_cap,
+                     const __half* __restrict__ comp_kv, int comp_cap,
                      const int* __restrict__ topk, int max_k,
                      const float* __restrict__ sinks,
                      float* __restrict__ out,
@@ -1267,13 +1277,13 @@ fitq2_attn_batch_f32(const float* __restrict__ q,
   // Window tokens: oldest .. current
   int w_start = (t + 1 > win_size) ? (t + 1 - win_size) : 0;
   for (int pos = w_start; pos <= t; pos++) {
-    const float4* kv4 = reinterpret_cast<const float4*>(win_kv + (size_t)(pos % win_cap) * hd);
+    const __half* kv_row = win_kv + (size_t)(pos % win_cap) * hd;
     float4 kv_r[4];
     float d0 = 0.0f, d1 = 0.0f;
     #pragma unroll
     for (int e = 0; e < 4; e++) {
       int idx = lane + e * 32;
-      kv_r[e] = (idx < hd4) ? __ldg(kv4 + idx) : make_float4(0.f, 0.f, 0.f, 0.f);
+      kv_r[e] = load_kv_f16_as_f4(kv_row, idx, hd4);
       d0 += q0[e].x * kv_r[e].x + q0[e].y * kv_r[e].y + q0[e].z * kv_r[e].z + q0[e].w * kv_r[e].w;
       if (has_h1) {
         d1 += q1[e].x * kv_r[e].x + q1[e].y * kv_r[e].y + q1[e].z * kv_r[e].z + q1[e].w * kv_r[e].w;
@@ -1319,13 +1329,13 @@ fitq2_attn_batch_f32(const float* __restrict__ q,
     for (int ki = 0; ki < max_k; ki++) {
       int ci = __ldg(tk + ki);
       if (ci < 0 || ci >= comp_cap) continue;
-      const float4* kv4 = reinterpret_cast<const float4*>(comp_kv + (size_t)ci * hd);
+      const __half* kv_row = comp_kv + (size_t)ci * hd;
       float4 kv_r[4];
       float d0 = 0.0f, d1 = 0.0f;
       #pragma unroll
       for (int e = 0; e < 4; e++) {
         int idx = lane + e * 32;
-        kv_r[e] = (idx < hd4) ? __ldg(kv4 + idx) : make_float4(0.f, 0.f, 0.f, 0.f);
+        kv_r[e] = load_kv_f16_as_f4(kv_row, idx, hd4);
         d0 += q0[e].x * kv_r[e].x + q0[e].y * kv_r[e].y + q0[e].z * kv_r[e].z + q0[e].w * kv_r[e].w;
         if (has_h1) {
           d1 += q1[e].x * kv_r[e].x + q1[e].y * kv_r[e].y + q1[e].z * kv_r[e].z + q1[e].w * kv_r[e].w;
@@ -1811,8 +1821,8 @@ fitq2_gemv_f16(const __half* __restrict__ w,
 // 4 warps cooperate to split the window + top-k keys in parallel, then merge online softmax in SMEM!
 extern "C" __global__ void __launch_bounds__(128)
 fitq2_attn_m1_f32(const float* __restrict__ q,
-                  const float* __restrict__ win_kv, int win_cap,
-                  const float* __restrict__ comp_kv, int comp_cap,
+                  const __half* __restrict__ win_kv, int win_cap,
+                  const __half* __restrict__ comp_kv, int comp_cap,
                   const int* __restrict__ topk, int max_k,
                   const float* __restrict__ sinks,
                   float* __restrict__ out,
@@ -1836,13 +1846,13 @@ fitq2_attn_m1_f32(const float* __restrict__ q,
   // Stride window keys across 4 warps
   int w_start = (t + 1 > win_size) ? (t + 1 - win_size) : 0;
   for (int pos = w_start + warp; pos <= t; pos += 4) {
-    const float4* kv4 = reinterpret_cast<const float4*>(win_kv + (size_t)(pos % win_cap) * hd);
+    const __half* kv_row = win_kv + (size_t)(pos % win_cap) * hd;
     float4 kv_r[4];
     float dot = 0.0f;
     #pragma unroll
     for (int e = 0; e < 4; e++) {
       int idx = lane + e * 32;
-      kv_r[e] = (idx < hd4) ? __ldg(kv4 + idx) : make_float4(0.f, 0.f, 0.f, 0.f);
+      kv_r[e] = load_kv_f16_as_f4(kv_row, idx, hd4);
       dot = fmaf(qv[e].x, kv_r[e].x, dot); dot = fmaf(qv[e].y, kv_r[e].y, dot);
       dot = fmaf(qv[e].z, kv_r[e].z, dot); dot = fmaf(qv[e].w, kv_r[e].w, dot);
     }
@@ -1867,13 +1877,13 @@ fitq2_attn_m1_f32(const float* __restrict__ q,
     for (int ki = warp; ki < max_k; ki += 4) {
       int ci = __ldg(topk + ki);
       if (ci < 0 || ci >= comp_cap) continue;
-      const float4* kv4 = reinterpret_cast<const float4*>(comp_kv + (size_t)ci * hd);
+      const __half* kv_row = comp_kv + (size_t)ci * hd;
       float4 kv_r[4];
       float dot = 0.0f;
       #pragma unroll
       for (int e = 0; e < 4; e++) {
         int idx = lane + e * 32;
-        kv_r[e] = (idx < hd4) ? __ldg(kv4 + idx) : make_float4(0.f, 0.f, 0.f, 0.f);
+        kv_r[e] = load_kv_f16_as_f4(kv_row, idx, hd4);
         dot = fmaf(qv[e].x, kv_r[e].x, dot); dot = fmaf(qv[e].y, kv_r[e].y, dot);
         dot = fmaf(qv[e].z, kv_r[e].z, dot); dot = fmaf(qv[e].w, kv_r[e].w, dot);
       }
@@ -2610,8 +2620,8 @@ extern "C" __global__ void fitq2_indexer_reduce_f32(const float* __restrict__ do
 // and computes QK^T + PV on FP16 Tensor Cores with FP32 online softmax & FP32 O accumulation.
 extern "C" __global__ void __launch_bounds__(128)
 fitq2_attn_batch_tc_f16(const float* __restrict__ q,
-                        const float* __restrict__ win_kv, int win_cap,
-                        const float* __restrict__ comp_kv, int comp_cap,
+                        const __half* __restrict__ win_kv, int win_cap,
+                        const __half* __restrict__ comp_kv, int comp_cap,
                         const int* __restrict__ topk, int max_k,
                         const float* __restrict__ sinks,
                         float* __restrict__ out,
@@ -2664,26 +2674,22 @@ fitq2_attn_batch_tc_f16(const float* __restrict__ q,
   const int* tk_row = use_comp ? (topk + (size_t)m * max_k) : nullptr;
 
   for (int base = 0; base < total_kv; base += 16) {
-    // 1. Load up to 16 KV rows cooperatively into smem_kv as FP16.
-    for (int i = tid; i < 16 * 128; i += 128) {
-      int tk = i >> 7;        // 0..15
-      int d4 = i & 127;       // 0..127 float4s
+    // 1. Direct uint4 FP16 copy into smem_kv (2x less HBM traffic, ZERO fp32->fp16 conversion!)
+    for (int i = tid; i < 16 * 64; i += 128) {
+      int tk = i >> 6;        // 0..15
+      int d8 = i & 63;        // 0..63 uint4s (8 halfs each = 512 halfs!)
       int idx = base + tk;
-      float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+      uint4 v = make_uint4(0u, 0u, 0u, 0u);
       if (idx < total_win) {
         int pos = w_start + idx;
-        v = __ldg(reinterpret_cast<const float4*>(win_kv + (size_t)(pos % win_cap) * HD) + d4);
+        v = __ldg(reinterpret_cast<const uint4*>(win_kv + (size_t)(pos % win_cap) * HD) + d8);
       } else if (idx < total_kv) {
         int ci = __ldg(tk_row + (idx - total_win));
         if (ci >= 0 && ci < comp_cap) {
-          v = __ldg(reinterpret_cast<const float4*>(comp_kv + (size_t)ci * HD) + d4);
+          v = __ldg(reinterpret_cast<const uint4*>(comp_kv + (size_t)ci * HD) + d8);
         }
       }
-      __half2 h01 = __floats2half2_rn(v.x, v.y);
-      __half2 h23 = __floats2half2_rn(v.z, v.w);
-      __half2* dst = reinterpret_cast<__half2*>(&smem_kv[tk][d4 * 4]);
-      dst[0] = h01;
-      dst[1] = h23;
+      *reinterpret_cast<uint4*>(&smem_kv[tk][d8 * 8]) = v;
     }
     if (tid < 16) {
       int idx = base + tid;
@@ -3533,8 +3539,8 @@ fitq2_gemv_i8_dp4a_1r_xstr(const signed char* __restrict__ w,
 
 // Batched decode sparse attention across B<=8 streams in ONE launch: grid=(nh, B, 1)!
 struct AttnBatchArgs {
-  const float* win_kv[8];
-  const float* comp_kv[8];
+  const __half* win_kv[8];
+  const __half* comp_kv[8];
 };
 
 extern "C" __global__ void __launch_bounds__(128)
@@ -3548,8 +3554,8 @@ fitq2_attn_m1_batch_f32(const float* __restrict__ q_base,
   const int h = blockIdx.x;
   const int s_i = blockIdx.y;
   if (h >= nh) return;
-  const float* win_kv = args.win_kv[s_i];
-  const float* comp_kv = args.comp_kv[s_i];
+  const __half* win_kv = args.win_kv[s_i];
+  const __half* comp_kv = args.comp_kv[s_i];
   const float* q = q_base + (size_t)s_i * nh * hd;
   float* out = out_base + (size_t)s_i * nh * hd;
   const int* topk = (topk_base != nullptr && max_k > 0) ? (topk_base + (size_t)s_i * max_k) : nullptr;
@@ -3568,13 +3574,13 @@ fitq2_attn_m1_batch_f32(const float* __restrict__ q_base,
   float den = 0.0f;
   int w_start = (t + 1 > win_size) ? (t + 1 - win_size) : 0;
   for (int pos = w_start + warp; pos <= t; pos += 4) {
-    const float4* kv4 = reinterpret_cast<const float4*>(win_kv + (size_t)(pos % win_cap) * hd);
+    const __half* kv_row = win_kv + (size_t)(pos % win_cap) * hd;
     float4 kv_r[4];
     float dot = 0.0f;
     #pragma unroll
     for (int e = 0; e < 4; e++) {
       int idx = lane + e * 32;
-      kv_r[e] = (idx < hd4) ? __ldg(kv4 + idx) : make_float4(0.f, 0.f, 0.f, 0.f);
+      kv_r[e] = load_kv_f16_as_f4(kv_row, idx, hd4);
       dot = fmaf(qv[e].x, kv_r[e].x, dot); dot = fmaf(qv[e].y, kv_r[e].y, dot);
       dot = fmaf(qv[e].z, kv_r[e].z, dot); dot = fmaf(qv[e].w, kv_r[e].w, dot);
     }
@@ -3595,13 +3601,13 @@ fitq2_attn_m1_batch_f32(const float* __restrict__ q_base,
     for (int ki = warp; ki < max_k; ki += 4) {
       int ci = __ldg(topk + ki);
       if (ci < 0 || ci >= comp_cap) continue;
-      const float4* kv4 = reinterpret_cast<const float4*>(comp_kv + (size_t)ci * hd);
+      const __half* kv_row = comp_kv + (size_t)ci * hd;
       float4 kv_r[4];
       float dot = 0.0f;
       #pragma unroll
       for (int e = 0; e < 4; e++) {
         int idx = lane + e * 32;
-        kv_r[e] = (idx < hd4) ? __ldg(kv4 + idx) : make_float4(0.f, 0.f, 0.f, 0.f);
+        kv_r[e] = load_kv_f16_as_f4(kv_row, idx, hd4);
         dot = fmaf(qv[e].x, kv_r[e].x, dot); dot = fmaf(qv[e].y, kv_r[e].y, dot);
         dot = fmaf(qv[e].z, kv_r[e].z, dot); dot = fmaf(qv[e].w, kv_r[e].w, dot);
       }
@@ -3967,8 +3973,8 @@ fitq2_attn_m1_batch_mh4_f32(const float* __restrict__ q_base,
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int hd4 = hd >> 2;
-  const float* win_kv = args.win_kv[s_i];
-  const float* comp_kv = args.comp_kv[s_i];
+  const __half* win_kv = args.win_kv[s_i];
+  const __half* comp_kv = args.comp_kv[s_i];
   const float* q = q_base + (size_t)s_i * nh * hd;
   float* out = out_base + (size_t)s_i * nh * hd;
   const int* topk = (topk_base != nullptr && max_k > 0) ? (topk_base + (size_t)s_i * max_k) : nullptr;
@@ -4000,13 +4006,13 @@ fitq2_attn_m1_batch_mh4_f32(const float* __restrict__ q_base,
 
   int w_start = (t + 1 > win_size) ? (t + 1 - win_size) : 0;
   for (int pos = w_start + warp; pos <= t; pos += 8) {
-    const float4* kv4 = reinterpret_cast<const float4*>(win_kv + (size_t)(pos % win_cap) * hd);
+    const __half* kv_row = win_kv + (size_t)(pos % win_cap) * hd;
     float4 kv_r[4];
     float dot[4] = {0.f, 0.f, 0.f, 0.f};
     #pragma unroll
     for (int e = 0; e < 4; e++) {
       int idx = lane + e * 32;
-      kv_r[e] = (idx < hd4) ? __ldg(kv4 + idx) : make_float4(0.f, 0.f, 0.f, 0.f);
+      kv_r[e] = load_kv_f16_as_f4(kv_row, idx, hd4);
       #pragma unroll
       for (int hi = 0; hi < 4; hi++) {
         float4 qv = s_q[hi][idx];
@@ -4041,13 +4047,13 @@ fitq2_attn_m1_batch_mh4_f32(const float* __restrict__ q_base,
     for (int ki = warp; ki < max_k; ki += 8) {
       int ci = __ldg(topk + ki);
       if (ci < 0 || ci >= comp_cap) continue;
-      const float4* kv4 = reinterpret_cast<const float4*>(comp_kv + (size_t)ci * hd);
+      const __half* kv_row = comp_kv + (size_t)ci * hd;
       float4 kv_r[4];
       float dot[4] = {0.f, 0.f, 0.f, 0.f};
       #pragma unroll
       for (int e = 0; e < 4; e++) {
         int idx = lane + e * 32;
-        kv_r[e] = (idx < hd4) ? __ldg(kv4 + idx) : make_float4(0.f, 0.f, 0.f, 0.f);
+        kv_r[e] = load_kv_f16_as_f4(kv_row, idx, hd4);
         #pragma unroll
         for (int hi = 0; hi < 4; hi++) {
           float4 qv = s_q[hi][idx];
@@ -4140,8 +4146,8 @@ fitq2_attn_m1_batch_mh2_f32(const float* __restrict__ q_base,
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int hd4 = hd >> 2;
-  const float* win_kv = args.win_kv[s_i];
-  const float* comp_kv = args.comp_kv[s_i];
+  const __half* win_kv = args.win_kv[s_i];
+  const __half* comp_kv = args.comp_kv[s_i];
   const float* q = q_base + (size_t)s_i * nh * hd;
   float* out = out_base + (size_t)s_i * nh * hd;
   const int* topk = (topk_base != nullptr && max_k > 0) ? (topk_base + (size_t)s_i * max_k) : nullptr;
@@ -4161,13 +4167,13 @@ fitq2_attn_m1_batch_mh2_f32(const float* __restrict__ q_base,
   float mx0 = -1e30f, mx1 = -1e30f, den0 = 0.f, den1 = 0.f;
   int w_start = (t + 1 > win_size) ? (t + 1 - win_size) : 0;
   for (int pos = w_start + warp; pos <= t; pos += 8) {
-    const float4* kv4 = reinterpret_cast<const float4*>(win_kv + (size_t)(pos % win_cap) * hd);
+    const __half* kv_row = win_kv + (size_t)(pos % win_cap) * hd;
     float4 kv_r[4];
     float d0 = 0.f, d1 = 0.f;
     #pragma unroll
     for (int e = 0; e < 4; e++) {
       int idx = lane + e * 32;
-      kv_r[e] = (idx < hd4) ? __ldg(kv4 + idx) : make_float4(0.f, 0.f, 0.f, 0.f);
+      kv_r[e] = load_kv_f16_as_f4(kv_row, idx, hd4);
       d0 = fmaf(qv[0][e].x, kv_r[e].x, d0); d0 = fmaf(qv[0][e].y, kv_r[e].y, d0);
       d0 = fmaf(qv[0][e].z, kv_r[e].z, d0); d0 = fmaf(qv[0][e].w, kv_r[e].w, d0);
       d1 = fmaf(qv[1][e].x, kv_r[e].x, d1); d1 = fmaf(qv[1][e].y, kv_r[e].y, d1);
@@ -4196,13 +4202,13 @@ fitq2_attn_m1_batch_mh2_f32(const float* __restrict__ q_base,
     for (int ki = warp; ki < max_k; ki += 8) {
       int ci = __ldg(topk + ki);
       if (ci < 0 || ci >= comp_cap) continue;
-      const float4* kv4 = reinterpret_cast<const float4*>(comp_kv + (size_t)ci * hd);
+      const __half* kv_row = comp_kv + (size_t)ci * hd;
       float4 kv_r[4];
       float d0 = 0.f, d1 = 0.f;
       #pragma unroll
       for (int e = 0; e < 4; e++) {
         int idx = lane + e * 32;
-        kv_r[e] = (idx < hd4) ? __ldg(kv4 + idx) : make_float4(0.f, 0.f, 0.f, 0.f);
+        kv_r[e] = load_kv_f16_as_f4(kv_row, idx, hd4);
         d0 = fmaf(qv[0][e].x, kv_r[e].x, d0); d0 = fmaf(qv[0][e].y, kv_r[e].y, d0);
         d0 = fmaf(qv[0][e].z, kv_r[e].z, d0); d0 = fmaf(qv[0][e].w, kv_r[e].w, d0);
         d1 = fmaf(qv[1][e].x, kv_r[e].x, d1); d1 = fmaf(qv[1][e].y, kv_r[e].y, d1);

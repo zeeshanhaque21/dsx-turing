@@ -642,8 +642,8 @@ impl CudaState {
             let g = if l < SPLIT_LAYER { &m.g0.gpu } else { &m.g1.gpu };
             let lw = &m.layers[l];
             let max_comp = if lw.ratio > 0 { max_seq.div_ceil(lw.ratio) + 4 } else { 0 };
-            let win_kv = g.alloc_zeroed(WIN_CAP * m.cfg.head_dim * 4)?;
-            let comp_kv = if lw.is_kv_src { Some(g.alloc_zeroed(max_comp * m.cfg.head_dim * 4)?) } else { None };
+            let win_kv = g.alloc_zeroed(WIN_CAP * m.cfg.head_dim * 2)?;
+            let comp_kv = if lw.is_kv_src { Some(g.alloc_zeroed(max_comp * m.cfg.head_dim * 2)?) } else { None };
             let idx_k = if lw.is_kv_src { Some(g.alloc_zeroed(max_comp * m.cfg.idx_dim * 4)?) } else { None };
             layers.push(LayerKvGpu {
                 win_kv,
@@ -2640,12 +2640,12 @@ impl Fitq2CudaModel {
             let ls = &mut states[0].layers[l];
             for r in 0..m {
                 let slot = (pos0 + r) % WIN_CAP;
-                gpu.dtod(ls.win_kv.ptr + (slot * hd * 4) as u64, sc.kv.ptr + (r * hd * 4) as u64, hd * 4)?;
+                launch_f32_to_f16(gpu, fm, sc.kv.ptr + (r * hd * 4) as u64, ls.win_kv.ptr + (slot * hd * 2) as u64, hd)?;
             }
         } else {
             for si in 0..m {
                 let slot = pos0 % WIN_CAP;
-                gpu.dtod(states[si].layers[l].win_kv.ptr + (slot * hd * 4) as u64, sc.kv.ptr + (si * hd * 4) as u64, hd * 4)?;
+                launch_f32_to_f16(gpu, fm, sc.kv.ptr + (si * hd * 4) as u64, states[si].layers[l].win_kv.ptr + (slot * hd * 2) as u64, hd)?;
             }
         }
 
@@ -2778,7 +2778,7 @@ impl Fitq2CudaModel {
                         Arg::P(sc.comp_lat.ptr), Arg::I((comp_lat_count * hd) as i32), Arg::I(16), Arg::I(1),
                     ])?;
                     let off = states[0].layers[l].comp_len;
-                    gpu.dtod(states[0].layers[l].comp_kv.as_ref().unwrap().ptr + (off * hd * 4) as u64, sc.comp_lat.ptr, comp_lat_count * hd * 4)?;
+                    launch_f32_to_f16(gpu, fm, sc.comp_lat.ptr, states[0].layers[l].comp_kv.as_ref().unwrap().ptr + (off * hd * 2) as u64, comp_lat_count * hd)?;
                     states[0].layers[l].comp_len += comp_lat_count;
                 }
             } else {
@@ -2824,7 +2824,7 @@ impl Fitq2CudaModel {
                     ])?;
                     for si in 0..m {
                         let off = states[si].layers[l].comp_len;
-                        gpu.dtod(states[si].layers[l].comp_kv.as_ref().unwrap().ptr + (off * hd * 4) as u64, sc.comp_lat.ptr + (si * hd * 4) as u64, hd * 4)?;
+                        launch_f32_to_f16(gpu, fm, sc.comp_lat.ptr + (si * hd * 4) as u64, states[si].layers[l].comp_kv.as_ref().unwrap().ptr + (off * hd * 2) as u64, hd)?;
                         states[si].layers[l].comp_len += 1;
                     }
                 }
@@ -4548,10 +4548,11 @@ impl Fitq2CudaModel {
             while r < m {
                 let slot = (pos0 + r) % WIN_CAP;
                 let take = (m - r).min(WIN_CAP - slot);
-                gpu.dtod(
-                    st.layers[l].win_kv.ptr + (slot * hd * 4) as u64,
+                launch_f32_to_f16(
+                    gpu, fm,
                     sc.kv.ptr + (r * hd * 4) as u64,
-                    take * hd * 4,
+                    st.layers[l].win_kv.ptr + (slot * hd * 2) as u64,
+                    take * hd,
                 )?;
                 r += take;
             }
@@ -4640,7 +4641,7 @@ impl Fitq2CudaModel {
                     Arg::P(sc.comp_lat.ptr), Arg::I((comp_lat_count * hd) as i32), Arg::I(16), Arg::I(1),
                 ])?;
                 let off = st.layers[l].comp_len;
-                gpu.dtod(st.layers[l].comp_kv.as_ref().unwrap().ptr + (off * hd * 4) as u64, sc.comp_lat.ptr, comp_lat_count * hd * 4)?;
+                launch_f32_to_f16(gpu, fm, sc.comp_lat.ptr, st.layers[l].comp_kv.as_ref().unwrap().ptr + (off * hd * 2) as u64, comp_lat_count * hd)?;
                 st.layers[l].comp_len += comp_lat_count;
             }
         }
