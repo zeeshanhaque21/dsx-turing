@@ -5063,3 +5063,11 @@ fitq2_dfly2_corr_attn_f32(const float* __restrict__ q_all,            // [nh, hd
     }
   }
 }
+
+extern "C" __global__ void __launch_bounds__(256)
+fitq2_bswap32_inplace(unsigned int* __restrict__ x, int n_words) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  if (i < n_words) {
+    x[i] = __byte_perm(x[i], 0u, 0x0123u);
+  }
+}

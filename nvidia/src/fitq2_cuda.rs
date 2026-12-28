@@ -67,6 +67,7 @@ pub(crate) struct Fitq2Mod {
     m1_xtok_batch_fq1: Kernel,
     m1_xtok_batch_fq1p5: Kernel,
     unrot_reduce_m1_xtok_batch: Kernel,
+    bswap32_inplace: Kernel,
     m8_batch_fq1: Kernel,
     m8_batch_fq1p5: Kernel,
     had128_sign_batch_m8: Kernel,
@@ -202,6 +203,7 @@ impl Fitq2Mod {
             m1_xtok_batch_fq1: get("fitq2_m1_xtok_batch_fq1")?,
             m1_xtok_batch_fq1p5: get("fitq2_m1_xtok_batch_fq1p5")?,
             unrot_reduce_m1_xtok_batch: get("fitq2_unrot_reduce_m1_xtok_batch")?,
+            bswap32_inplace: get("fitq2_bswap32_inplace")?,
             m8_batch_fq1: get("fitq2_m8_batch_fq1")?,
             m8_batch_fq1p5: get("fitq2_m8_batch_fq1p5")?,
             had128_sign_batch_m8: get("fitq2_had128_sign_batch_m8")?,
@@ -1669,79 +1671,86 @@ impl Fitq2CudaModel {
         }
         let Some(ce_gu_cidx) = fitq2_gpu::code_index(ce_gu_desc).map(|x| x as usize) else { return Ok(false); };
         let Some(ce_dn_cidx) = fitq2_gpu::code_index(ce_dn_desc).map(|x| x as usize) else { return Ok(false); };
-        let gpu = if l < SPLIT_LAYER { &self.g0.gpu } else { &self.g1.gpu };
+        let (gpu, fm, sc, pstage_mu) = if l < SPLIT_LAYER {
+            (&self.g0.gpu, &self.g0.fm, &self.g0.sc, &self.pinned_stage0)
+        } else {
+            (&self.g1.gpu, &self.g1.fm, &self.g1.sc, &self.pinned_stage1)
+        };
+        if pk.len > sc.exp_stream_raw.bytes { return Ok(false); }
         gpu.bind();
         gpu.sync()?;
+        let mut pguard = pstage_mu.lock().unwrap();
+        if pguard.is_none() {
+            *pguard = HostBuf::new(20 * 1024 * 1024).ok();
+        }
+        let Some(pstage) = pguard.as_mut() else { return Ok(false); };
+        if pk.len > pstage.bytes { return Ok(false); }
+        let ev_all = pstage.as_mut_slice::<u8>();
+        let ev_buf = &mut ev_all[..pk.len];
+        let pslice = pbuf.as_mut_slice::<u8>();
 
-        let bswap_copy = |src: &[u8], dst: &mut [u8]| {
-            debug_assert_eq!(src.len(), dst.len());
-            for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-                let v = u32::from_ne_bytes([s[0], s[1], s[2], s[3]]).swap_bytes().to_ne_bytes();
-                d.copy_from_slice(&v);
-            }
-        };
-        let bswap_inplace = |buf: &mut [u8]| {
-            for d in buf.chunks_exact_mut(4) {
-                let v = u32::from_ne_bytes([d[0], d[1], d[2], d[3]]).swap_bytes().to_ne_bytes();
-                d.copy_from_slice(&v);
-            }
-        };
+        // 1. Kick off async pinned H2D of `e_in` (BE bytes) on side DMA stream -> `sc.exp_stream_raw`!
+        //    Overlaps full-duplex with GPU bswap + pinned D2H of victim `e_out` into `ev_buf`.
+        gpu.htod_side(sc.exp_stream_raw.ptr, &pslice[pk.off..pk.off + pk.len])?;
+
+        // 2. Byte-swap victim `e_out` LE -> BE ON GPU (`0.01 ms`), then pinned D2H straight into `ev_buf`.
+        let gu_words_n = pk.lens[0] / 4;
+        let dn_words_n = pk.lens[1] / 4;
+        gpu.launch(fm.bswap32_inplace, ((gu_words_n as u32).div_ceil(256), 1, 1), 256, 0, &[
+            Arg::P(ge_gu_ptr), Arg::I(gu_words_n as i32),
+        ])?;
+        gpu.launch(fm.bswap32_inplace, ((dn_words_n as u32).div_ceil(256), 1, 1), 256, 0, &[
+            Arg::P(ge_dn_ptr), Arg::I(dn_words_n as i32),
+        ])?;
+        gpu.dtoh(&mut ev_buf[pk.offs[0]..pk.offs[0] + pk.lens[0]], ge_gu_ptr)?;
+        gpu.dtoh(&mut ev_buf[pk.offs[1]..pk.offs[1] + pk.lens[1]], ge_dn_ptr)?;
+        gpu.dtoh(&mut ev_buf[pk.offs[2]..pk.offs[2] + pk.lens[2]], ge_gu_sr)?;
+        if let Some(p) = ge_gu_os_p {
+            gpu.dtoh(&mut ev_buf[pk.offs[3]..pk.offs[3] + pk.lens[3]], p)?;
+        }
+        gpu.dtoh(&mut ev_buf[pk.offs[4]..pk.offs[4] + pk.lens[4]], ge_dn_sr)?;
+        gpu.dtoh(&mut ev_buf[pk.offs[5]..pk.offs[5] + pk.lens[5]], ge_dn_in_p)?;
+        if let Some(p) = ge_dn_os_p {
+            gpu.dtoh(&mut ev_buf[pk.offs[6]..pk.offs[6] + pk.lens[6]], p)?;
+        }
+        gpu.side_sync()?;
+        gpu.sync()?;
+
+        // 3. Move `e_in` from `sc.exp_stream_raw` -> victim's exact GPU arena slot via dtod + on-GPU bswap32!
+        //    (Trailing `DOWN_PAD_K` zeros of `ge_dn_ptr` stay untouched.)
+        let sr = sc.exp_stream_raw.ptr;
+        gpu.dtod(ge_gu_ptr, sr + pk.offs[0] as u64, pk.lens[0])?;
+        gpu.dtod(ge_dn_ptr, sr + pk.offs[1] as u64, pk.lens[1])?;
+        gpu.dtod(ge_gu_sr, sr + pk.offs[2] as u64, pk.lens[2])?;
+        if let Some(p) = ge_gu_os_p {
+            gpu.dtod(p, sr + pk.offs[3] as u64, pk.lens[3])?;
+        }
+        gpu.dtod(ge_dn_sr, sr + pk.offs[4] as u64, pk.lens[4])?;
+        gpu.dtod(ge_dn_in_p, sr + pk.offs[5] as u64, pk.lens[5])?;
+        if let Some(p) = ge_dn_os_p {
+            gpu.dtod(p, sr + pk.offs[6] as u64, pk.lens[6])?;
+        }
+        gpu.launch(fm.bswap32_inplace, ((gu_words_n as u32).div_ceil(256), 1, 1), 256, 0, &[
+            Arg::P(ge_gu_ptr), Arg::I(gu_words_n as i32),
+        ])?;
+        gpu.launch(fm.bswap32_inplace, ((dn_words_n as u32).div_ceil(256), 1, 1), 256, 0, &[
+            Arg::P(ge_dn_ptr), Arg::I(dn_words_n as i32),
+        ])?;
+
+        // 4. In parallel with GPU dtod+bswap32, write evicted `e_out` (already BE!) into `e_in`'s pinned slot.
+        pslice[pk.off..pk.off + pk.len].copy_from_slice(ev_buf);
         let bytes_to_f32 = |b: &[u8]| -> Vec<f32> {
             b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
         };
-
-        // 1. Download victim GPU expert sub-buffers (unpadded dn bytes only — trailing zeros stay untouched on GPU).
-        let mut ev_gu = vec![0u8; pk.lens[0]];
-        let mut ev_dn = vec![0u8; pk.lens[1]];
-        let mut ev_gu_sr = vec![0u8; pk.lens[2]];
-        let mut ev_gu_os_b = vec![0u8; pk.lens[3]];
-        let mut ev_dn_sr = vec![0u8; pk.lens[4]];
-        let mut ev_dn_in_b = vec![0u8; pk.lens[5]];
-        let mut ev_dn_os_b = vec![0u8; pk.lens[6]];
-        gpu.dtoh(&mut ev_gu, ge_gu_ptr)?;
-        gpu.dtoh(&mut ev_dn, ge_dn_ptr)?;
-        gpu.dtoh(&mut ev_gu_sr, ge_gu_sr)?;
-        if let Some(p) = ge_gu_os_p { gpu.dtoh(&mut ev_gu_os_b, p)?; }
-        gpu.dtoh(&mut ev_dn_sr, ge_dn_sr)?;
-        gpu.dtoh(&mut ev_dn_in_b, ge_dn_in_p)?;
-        if let Some(p) = ge_dn_os_p { gpu.dtoh(&mut ev_dn_os_b, p)?; }
+        let ev_gu_sr_v = bytes_to_f32(&ev_buf[pk.offs[2]..pk.offs[2] + pk.lens[2]]);
+        let ev_gu_os_v = if ge_gu_os { Some(bytes_to_f32(&ev_buf[pk.offs[3]..pk.offs[3] + pk.lens[3]])) } else { None };
+        let ev_dn_sr_v = bytes_to_f32(&ev_buf[pk.offs[4]..pk.offs[4] + pk.lens[4]]);
+        let ev_dn_in_v = bytes_to_f32(&ev_buf[pk.offs[5]..pk.offs[5] + pk.lens[5]]);
+        let ev_dn_os_v = if ge_dn_os { Some(bytes_to_f32(&ev_buf[pk.offs[6]..pk.offs[6] + pk.lens[6]])) } else { None };
+        drop(pguard);
         gpu.sync()?;
 
-        // 2. Upload promoted CPU expert (BE -> LE SIMD u32::swap_bytes) into victim's exact GPU arena slot.
-        let pslice = pbuf.as_mut_slice::<u8>();
-        let mut up_buf = vec![0u8; pk.lens[0].max(pk.lens[1])];
-        let s0 = pk.off + pk.offs[0];
-        let s1 = pk.off + pk.offs[1];
-        bswap_copy(&pslice[s0..s0 + pk.lens[0]], &mut up_buf[..pk.lens[0]]);
-        gpu.htod_sync(ge_gu_ptr, &up_buf[..pk.lens[0]])?;
-        bswap_copy(&pslice[s1..s1 + pk.lens[1]], &mut up_buf[..pk.lens[1]]);
-        gpu.htod_sync(ge_dn_ptr, &up_buf[..pk.lens[1]])?;
-        let slice_of = |i: usize| -> &[u8] {
-            let s = pk.off + pk.offs[i];
-            &pslice[s..s + pk.lens[i]]
-        };
-        gpu.htod_sync(ge_gu_sr, slice_of(2))?;
-        if let Some(p) = ge_gu_os_p { gpu.htod_sync(p, slice_of(3))?; }
-        gpu.htod_sync(ge_dn_sr, slice_of(4))?;
-        gpu.htod_sync(ge_dn_in_p, slice_of(5))?;
-        if let Some(p) = ge_dn_os_p { gpu.htod_sync(p, slice_of(6))?; }
-
-        // 3. In-place LE -> BE byte swap on evicted buffers, write straight back into `e_in`'s pinned slot.
-        bswap_inplace(&mut ev_gu);
-        bswap_inplace(&mut ev_dn);
-        let write_slot = |i: usize, data: &[u8], dst_all: &mut [u8]| {
-            let s = pk.off + pk.offs[i];
-            dst_all[s..s + pk.lens[i]].copy_from_slice(data);
-        };
-        write_slot(0, &ev_gu, pslice);
-        write_slot(1, &ev_dn, pslice);
-        write_slot(2, &ev_gu_sr, pslice);
-        if pk.lens[3] > 0 { write_slot(3, &ev_gu_os_b, pslice); }
-        write_slot(4, &ev_dn_sr, pslice);
-        write_slot(5, &ev_dn_in_b, pslice);
-        if pk.lens[6] > 0 { write_slot(6, &ev_dn_os_b, pslice); }
-
-        // 4. Swap metadata slots cleanly.
+        // 5. Swap metadata slots cleanly.
         lw.experts[e_in] = ExpertSlot::Gpu(GpuExpert {
             gu_streams: ge_gu_ptr,
             gu_srow: ge_gu_sr,
@@ -1760,14 +1769,14 @@ impl Fitq2CudaModel {
         lw.experts[e_out] = ExpertSlot::Cpu(CpuExpert {
             gu_desc: ge_gu_desc,
             gu_tiles: Vec::new(),
-            gu_srow: bytes_to_f32(&ev_gu_sr),
-            gu_out_signs: if ge_gu_os { Some(bytes_to_f32(&ev_gu_os_b)) } else { None },
+            gu_srow: ev_gu_sr_v,
+            gu_out_signs: ev_gu_os_v,
             gu_unit: ge_gu_unit,
             dn_desc: ge_dn_desc,
             dn_tiles: Vec::new(),
-            dn_srow: bytes_to_f32(&ev_dn_sr),
-            dn_in_signs: bytes_to_f32(&ev_dn_in_b),
-            dn_out_signs: if ge_dn_os { Some(bytes_to_f32(&ev_dn_os_b)) } else { None },
+            dn_srow: ev_dn_sr_v,
+            dn_in_signs: ev_dn_in_v,
+            dn_out_signs: ev_dn_os_v,
             dn_unit: ge_dn_unit,
             packed: Some(pk),
         });
