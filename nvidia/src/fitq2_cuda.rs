@@ -755,7 +755,11 @@ fn gemm_f32_via_f16_opt_quant(gpu: &Gpu, fm: &Fitq2Mod, sc: &GpuScratch, x_f32: 
                         ],
                     )?;
                 }
-                if w.out <= 1280 {
+                static MAX_1R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                let max_1r = *MAX_1R.get_or_init(|| {
+                    std::env::var("FITQ2_1R_MAX_OUT").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(131072)
+                });
+                if w.out <= max_1r {
                     gpu.launch(
                         fm.gemv_i8_dp4a_1r,
                         (w.out as u32, 1, 1),
