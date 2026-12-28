@@ -58,6 +58,10 @@ struct Fitq2Mod {
     m1: [Kernel; 15],
     m1_fast_fq1: Kernel,
     m1_fast_fq1p5: Kernel,
+    deq_i8_fq1: Kernel,
+    deq_i8_fq1p5: Kernel,
+    quant_rows_i8_f32: Kernel,
+    i32_epilogue_f32: Kernel,
     m8: [Kernel; 15],
     f32_to_f16: Kernel,
     round_bf16: Kernel,
@@ -157,6 +161,10 @@ impl Fitq2Mod {
             m1,
             m1_fast_fq1: get("fitq2_m1_fast_fq1")?,
             m1_fast_fq1p5: get("fitq2_m1_fast_fq1p5")?,
+            deq_i8_fq1: get("fitq2_dequant_to_i8_fq1")?,
+            deq_i8_fq1p5: get("fitq2_dequant_to_i8_fq1p5")?,
+            quant_rows_i8_f32: get("fitq2_quant_rows_i8_f32")?,
+            i32_epilogue_f32: get("fitq2_i32_epilogue_f32")?,
             m8,
             f32_to_f16: get("fitq2_f32_to_f16")?,
             round_bf16: get("fitq2_round_bf16")?,
@@ -1716,10 +1724,40 @@ impl Fitq2CudaModel {
         let n_tok = on_gpu_xy.map_or(wts_h.len(), |t| t.4);
         debug_assert!(n_tok >= 1 && n_tok <= MAX_EXP_TOK);
 
-        // Helper: fused fq1/fq1p5 HMMA for small batches (n_tok < 64), deq+cuBLAS for large M (compute-bound!)
-        let run_tc_mat = |streams_ptr: u64, srow_ptr: u64, x_f16_ptr: u64, out_f32_ptr: u64,
+        // Helper: opt15 INT8 Tensor Core IMMA (2x FP16 peak + 2x less scratch HBM!) for large fq1/fq1p5 batches (n_tok >= 64),
+        // fused HMMA for small batches (n_tok < 64), deq_f16+cuBLAS fallback for all other codes!
+        let run_tc_mat = |streams_ptr: u64, srow_ptr: u64, x_f32_ptr: u64, out_f32_ptr: u64,
                           cidx: usize, unit: f32, centre: f32, n: usize, k: usize| -> Result<()> {
-            if n_tok < 64 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
+            if n_tok >= 64 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
+                let n_pad = (n_tok + 3) & !3;
+                let xs_off = (n_pad * k + 255) & !255;
+                let xq_ptr = sc.exp_tc_x16.ptr;
+                let xs_ptr = sc.exp_tc_x16.ptr + xs_off as u64;
+                let c2 = (centre * 2.0f32).round() as i32;
+                gpu.launch(
+                    if cidx == 2 { fm.deq_i8_fq1 } else { fm.deq_i8_fq1p5 },
+                    (((n / 16) as u32).div_ceil(8), (k / 16) as u32, 1),
+                    256,
+                    0,
+                    &[Arg::P(streams_ptr), Arg::P(sc.exp_w_f16.ptr), Arg::I(c2), Arg::I(n as i32), Arg::I(k as i32), Arg::I(be_swap)],
+                )?;
+                gpu.launch(
+                    fm.quant_rows_i8_f32,
+                    (n_pad as u32, 1, 1),
+                    256,
+                    0,
+                    &[Arg::P(x_f32_ptr), Arg::P(xq_ptr), Arg::P(xs_ptr), Arg::I(n_tok as i32), Arg::I(n_pad as i32), Arg::I(k as i32)],
+                )?;
+                gpu.gemm_i8(xq_ptr, sc.exp_w_f16.ptr, out_f32_ptr, n_pad, k, n, n)?;
+                gpu.launch(
+                    fm.i32_epilogue_f32,
+                    ((n as u32).div_ceil(256), n_tok as u32, 1),
+                    256,
+                    0,
+                    &[Arg::P(out_f32_ptr), Arg::P(xs_ptr), Arg::P(srow_ptr), Arg::F(unit * 0.5f32), Arg::I(n_tok as i32), Arg::I(n as i32)],
+                )
+            } else if n_tok < 64 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
+                launch_f32_to_f16(gpu, fm, x_f32_ptr, sc.exp_tc_x16.ptr, n_tok * k)?;
                 let (kern, bm) = if n_tok <= 16 { (if cidx == 2 { fm.hmma_fq1[0] } else { fm.hmma_fq1p5[0] }, 16usize) }
                                  else if n_tok <= 32 { (if cidx == 2 { fm.hmma_fq1[1] } else { fm.hmma_fq1p5[1] }, 32usize) }
                                  else { (if cidx == 2 { fm.hmma_fq1[2] } else { fm.hmma_fq1p5[2] }, 64usize) };
@@ -1729,11 +1767,12 @@ impl Fitq2CudaModel {
                     128,
                     0,
                     &[
-                        Arg::P(streams_ptr), Arg::P(srow_ptr), Arg::P(x_f16_ptr), Arg::P(out_f32_ptr),
+                        Arg::P(streams_ptr), Arg::P(srow_ptr), Arg::P(sc.exp_tc_x16.ptr), Arg::P(out_f32_ptr),
                         Arg::F(unit), Arg::F(centre), Arg::I(n_tok as i32), Arg::I(n as i32), Arg::I(k as i32), Arg::I(be_swap),
                     ],
                 )
             } else {
+                launch_f32_to_f16(gpu, fm, x_f32_ptr, sc.exp_tc_x16.ptr, n_tok * k)?;
                 gpu.launch(
                     fm.deq_f16[cidx],
                     (((n / 16) as u32).div_ceil(8), (k / 16) as u32, 1),
@@ -1744,7 +1783,7 @@ impl Fitq2CudaModel {
                         Arg::F(unit), Arg::F(centre), Arg::I(n as i32), Arg::I(k as i32), Arg::I(be_swap),
                     ],
                 )?;
-                gpu.gemm_f16(x_f16_ptr, sc.exp_w_f16.ptr, out_f32_ptr, n_tok, k, n, n)
+                gpu.gemm_f16(sc.exp_tc_x16.ptr, sc.exp_w_f16.ptr, out_f32_ptr, n_tok, k, n, n)
             }
         };
 
@@ -1778,8 +1817,7 @@ impl Fitq2CudaModel {
                 Arg::I(1),
             ],
         )?;
-        launch_f32_to_f16(gpu, fm, sc.exp_tc_rot.ptr, sc.exp_tc_x16.ptr, n_tok * dim)?;
-        run_tc_mat(gu_streams_ptr, gu_srow_ptr, sc.exp_tc_x16.ptr, sc.exp_tc_gu.ptr, gu_code_idx, gu_unit, gu_centre, gu_n, dim)?;
+        run_tc_mat(gu_streams_ptr, gu_srow_ptr, sc.exp_tc_rot.ptr, sc.exp_tc_gu.ptr, gu_code_idx, gu_unit, gu_centre, gu_n, dim)?;
         if gu_out_signs_ptr != 0 {
             gpu.launch(
                 fm.had128_sign_pad,
@@ -1827,8 +1865,7 @@ impl Fitq2CudaModel {
                 Arg::I(1),
             ],
         )?;
-        launch_f32_to_f16(gpu, fm, sc.exp_tc_rot.ptr, sc.exp_tc_x16.ptr, n_tok * inter)?;
-        run_tc_mat(dn_streams_ptr, dn_srow_ptr, sc.exp_tc_x16.ptr, sc.exp_tc_dn.ptr, dn_code_idx, dn_unit, dn_centre, dim, inter)?;
+        run_tc_mat(dn_streams_ptr, dn_srow_ptr, sc.exp_tc_rot.ptr, sc.exp_tc_dn.ptr, dn_code_idx, dn_unit, dn_centre, dim, inter)?;
         if dn_out_signs_ptr != 0 {
             gpu.launch(
                 fm.had128_sign_pad,
@@ -1911,9 +1948,38 @@ impl Fitq2CudaModel {
             (gu_p, dn_p, sc.exp_srow_tmp.ptr, gos, 0u64, 0u64, 0u64)
         };
 
-        let run_stream_mat = |streams_ptr: u64, srow_ptr: u64, x_f16_ptr: u64, out_f32_ptr: u64,
+        let run_stream_mat = |streams_ptr: u64, srow_ptr: u64, x_f32_ptr: u64, out_f32_ptr: u64,
                               cidx: usize, unit: f32, centre: f32, n: usize, k: usize| -> Result<()> {
-            if n_tok < 64 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
+            if n_tok >= 64 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
+                let n_pad = (n_tok + 3) & !3;
+                let xs_off = (n_pad * k + 255) & !255;
+                let xq_ptr = sc.exp_tc_x16.ptr;
+                let xs_ptr = sc.exp_tc_x16.ptr + xs_off as u64;
+                let c2 = (centre * 2.0f32).round() as i32;
+                gpu.launch(
+                    if cidx == 2 { fm.deq_i8_fq1 } else { fm.deq_i8_fq1p5 },
+                    (((n / 16) as u32).div_ceil(8), (k / 16) as u32, 1),
+                    256,
+                    0,
+                    &[Arg::P(streams_ptr), Arg::P(sc.exp_w_f16.ptr), Arg::I(c2), Arg::I(n as i32), Arg::I(k as i32), Arg::I(1)],
+                )?;
+                gpu.launch(
+                    fm.quant_rows_i8_f32,
+                    (n_pad as u32, 1, 1),
+                    256,
+                    0,
+                    &[Arg::P(x_f32_ptr), Arg::P(xq_ptr), Arg::P(xs_ptr), Arg::I(n_tok as i32), Arg::I(n_pad as i32), Arg::I(k as i32)],
+                )?;
+                gpu.gemm_i8(xq_ptr, sc.exp_w_f16.ptr, out_f32_ptr, n_pad, k, n, n)?;
+                gpu.launch(
+                    fm.i32_epilogue_f32,
+                    ((n as u32).div_ceil(256), n_tok as u32, 1),
+                    256,
+                    0,
+                    &[Arg::P(out_f32_ptr), Arg::P(xs_ptr), Arg::P(srow_ptr), Arg::F(unit * 0.5f32), Arg::I(n_tok as i32), Arg::I(n as i32)],
+                )
+            } else if n_tok < 64 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
+                launch_f32_to_f16(gpu, fm, x_f32_ptr, sc.exp_tc_x16.ptr, n_tok * k)?;
                 let (kern, bm) = if n_tok <= 16 { (if cidx == 2 { fm.hmma_fq1[0] } else { fm.hmma_fq1p5[0] }, 16usize) }
                                  else if n_tok <= 32 { (if cidx == 2 { fm.hmma_fq1[1] } else { fm.hmma_fq1p5[1] }, 32usize) }
                                  else { (if cidx == 2 { fm.hmma_fq1[2] } else { fm.hmma_fq1p5[2] }, 64usize) };
@@ -1923,16 +1989,17 @@ impl Fitq2CudaModel {
                     128,
                     0,
                     &[
-                        Arg::P(streams_ptr), Arg::P(srow_ptr), Arg::P(x_f16_ptr), Arg::P(out_f32_ptr),
+                        Arg::P(streams_ptr), Arg::P(srow_ptr), Arg::P(sc.exp_tc_x16.ptr), Arg::P(out_f32_ptr),
                         Arg::F(unit), Arg::F(centre), Arg::I(n_tok as i32), Arg::I(n as i32), Arg::I(k as i32), Arg::I(1),
                     ],
                 )
             } else {
+                launch_f32_to_f16(gpu, fm, x_f32_ptr, sc.exp_tc_x16.ptr, n_tok * k)?;
                 gpu.launch(fm.deq_f16[cidx], (((n / 16) as u32).div_ceil(8), (k / 16) as u32, 1), 256, 0, &[
                     Arg::P(streams_ptr), Arg::P(srow_ptr), Arg::P(sc.exp_w_f16.ptr),
                     Arg::F(unit), Arg::F(centre), Arg::I(n as i32), Arg::I(k as i32), Arg::I(1),
                 ])?;
-                gpu.gemm_f16(x_f16_ptr, sc.exp_w_f16.ptr, out_f32_ptr, n_tok, k, n, n)
+                gpu.gemm_f16(sc.exp_tc_x16.ptr, sc.exp_w_f16.ptr, out_f32_ptr, n_tok, k, n, n)
             }
         };
 
@@ -1954,8 +2021,7 @@ impl Fitq2CudaModel {
             Arg::P(sc.exp_tc_x.ptr), Arg::P(gu_sign_in_gpu), Arg::P(sc.exp_tc_rot.ptr),
             Arg::I(n_tok as i32), Arg::I(dim as i32), Arg::I(dim as i32), Arg::I(1),
         ])?;
-        launch_f32_to_f16(gpu, fm, sc.exp_tc_rot.ptr, sc.exp_tc_x16.ptr, n_tok * dim)?;
-        run_stream_mat(gu_ptr, gu_sr_ptr, sc.exp_tc_x16.ptr, sc.exp_tc_gu.ptr, gu_cidx, ce.gu_unit, ce.gu_desc.centre, gu_n, dim)?;
+        run_stream_mat(gu_ptr, gu_sr_ptr, sc.exp_tc_rot.ptr, sc.exp_tc_gu.ptr, gu_cidx, ce.gu_unit, ce.gu_desc.centre, gu_n, dim)?;
         if gu_os_ptr != 0 {
             gpu.launch(fm.had128_sign_pad, ((n_tok * (gu_n / 128)) as u32, 1, 1), 128, 0, &[
                 Arg::P(sc.exp_tc_gu.ptr), Arg::P(gu_os_ptr), Arg::P(sc.exp_tc_gu.ptr),
@@ -1981,8 +2047,7 @@ impl Fitq2CudaModel {
             Arg::P(sc.exp_tc_mid.ptr), Arg::P(dis_p), Arg::P(sc.exp_tc_rot.ptr),
             Arg::I(n_tok as i32), Arg::I(inter as i32), Arg::I(inter as i32), Arg::I(1),
         ])?;
-        launch_f32_to_f16(gpu, fm, sc.exp_tc_rot.ptr, sc.exp_tc_x16.ptr, n_tok * inter)?;
-        run_stream_mat(dn_ptr, dsr_p, sc.exp_tc_x16.ptr, sc.exp_tc_dn.ptr, dn_cidx, ce.dn_unit, ce.dn_desc.centre, dim, inter)?;
+        run_stream_mat(dn_ptr, dsr_p, sc.exp_tc_rot.ptr, sc.exp_tc_dn.ptr, dn_cidx, ce.dn_unit, ce.dn_desc.centre, dim, inter)?;
         if dos_p != 0 {
             gpu.launch(fm.had128_sign_pad, ((n_tok * (dim / 128)) as u32, 1, 1), 128, 0, &[
                 Arg::P(sc.exp_tc_dn.ptr), Arg::P(dos_p), Arg::P(sc.exp_tc_dn.ptr),

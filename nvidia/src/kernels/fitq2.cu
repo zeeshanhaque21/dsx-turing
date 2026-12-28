@@ -2701,3 +2701,103 @@ fitq2_attn_batch_tc_f16(const float* __restrict__ q,
   __trap();
 #endif
 }
+
+// ---------------------------------------------------------------------------
+// opt15: INT8 Tensor Core (Turing IMMA: 2x FP16 peak + 2x less scratch HBM!)
+// For fq1 (CODE=2, centre=7.5 -> 2q-15 in [-15,15]) and fq1p5 (CODE=4, centre=11.5 -> 2q-23 in [-23,23]).
+// Exact integer representation with zero s_row work inside dequant!
+// ---------------------------------------------------------------------------
+template <int CODE>
+__device__ __forceinline__ void
+fitq2_dequant_to_i8_v8_impl(const uint32_t* __restrict__ streams,
+                            signed char* __restrict__ out,
+                            int centre2, int N, int K, int be_swap) {
+  constexpr int W = (CODE == 2) ? 8 : 12;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int nt = blockIdx.x * 8 + warp;
+  const int kt = blockIdx.y;
+  const int num_nt = N >> 4;
+  if (nt >= num_nt) return;
+  __shared__ uint32_t tw_all[8][W];
+  uint32_t* tw = tw_all[warp];
+  const uint32_t* src = streams + ((size_t)kt * num_nt + nt) * W;
+  if (lane < W) tw[lane] = fq2_bswap(__ldg(src + lane), be_swap);
+  __syncwarp();
+  int idx1, nxt1, off1;
+  uint32_t K0v1, K1v1;
+  step_params<CODE>(lane, idx1, nxt1, off1, K0v1, K1v1);
+  uint32_t cw[4];
+  decode_step_words<CODE>(tw[idx1], tw[nxt1], off1, K0v1, K1v1, cw);
+  int r = lane >> 1;
+  int c0 = (lane & 1) * 8;
+  uint2 pk;
+  signed char* b = reinterpret_cast<signed char*>(&pk);
+  #pragma unroll
+  for (int p = 0; p < 2; p++) {
+    #pragma unroll
+    for (int e = 0; e < 4; e++) {
+      int q = (int)((cw[p] >> (8 * e)) & 0xFFu);
+      b[4 * p + e] = (signed char)(q * 2 - centre2);
+    }
+  }
+  *reinterpret_cast<uint2*>(out + (size_t)(nt * 16 + r) * K + kt * 16 + c0) = pk;
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+fitq2_dequant_to_i8_fq1(const uint32_t* s, signed char* o, int c2, int N, int K, int bs) {
+  fitq2_dequant_to_i8_v8_impl<2>(s, o, c2, N, K, bs);
+}
+extern "C" __global__ void __launch_bounds__(256)
+fitq2_dequant_to_i8_fq1p5(const uint32_t* s, signed char* o, int c2, int N, int K, int bs) {
+  fitq2_dequant_to_i8_v8_impl<4>(s, o, c2, N, K, bs);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+fitq2_quant_rows_i8_f32(const float* __restrict__ x, signed char* __restrict__ out_q,
+                        float* __restrict__ out_s, int rows, int rows_pad, int k) {
+  int r = blockIdx.x;
+  if (r >= rows_pad) return;
+  signed char* qo = out_q + (size_t)r * k;
+  if (r >= rows) {
+    for (int i = threadIdx.x; i < k; i += 256) qo[i] = 0;
+    if (threadIdx.x == 0) out_s[r] = 0.0f;
+    return;
+  }
+  const float* xr = x + (size_t)r * k;
+  float amax = 0.0f;
+  for (int i = threadIdx.x; i < k; i += 256) amax = fmaxf(amax, fabsf(xr[i]));
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+  __shared__ float sh_max[8];
+  int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  if (lane == 0) sh_max[wid] = amax;
+  __syncthreads();
+  if (wid == 0) {
+    float v = (lane < 8) ? sh_max[lane] : 0.0f;
+    #pragma unroll
+    for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if (lane == 0) sh_max[0] = v;
+  }
+  __syncthreads();
+  float mx = sh_max[0];
+  float inv = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+  if (threadIdx.x == 0) out_s[r] = (mx > 0.0f) ? (mx / 127.0f) : 0.0f;
+  for (int i = threadIdx.x; i < k; i += 256) {
+    int q = __float2int_rn(xr[i] * inv);
+    q = max(-127, min(127, q));
+    qo[i] = (signed char)q;
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+fitq2_i32_epilogue_f32(void* __restrict__ y_buf, const float* __restrict__ x_s,
+                       const float* __restrict__ s_row, float unit_half, int rows, int n) {
+  int r = blockIdx.y;
+  int c = blockIdx.x * 256 + threadIdx.x;
+  if (r >= rows || c >= n) return;
+  size_t idx = (size_t)r * n + c;
+  int iv = reinterpret_cast<const int*>(y_buf)[idx];
+  float sc = x_s[r] * __ldg(s_row + c) * unit_half;
+  reinterpret_cast<float*>(y_buf)[idx] = (float)iv * sc;
+}

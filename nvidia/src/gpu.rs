@@ -387,6 +387,40 @@ impl Gpu {
         Ok(())
     }
 
+    /// y[rows][ldy] (i32) = x[rows][inp] (i8) . w[out][inp]^T (i8), i32 accumulation (Turing IMMA: 2x FP16 peak!)
+    pub fn gemm_i8(&self, x: u64, w: u64, y: u64, rows: usize, inp: usize, out: usize, ldy: usize) -> Result<()> {
+        let h = self.blas()?;
+        self.bind();
+        let (alpha, beta) = (1i32, 0i32);
+        let st = unsafe {
+            cb::cublasGemmEx(
+                h,
+                cb::cublasOperation_t::CUBLAS_OP_T,
+                cb::cublasOperation_t::CUBLAS_OP_N,
+                out as i32,
+                rows as i32,
+                inp as i32,
+                (&alpha as *const i32).cast(),
+                w as *const c_void,
+                cb::cudaDataType_t::CUDA_R_8I,
+                inp as i32,
+                x as *const c_void,
+                cb::cudaDataType_t::CUDA_R_8I,
+                inp as i32,
+                (&beta as *const i32).cast(),
+                y as *mut c_void,
+                cb::cudaDataType_t::CUDA_R_32I,
+                ldy as i32,
+                cb::cublasComputeType_t::CUBLAS_COMPUTE_32I,
+                cb::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )
+        };
+        if st != cb::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+            bail!("cublasGemmEx(i8): {st:?}");
+        }
+        Ok(())
+    }
+
     /// y[rows][ldy] (f32) = x[rows][inp] (bf16) . w[out][inp]^T (bf16), f32 accumulation
     pub fn gemm_bf16(&self, x: u64, w: u64, y: u64, rows: usize, inp: usize, out: usize, ldy: usize) -> Result<()> {
         if !self.has_bf16_tc() {
