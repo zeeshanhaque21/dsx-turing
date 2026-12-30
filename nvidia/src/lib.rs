@@ -24,6 +24,9 @@ pub mod gpu;
 pub mod gpumodel;
 #[cfg(feature = "cuda")]
 pub mod handoff;
+pub mod muse_chat;
+#[cfg(feature = "cuda")]
+pub mod muse_gpu;
 /// Bounded host cache arena for parked conversation lineages (no CUDA dependency of its own).
 pub mod hostcache;
 /// Automatic expert tiering across media (learned use, persistent state, idle warming, SSD buffer for HDD models).

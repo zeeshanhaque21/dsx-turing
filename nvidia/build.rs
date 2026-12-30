@@ -20,6 +20,7 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("dsx.fatbin");
     let out_nofma = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("dsx_nofma.fatbin");
     let out_fitq2 = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("fitq2.fatbin");
+    let out_muse = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("muse.fatbin");
     let nofma = env::var_os("CARGO_FEATURE_NOFMA").is_some();
 
     // FITQ 2.0.1 AVX2 CPU kernels (fitq2_k5.c / fitq2_core.c): link only on
@@ -31,6 +32,7 @@ fn main() {
         std::fs::write(&out, []).unwrap();
         std::fs::write(&out_nofma, []).unwrap();
         std::fs::write(&out_fitq2, []).unwrap();
+        std::fs::write(&out_muse, []).unwrap();
         return;
     }
     // Local-compile stub: NVCC=/usr/bin/true with LUMEN_ALLOW_LOCAL_COMPILE=1
@@ -42,6 +44,7 @@ fn main() {
         std::fs::write(&out, []).unwrap();
         std::fs::write(&out_nofma, []).unwrap();
         std::fs::write(&out_fitq2, []).unwrap();
+        std::fs::write(&out_muse, []).unwrap();
         println!("cargo:warning=NVCC stub (/usr/bin/true): empty fatbins, cuda check only");
         return;
     }
@@ -114,6 +117,17 @@ fn main() {
     fcmd.args(["src/kernels/fitq2.cu", "-o"]).arg(&out_fitq2);
     let st = fcmd.status().expect("nvcc is required for the cuda feature");
     assert!(st.success(), "FITQ 2.0.1 kernel compilation failed");
+
+    // Muse-Glimmer text-tower helper kernels (attention / RoPE / lm_head /
+    // elementwise) compiled with the same arch list.
+    let mut mcmd = Command::new(&nvcc);
+    mcmd.args(["--fatbin", "-std=c++17", "-O3", "--prec-div=true", "--prec-sqrt=true"]);
+    for a in fitq2_archs.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        mcmd.arg(format!("-gencode=arch=compute_{a},code=sm_{a}"));
+    }
+    mcmd.args(["src/kernels/muse.cu", "-o"]).arg(&out_muse);
+    let st = mcmd.status().expect("nvcc is required for the cuda feature");
+    assert!(st.success(), "Muse kernel compilation failed");
 }
 
 fn build_fitq2_cpu() {

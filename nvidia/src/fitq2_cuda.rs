@@ -58,6 +58,10 @@ pub(crate) struct Fitq2Mod {
     m1: [Kernel; 15],
     m1_fast_fq1: Kernel,
     m1_fast_fq1p5: Kernel,
+    m1_fast_fq1_be: Kernel,
+    m1_fast_fq1p5_be: Kernel,
+    m8_xnv_fq1_be: Kernel,
+    m8_xnv_fq1p5_be: Kernel,
     deq_i8_fq1: Kernel,
     deq_i8_fq1p5: Kernel,
     quant_rows_i8_f32: Kernel,
@@ -194,6 +198,10 @@ impl Fitq2Mod {
             m1,
             m1_fast_fq1: get("fitq2_m1_fast_fq1")?,
             m1_fast_fq1p5: get("fitq2_m1_fast_fq1p5")?,
+            m1_fast_fq1_be: get("fitq2_m1_fast_fq1_be")?,
+            m1_fast_fq1p5_be: get("fitq2_m1_fast_fq1p5_be")?,
+            m8_xnv_fq1_be: get("fitq2_m8_xnv_fq1_be")?,
+            m8_xnv_fq1p5_be: get("fitq2_m8_xnv_fq1p5_be")?,
             deq_i8_fq1: get("fitq2_dequant_to_i8_fq1")?,
             deq_i8_fq1p5: get("fitq2_dequant_to_i8_fq1p5")?,
             quant_rows_i8_f32: get("fitq2_quant_rows_i8_f32")?,
@@ -583,7 +591,7 @@ impl GpuScratch {
             logits: gpu.alloc(if is_gpu1 { 8 * cfg.vocab * 4 } else { 16 })?,
             rope_freqs: gpu.upload(&rope.freqs)?,
             comp_rope_freqs: gpu.upload(&comp_rope.freqs)?,
-            exp_stream_raw: gpu.alloc(20 * 1024 * 1024)?,
+            exp_stream_raw: gpu.alloc(32 * 1024 * 1024)?,
             dma_done: [gpu.event()?, gpu.event()?],
             comp_done: [gpu.event()?, gpu.event()?],
             exp_w_f16: gpu.alloc((2 * cfg.inter).max(cfg.dim) * cfg.dim * 2)?,
@@ -598,7 +606,7 @@ impl GpuScratch {
             exp_tc_dn: gpu.alloc(MAX_EXP_TOK * cfg.dim * 4)?,
             exp_tc_wts: gpu.alloc(MAX_EXP_TOK * 4)?,
             dense_w_f16: gpu.alloc(if is_gpu1 { 260 * 1024 * 1024 } else { 320 * 1024 * 1024 })?,
-            snap_win: gpu.alloc(20 * 8 * cfg.head_dim * 2)?,
+            snap_win: gpu.alloc(8 * 20 * 8 * cfg.head_dim * 2)?,
             out_norm_f32,
             lm_head,
         })
@@ -1488,7 +1496,7 @@ impl Fitq2CudaModel {
             }
             // Pre-pack all CPU experts for this layer into ONE 2 MiB-hugepage pinned HostBuf so
             // decode & prefill issue zero-copy cuMemcpyHtoDAsync directly (kills 0.55 ms/miss pack_cpu!).
-            const PIN_SLOT_MAX: usize = 10 * 1024 * 1024;
+            const PIN_SLOT_MAX: usize = 16 * 1024 * 1024;
             let pin_cpu = std::env::var("FITQ2_PIN_CPU").ok().as_deref() != Some("0");
             if pin_cpu {
                 let f32b = |s: &[f32]| -> &[u8] {
@@ -1681,7 +1689,7 @@ impl Fitq2CudaModel {
         gpu.sync()?;
         let mut pguard = pstage_mu.lock().unwrap();
         if pguard.is_none() {
-            *pguard = HostBuf::new(20 * 1024 * 1024).ok();
+            *pguard = HostBuf::new(32 * 1024 * 1024).ok();
         }
         let Some(pstage) = pguard.as_mut() else { return Ok(false); };
         if pk.len > pstage.bytes { return Ok(false); }
@@ -1713,6 +1721,7 @@ impl Fitq2CudaModel {
         if let Some(p) = ge_dn_os_p {
             gpu.dtoh(&mut ev_buf[pk.offs[6]..pk.offs[6] + pk.lens[6]], p)?;
         }
+        gpu.sync()?;
         gpu.side_sync()?;
         gpu.sync()?;
 
@@ -1802,25 +1811,38 @@ impl Fitq2CudaModel {
                 heat[l][e] = decay * heat[l][e] + delta;
             }
             if max_per_layer == 0 { continue; }
-            let mut want: Vec<usize> = (0..ne)
-                .filter(|&e| matches!(self.layers[l].experts[e], ExpertSlot::Cpu(ref ce) if ce.packed.is_some()) && heat[l][e] >= min_miss_heat)
+            type LayoutKey = (usize, usize, bool, bool);
+            let mut want: Vec<(usize, LayoutKey)> = (0..ne)
+                .filter_map(|e| match &self.layers[l].experts[e] {
+                    ExpertSlot::Cpu(ce) if ce.packed.is_some() && heat[l][e] >= min_miss_heat => {
+                        Some((e, (ce.gu_desc.w, ce.dn_desc.w, ce.gu_out_signs.is_some(), ce.dn_out_signs.is_some())))
+                    }
+                    _ => None,
+                })
                 .collect();
             if want.is_empty() { continue; }
-            let mut victims: Vec<usize> = (0..ne)
-                .filter(|&e| matches!(self.layers[l].experts[e], ExpertSlot::Gpu(_)))
-                .collect();
-            want.sort_by(|&a, &b| heat[l][b].total_cmp(&heat[l][a]));
-            victims.sort_by(|&a, &b| heat[l][a].total_cmp(&heat[l][b]));
+            let mut victims_by_key: std::collections::HashMap<LayoutKey, std::collections::VecDeque<usize>> =
+                std::collections::HashMap::new();
+            for e in 0..ne {
+                if let ExpertSlot::Gpu(ref ge) = self.layers[l].experts[e] {
+                    let key = (ge.gu_desc.w, ge.dn_desc.w, ge.gu_out_signs.is_some(), ge.dn_out_signs.is_some());
+                    victims_by_key.entry(key).or_default().push_back(e);
+                }
+            }
+            for q in victims_by_key.values_mut() {
+                q.make_contiguous().sort_by(|&a, &b| heat[l][a].total_cmp(&heat[l][b]));
+            }
+            want.sort_by(|&(a, _), &(b, _)| heat[l][b].total_cmp(&heat[l][a]));
             let mut done = 0usize;
-            let mut vi = 0usize;
-            for e_in in want {
-                if done >= max_per_layer || vi >= victims.len() { break; }
-                let e_out = victims[vi];
-                if heat[l][e_in] <= heat[l][e_out] + 0.5 { break; }
+            for (e_in, key) in want {
+                if done >= max_per_layer { break; }
+                let Some(vq) = victims_by_key.get_mut(&key) else { continue; };
+                let Some(&e_out) = vq.front() else { continue; };
+                if heat[l][e_in] <= heat[l][e_out] + 0.5 { continue; }
                 if self.swap_cpu_to_gpu(l, e_in, e_out)? {
+                    vq.pop_front();
                     done += 1;
                     total += 1;
-                    vi += 1;
                 }
             }
         }
@@ -2372,9 +2394,13 @@ impl Fitq2CudaModel {
 
         // Helper: opt15 INT8 Tensor Core IMMA (2x FP16 peak + 2x less scratch HBM!) for large fq1/fq1p5 batches (n_tok >= 64),
         // fused HMMA for small batches (n_tok < 64), deq_f16+cuBLAS fallback for all other codes!
+        static TC_I8_MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let tc_i8_min = *TC_I8_MIN.get_or_init(|| {
+            std::env::var("FITQ2_I8_MIN_TOK").ok().and_then(|v| v.parse().ok()).unwrap_or(24)
+        });
         let run_tc_mat = |streams_ptr: u64, srow_ptr: u64, x_f32_ptr: u64, out_f32_ptr: u64,
                           cidx: usize, unit: f32, centre: f32, n: usize, k: usize| -> Result<()> {
-            if n_tok >= 32 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
+            if n_tok >= tc_i8_min && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
                 let n_pad = (n_tok + 3) & !3;
                 let xs_off = (n_pad * k + 255) & !255;
                 let xq_ptr = sc.exp_tc_x16.ptr;
@@ -2553,6 +2579,7 @@ impl Fitq2CudaModel {
         gc: &GpuContext,
         gu_sign_in_gpu: u64,
         ce: &CpuExpert,
+        pinned_cpu_buf: Option<&HostBuf>,
         on_gpu_xy: Option<(u64, u64, u64, u64, usize, bool)>,
         pre_staged: Option<(u64, [usize; 7])>,
         x_rows_h: &[f32],
@@ -2583,9 +2610,19 @@ impl Fitq2CudaModel {
             let gu_p = sc.exp_stream_raw.ptr;
             let dn_off = gu_bytes.div_ceil(256) * 256;
             let dn_p = gu_p + dn_off as u64;
-            anyhow::ensure!(dn_off + dn_bytes <= sc.exp_stream_raw.bytes, "expert exceeds 20 MiB staging buf");
-            gpu.htod_sync(gu_p, &ce.gu_tiles)?;
-            gpu.htod_sync(dn_p, &ce.dn_tiles)?;
+            anyhow::ensure!(dn_off + dn_bytes <= sc.exp_stream_raw.bytes, "expert exceeds staging buf");
+            let (gu_slice, dn_slice) = if let (Some(pk), Some(pbuf)) = (ce.packed, pinned_cpu_buf) {
+                let ps = pbuf.as_slice::<u8>();
+                (
+                    &ps[pk.off + pk.offs[0]..pk.off + pk.offs[0] + pk.lens[0]],
+                    &ps[pk.off + pk.offs[1]..pk.off + pk.offs[1] + pk.lens[1]],
+                )
+            } else {
+                (ce.gu_tiles.as_slice(), ce.dn_tiles.as_slice())
+            };
+            anyhow::ensure!(!gu_slice.is_empty() && !dn_slice.is_empty(), "empty cpu expert tiles in run_cpu_expert_stream_tc");
+            gpu.htod_sync(gu_p, gu_slice)?;
+            gpu.htod_sync(dn_p, dn_slice)?;
             gpu.htod_sync(sc.exp_srow_tmp.ptr, &ce.gu_srow)?;
             let gos = if let Some(os) = &ce.gu_out_signs {
                 gpu.htod_sync(sc.exp_sout_tmp.ptr, os)?;
@@ -2594,9 +2631,79 @@ impl Fitq2CudaModel {
             (gu_p, dn_p, sc.exp_srow_tmp.ptr, gos, 0u64, 0u64, 0u64)
         };
 
+        static STREAM_DP4A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_stream_dp4a = *STREAM_DP4A.get_or_init(|| {
+            std::env::var("FITQ2_STREAM_DP4A").ok().as_deref() != Some("0")
+        });
+        static I8_MIN_TOK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let i8_min_tok = *I8_MIN_TOK.get_or_init(|| {
+            std::env::var("FITQ2_I8_MIN_TOK").ok().and_then(|v| v.parse().ok()).unwrap_or(24)
+        });
         let run_stream_mat = |streams_ptr: u64, srow_ptr: u64, x_f32_ptr: u64, out_f32_ptr: u64,
                               cidx: usize, unit: f32, centre: f32, n: usize, k: usize| -> Result<()> {
-            if n_tok >= 32 && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
+            if use_stream_dp4a && n_tok == 1 && (cidx == 2 || cidx == 4) && n % 16 == 0 && k % 128 == 0 {
+                gpu.launch(fm.zero_f64, (1, 1, 1), 32, 0, &[Arg::P(sc.exp_ct.ptr), Arg::I(1)])?;
+                gpu.launch(
+                    fm.quantize,
+                    ((k / 128) as u32, 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(x_f32_ptr), Arg::P(sc.exp_a32.ptr), Arg::P(0),
+                        Arg::P(sc.exp_scales.ptr), Arg::P(sc.exp_suma.ptr), Arg::P(sc.exp_ct.ptr),
+                        Arg::I(k as i32), Arg::I(1),
+                    ],
+                )?;
+                let zero_s: usize = 0;
+                gpu.launch(
+                    if cidx == 2 { fm.m1_fast_fq1_be } else { fm.m1_fast_fq1p5_be },
+                    ((n / 16) as u32, 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(streams_ptr), Arg::P(srow_ptr),
+                        Arg::P(sc.exp_a32.ptr), Arg::P(sc.exp_scales.ptr), Arg::P(sc.exp_ct.ptr),
+                        Arg::F(unit), Arg::F(centre), Arg::I(n as i32), Arg::I(k as i32),
+                        Arg::Raw(&zero_s as *const usize as usize),
+                        Arg::Raw(&zero_s as *const usize as usize),
+                        Arg::Raw(&zero_s as *const usize as usize),
+                        Arg::P(out_f32_ptr),
+                    ],
+                )
+            } else if use_stream_dp4a && n_tok >= 2 && n_tok <= 8 && (cidx == 2 || cidx == 4) && n % 32 == 0 && k % 128 == 0 {
+                // Pad rows n_tok..8 to zero in sc.exp_tc_rot? Quantize handles m_pad=8 using zeroed tail if needed:
+                // Only quantize n_tok rows; wait — quantize expects contiguous [8, k]. Zero rows n_tok..8 first!
+                let rem = (8 - n_tok) * k;
+                if rem > 0 {
+                    gpu.launch(fm.zero_f32, ((rem as u32).div_ceil(256), 1, 1), 256, 0, &[
+                        Arg::P(x_f32_ptr + (n_tok * k * 4) as u64), Arg::I(rem as i32),
+                    ])?;
+                }
+                gpu.launch(fm.zero_f64, (1, 1, 1), 32, 0, &[Arg::P(sc.exp_ct.ptr), Arg::I(8)])?;
+                gpu.launch(
+                    fm.quantize,
+                    ((8 * (k / 128)) as u32, 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(x_f32_ptr), Arg::P(sc.exp_a32.ptr), Arg::P(sc.exp_bp.ptr),
+                        Arg::P(sc.exp_scales.ptr), Arg::P(sc.exp_suma.ptr), Arg::P(sc.exp_ct.ptr),
+                        Arg::I(k as i32), Arg::I(8),
+                    ],
+                )?;
+                gpu.launch(
+                    if cidx == 2 { fm.m8_xnv_fq1_be } else { fm.m8_xnv_fq1p5_be },
+                    ((n / 32) as u32, 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(streams_ptr), Arg::P(srow_ptr),
+                        Arg::P(sc.exp_bp.ptr), Arg::P(sc.exp_scales.ptr), Arg::P(sc.exp_ct.ptr),
+                        Arg::F(unit), Arg::F(centre), Arg::I(n as i32), Arg::I(k as i32),
+                        Arg::P(out_f32_ptr),
+                    ],
+                )
+            } else if n_tok >= i8_min_tok && (cidx == 2 || cidx == 4) && n % 64 == 0 && k % 32 == 0 {
                 let n_pad = (n_tok + 3) & !3;
                 let xs_off = (n_pad * k + 255) & !255;
                 let xq_ptr = sc.exp_tc_x16.ptr;
@@ -2896,11 +3003,31 @@ impl Fitq2CudaModel {
         pre_mix_batch: &mut [f32],// [M * hc]
         pos0: usize,
         same_stream_seq: bool,    // true = prefill chunk of 1 stream (states.len()==1); false = decode batch (states.len()==M)
+        taps: Option<&mut TapCapture>,
+        carry_hist_out: Option<&mut Vec<(usize, Vec<f32>, Vec<f32>)>>,
+        prefetched_eng: Option<(usize, &[f32])>,
+    ) -> Result<()> {
+        self.run_layer_batch_tap_ex(l, states, h_batch, pre_mix_batch, pos0, same_stream_seq, taps, carry_hist_out, prefetched_eng, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_layer_batch_tap_ex(
+        &self,
+        l: usize,
+        states: &mut [&mut CudaState],
+        h_batch: &mut [f32],      // [M * hc * dim]
+        pre_mix_batch: &mut [f32],// [M * hc]
+        pos0: usize,
+        same_stream_seq: bool,
         mut taps: Option<&mut TapCapture>,
         mut carry_hist_out: Option<&mut Vec<(usize, Vec<f32>, Vec<f32>)>>,
         prefetched_eng: Option<(usize, &[f32])>,
+        mut multi_snaps: Option<&mut [VerifySnap]>,
     ) -> Result<()> {
+        let is_multi_verify = multi_snaps.is_some();
+        let b_streams = states.len();
         let m = pre_mix_batch.len() / self.cfg.hc;
+        let k_tok = if is_multi_verify { m / b_streams } else if same_stream_seq { m } else { 1 };
         debug_assert!(m >= 1 && m <= MAX_CHUNK);
         let c = &self.cfg;
         let d = c.dim;
@@ -2938,7 +3065,12 @@ impl Fitq2CudaModel {
                 }
                 let mut all_ids = Vec::with_capacity(m * per_layer);
                 for tok_i in 0..m {
-                    let (hist, t_idx) = if same_stream_seq {
+                    let (hist, t_idx) = if is_multi_verify {
+                        let si = tok_i / k_tok;
+                        let r = tok_i % k_tok;
+                        let h = &states[si].engram_hist;
+                        (h, h.len() - k_tok + r)
+                    } else if same_stream_seq {
                         let h = &states[0].engram_hist;
                         (h, h.len() - m + tok_i)
                     } else {
@@ -3098,6 +3230,27 @@ impl Fitq2CudaModel {
         let freqs_ptr = if lw.ratio > 0 { sc.comp_rope_freqs.ptr } else { sc.rope_freqs.ptr };
         let rope_pos0 = pos0;
         let q_pairs = m * nh * (rd / 2);
+        if is_multi_verify {
+            let sq_pairs = k_tok * nh * (rd / 2);
+            for si in 0..b_streams {
+                gpu.launch(
+                    fm.rope_batch,
+                    ((sq_pairs as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(sc.q.ptr + (si * k_tok * nh * hd * 4) as u64),
+                        Arg::P(freqs_ptr),
+                        Arg::I(k_tok as i32),
+                        Arg::I(nh as i32),
+                        Arg::I(hd as i32),
+                        Arg::I(rd as i32),
+                        Arg::I(states[si].pos as i32),
+                        Arg::I(0),
+                    ],
+                )?;
+            }
+        } else {
         gpu.launch(
             if same_stream_seq { fm.rope_batch } else { fm.rope_batch_pos0 },
             ((q_pairs as u32).div_ceil(256), 1, 1),
@@ -3114,6 +3267,7 @@ impl Fitq2CudaModel {
                 Arg::I(0),
             ],
         )?;
+        }
         gemm_f32_via_f16(gpu, fm, sc, sc.x_f32.ptr, &lw.wkv, sc.kv.ptr, m)?;
         gpu.launch(
             fm.rmsnorm_rows,
@@ -3130,6 +3284,21 @@ impl Fitq2CudaModel {
                 Arg::I(0),
             ],
         )?;
+        if is_multi_verify {
+            for si in 0..b_streams {
+                gpu.launch(
+                    fm.rope_batch,
+                    (((k_tok * (rd / 2)) as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(sc.kv.ptr + (si * k_tok * hd * 4) as u64), Arg::P(freqs_ptr),
+                        Arg::I(k_tok as i32), Arg::I(1), Arg::I(hd as i32), Arg::I(rd as i32),
+                        Arg::I(states[si].pos as i32), Arg::I(0),
+                    ],
+                )?;
+            }
+        } else {
         gpu.launch(
             if same_stream_seq { fm.rope_batch } else { fm.rope_batch_pos0 },
             (((m * (rd / 2)) as u32).div_ceil(256), 1, 1),
@@ -3139,6 +3308,7 @@ impl Fitq2CudaModel {
                 Arg::P(sc.kv.ptr), Arg::P(freqs_ptr), Arg::I(m as i32), Arg::I(1), Arg::I(hd as i32), Arg::I(rd as i32), Arg::I(pos0 as i32), Arg::I(0),
             ],
         )?;
+        }
         gpu.launch(
             fm.fake_fp8_rows,
             (((m * hd / 32) as u32).div_ceil(4), 1, 1),
@@ -3151,7 +3321,17 @@ impl Fitq2CudaModel {
 
         // --- 4. Window KV store + compressor + indexer + sparse attention ---
         let t_a = Instant::now();
-        if same_stream_seq {
+        if is_multi_verify {
+            for si in 0..b_streams {
+                let p0s = states[si].pos;
+                let ls = &mut states[si].layers[l];
+                for r in 0..k_tok {
+                    let row = si * k_tok + r;
+                    let slot = (p0s + r) % WIN_CAP;
+                    launch_f32_to_f16(gpu, fm, sc.kv.ptr + (row * hd * 4) as u64, ls.win_kv.ptr + (slot * hd * 2) as u64, hd)?;
+                }
+            }
+        } else if same_stream_seq {
             let ls = &mut states[0].layers[l];
             for r in 0..m {
                 let slot = (pos0 + r) % WIN_CAP;
@@ -3166,7 +3346,138 @@ impl Fitq2CudaModel {
 
         // Compressor (kv_source layers)
         let mut comp_lat_count = 0usize;
-        if lw.is_kv_src {
+        if lw.is_kv_src && is_multi_verify {
+            let ratio = lw.ratio;
+            gemm_f32_via_f16(gpu, fm, sc, sc.x_f32.ptr, lw.comp_wkv.as_ref().unwrap(), sc.comp_kv.ptr, m)?;
+            let mut per_stream_lats: Vec<(usize, usize)> = vec![(0, 0); b_streams];
+            if ratio == 1 {
+                gpu.launch(fm.rmsnorm_rows, (m as u32, 1, 1), 256, 0, &[
+                    Arg::P(sc.comp_kv.ptr), Arg::P(lw.comp_norm_f32.as_ref().unwrap().ptr), Arg::P(sc.comp_lat.ptr),
+                    Arg::I(m as i32), Arg::I(hd as i32), Arg::F(c.eps), Arg::I(0),
+                ])?;
+                for si in 0..b_streams {
+                    per_stream_lats[si] = (si * k_tok, k_tok);
+                }
+                comp_lat_count = m;
+            } else {
+                gemm_f32_via_f16(gpu, fm, sc, sc.x_f32.ptr, lw.comp_wgate.as_ref().unwrap(), sc.comp_sc.ptr, m)?;
+                let mut ckv = vec![0.0f32; m * hd];
+                let mut csc = vec![0.0f32; m * hd];
+                gpu.dtoh(&mut ckv, sc.comp_kv.ptr)?;
+                gpu.dtoh(&mut csc, sc.comp_sc.ptr)?;
+                gpu.sync()?;
+                let mut lats = Vec::with_capacity((m / 2 + b_streams) * hd);
+                for si in 0..b_streams {
+                    let p0s = states[si].pos;
+                    let ls = &mut states[si].layers[l];
+                    let off_s = lats.len() / hd;
+                    for r in 0..k_tok {
+                        let row = si * k_tok + r;
+                        let t = p0s + r;
+                        let kv_r = &ckv[row * hd..(row + 1) * hd];
+                        let sc_r = &csc[row * hd..(row + 1) * hd];
+                        if t % 2 == 0 {
+                            ls.comp_kv_prev.as_mut().unwrap().copy_from_slice(kv_r);
+                            ls.comp_sc_prev.as_mut().unwrap().copy_from_slice(sc_r);
+                            if let Some(ref mut snaps) = multi_snaps {
+                                snaps[si].comp_carry_hist[l].push((r, kv_r.to_vec(), sc_r.to_vec()));
+                            }
+                        } else {
+                            let kv0 = ls.comp_kv_prev.as_ref().unwrap();
+                            let sc0 = ls.comp_sc_prev.as_ref().unwrap();
+                            let mut v = vec![0.0f32; hd];
+                            for j in 0..hd {
+                                let mx = sc0[j].max(sc_r[j]);
+                                let e0 = (sc0[j] - mx).exp();
+                                let e1 = (sc_r[j] - mx).exp();
+                                v[j] = (kv0[j] * e0 + kv_r[j] * e1) / (e0 + e1);
+                            }
+                            round_bf16_slice(&mut v);
+                            lats.extend_from_slice(&v);
+                        }
+                    }
+                    per_stream_lats[si] = (off_s, lats.len() / hd - off_s);
+                }
+                comp_lat_count = lats.len() / hd;
+                if comp_lat_count > 0 {
+                    gpu.htod_sync(sc.comp_lat.ptr, &lats)?;
+                    gpu.launch(fm.rmsnorm_rows, (comp_lat_count as u32, 1, 1), 256, 0, &[
+                        Arg::P(sc.comp_lat.ptr), Arg::P(lw.comp_norm_f32.as_ref().unwrap().ptr), Arg::P(sc.comp_lat.ptr),
+                        Arg::I(comp_lat_count as i32), Arg::I(hd as i32), Arg::F(c.eps), Arg::I(0),
+                    ])?;
+                }
+            }
+            for si in 0..b_streams {
+                states[si].comp_src = l;
+                if lw.is_idx_src {
+                    states[si].idxk_src = l;
+                }
+            }
+            if comp_lat_count > 0 {
+                if lw.is_idx_src {
+                    gemm_f32_via_f16(gpu, fm, sc, sc.comp_lat.ptr, lw.idx_wk.as_ref().unwrap(), sc.idx_k.ptr, comp_lat_count)?;
+                    gpu.launch(fm.rmsnorm_rows, (comp_lat_count as u32, 1, 1), 256, 0, &[
+                        Arg::P(sc.idx_k.ptr), Arg::P(lw.idx_k_norm_f32.as_ref().unwrap().ptr), Arg::P(sc.idx_k.ptr),
+                        Arg::I(comp_lat_count as i32), Arg::I(c.idx_dim as i32), Arg::F(c.eps), Arg::I(0),
+                    ])?;
+                    for si in 0..b_streams {
+                        let (off_s, cnt_s) = per_stream_lats[si];
+                        let p0s = states[si].pos;
+                        let old_ik = states[si].layers[l].idx_k_len;
+                        for k_i in 0..cnt_s {
+                            let base_pos = if ratio == 1 { p0s + k_i } else { (old_ik + k_i) * 2 };
+                            gpu.launch(fm.rope_batch, (((rd / 2) as u32).div_ceil(256), 1, 1), 256, 0, &[
+                                Arg::P(sc.idx_k.ptr + ((off_s + k_i) * c.idx_dim * 4) as u64), Arg::P(sc.comp_rope_freqs.ptr),
+                                Arg::I(1), Arg::I(1), Arg::I(c.idx_dim as i32), Arg::I(rd as i32), Arg::I(base_pos as i32), Arg::I(0),
+                            ])?;
+                        }
+                    }
+                    gpu.launch(fm.fake_fp4_rows, ((comp_lat_count * c.idx_dim / 32) as u32, 1, 1), 32, 0, &[
+                        Arg::P(sc.idx_k.ptr), Arg::I((comp_lat_count * c.idx_dim) as i32), Arg::I(32), Arg::I(0),
+                    ])?;
+                    for si in 0..b_streams {
+                        let (off_s, cnt_s) = per_stream_lats[si];
+                        if cnt_s > 0 {
+                            let dst_off = states[si].layers[l].idx_k_len;
+                            gpu.dtod(
+                                states[si].layers[l].idx_k.as_ref().unwrap().ptr + (dst_off * c.idx_dim * 4) as u64,
+                                sc.idx_k.ptr + (off_s * c.idx_dim * 4) as u64,
+                                cnt_s * c.idx_dim * 4,
+                            )?;
+                            states[si].layers[l].idx_k_len += cnt_s;
+                        }
+                    }
+                }
+                for si in 0..b_streams {
+                    let (off_s, cnt_s) = per_stream_lats[si];
+                    let p0s = states[si].pos;
+                    let old_cl = states[si].layers[l].comp_len;
+                    for k_i in 0..cnt_s {
+                        let base_pos = if ratio == 1 { p0s + k_i } else { (old_cl + k_i) * 2 };
+                        gpu.launch(fm.rope_batch, (((rd / 2) as u32).div_ceil(256), 1, 1), 256, 0, &[
+                            Arg::P(sc.comp_lat.ptr + ((off_s + k_i) * hd * 4) as u64), Arg::P(sc.comp_rope_freqs.ptr),
+                            Arg::I(1), Arg::I(1), Arg::I(hd as i32), Arg::I(rd as i32), Arg::I(base_pos as i32), Arg::I(0),
+                        ])?;
+                    }
+                }
+                gpu.launch(fm.fake_fp4_rows, ((comp_lat_count * hd / 16) as u32, 1, 1), 16, 0, &[
+                    Arg::P(sc.comp_lat.ptr), Arg::I((comp_lat_count * hd) as i32), Arg::I(16), Arg::I(1),
+                ])?;
+                for si in 0..b_streams {
+                    let (off_s, cnt_s) = per_stream_lats[si];
+                    if cnt_s > 0 {
+                        let dst_off = states[si].layers[l].comp_len;
+                        launch_f32_to_f16(
+                            gpu, fm,
+                            sc.comp_lat.ptr + (off_s * hd * 4) as u64,
+                            states[si].layers[l].comp_kv.as_ref().unwrap().ptr + (dst_off * hd * 2) as u64,
+                            cnt_s * hd,
+                        )?;
+                        states[si].layers[l].comp_len += cnt_s;
+                    }
+                }
+            }
+        } else if lw.is_kv_src {
             let ratio = lw.ratio;
             gemm_f32_via_f16(gpu, fm, sc, sc.x_f32.ptr, lw.comp_wkv.as_ref().unwrap(), sc.comp_kv.ptr, m)?;
             if ratio == 1 {
@@ -3353,7 +3664,103 @@ impl Fitq2CudaModel {
         // For speed + exactness: when comp_len <= idx_topk, every entry is kept trivially!
         let mut active_comp_len = 0usize;
         let mut topk_host_k = 0usize;
-        if lw.ratio > 0 {
+        if lw.ratio > 0 && is_multi_verify {
+            let max_cl = (0..b_streams).map(|si| states[si].layers[states[si].comp_src].comp_len).max().unwrap_or(0);
+            active_comp_len = max_cl;
+            if max_cl > 0 {
+                topk_host_k = max_cl.min(c.idx_topk);
+                if lw.is_idx_src {
+                    if max_cl <= c.idx_topk {
+                        let mut tk = vec![-1i32; m * topk_host_k];
+                        for si in 0..b_streams {
+                            let cl_s = states[si].layers[states[si].comp_src].comp_len;
+                            let p0s = states[si].pos;
+                            for r in 0..k_tok {
+                                let row = si * k_tok + r;
+                                let end_r = ((p0s + r + 1) / lw.ratio).min(cl_s);
+                                for ki in 0..end_r {
+                                    tk[row * topk_host_k + ki] = ki as i32;
+                                }
+                            }
+                        }
+                        gpu.htod_sync(sc.topk_i32.ptr, &tk)?;
+                    } else {
+                        gemm_f32_via_f16(gpu, fm, sc, sc.qr.ptr, lw.idx_wq_b.as_ref().unwrap(), sc.idx_q.ptr, m)?;
+                        for si in 0..b_streams {
+                            gpu.launch(fm.rope_batch, (((k_tok * c.idx_heads * (rd / 2)) as u32).div_ceil(256), 1, 1), 256, 0, &[
+                                Arg::P(sc.idx_q.ptr + (si * k_tok * c.idx_heads * c.idx_dim * 4) as u64), Arg::P(sc.comp_rope_freqs.ptr),
+                                Arg::I(k_tok as i32), Arg::I(c.idx_heads as i32), Arg::I(c.idx_dim as i32), Arg::I(rd as i32), Arg::I(states[si].pos as i32), Arg::I(0),
+                            ])?;
+                        }
+                        gpu.launch(fm.fake_fp4_rows, ((m * c.idx_heads * c.idx_dim / 32) as u32, 1, 1), 32, 0, &[
+                            Arg::P(sc.idx_q.ptr), Arg::I((m * c.idx_heads * c.idx_dim) as i32), Arg::I(32), Arg::I(0),
+                        ])?;
+                        gemm_f32_via_f16(gpu, fm, sc, sc.x_f32.ptr, lw.idx_weights_proj.as_ref().unwrap(), sc.idx_wts.ptr, m)?;
+                        let wscale = (c.idx_dim as f32).powf(-0.5) * (c.idx_heads as f32).powf(-0.5);
+                        let mut tk = vec![-1i32; m * topk_host_k];
+                        let is_cand_l = lw.is_cand_src;
+                        let bs = c.cand_block;
+                        let cblocks = c.cand_blocks;
+                        for si in 0..b_streams {
+                            let cl_s = states[si].layers[states[si].comp_src].comp_len;
+                            if cl_s == 0 { continue; }
+                            let p0s = states[si].pos;
+                            let src_idx_l = states[si].idxk_src;
+                            let kc_ptr = states[si].layers[src_idx_l].idx_k.as_ref().unwrap().ptr;
+                            gpu.launch(
+                                fm.indexer_score_f32,
+                                ((cl_s as u32).div_ceil(4), k_tok as u32, 1),
+                                128,
+                                0,
+                                &[
+                                    Arg::P(sc.idx_q.ptr + (si * k_tok * c.idx_heads * c.idx_dim * 4) as u64),
+                                    Arg::P(kc_ptr),
+                                    Arg::P(sc.idx_wts.ptr + (si * k_tok * c.idx_heads * 4) as u64),
+                                    Arg::P(sc.idx_scores.ptr),
+                                    Arg::I(k_tok as i32), Arg::I(cl_s as i32), Arg::I(c.idx_heads as i32), Arg::I(c.idx_dim as i32), Arg::F(wscale),
+                                ],
+                            )?;
+                            let mut scores_h = vec![0.0f32; k_tok * cl_s];
+                            gpu.dtoh(&mut scores_h, sc.idx_scores.ptr)?;
+                            gpu.sync()?;
+                            for r in 0..k_tok {
+                                let row = si * k_tok + r;
+                                let end_r = ((p0s + r + 1) / lw.ratio).min(cl_s);
+                                if end_r == 0 { continue; }
+                                let sr = &scores_h[r * cl_s..r * cl_s + end_r];
+                                let mut order: Vec<usize> = (0..end_r).collect();
+                                if is_cand_l && end_r > cblocks * bs {
+                                    let nb = end_r.div_ceil(bs);
+                                    let mut bsc: Vec<(f32, usize)> = (0..nb)
+                                        .map(|b| (sr[b * bs..((b + 1) * bs).min(end_r)].iter().cloned().fold(f32::NEG_INFINITY, f32::max), b))
+                                        .collect();
+                                    let last_b = (end_r - 1) / bs;
+                                    bsc[last_b].0 = f32::INFINITY;
+                                    bsc.select_nth_unstable_by(cblocks, |a, b| b.0.partial_cmp(&a.0).unwrap());
+                                    let mut keep = vec![false; end_r];
+                                    for &(_, b) in &bsc[..cblocks] {
+                                        for i in b * bs..((b + 1) * bs).min(end_r) {
+                                            keep[i] = true;
+                                        }
+                                    }
+                                    order.retain(|&i| keep[i]);
+                                }
+                                let take_k = topk_host_k.min(order.len());
+                                if order.len() > take_k {
+                                    order.select_nth_unstable_by(take_k, |&a, &b| sr[b].partial_cmp(&sr[a]).unwrap());
+                                    order.truncate(take_k);
+                                }
+                                order.sort_unstable();
+                                for (ki, &idx) in order.iter().enumerate() {
+                                    tk[row * topk_host_k + ki] = idx as i32;
+                                }
+                            }
+                        }
+                        gpu.htod_sync(sc.topk_i32.ptr, &tk)?;
+                    }
+                }
+            }
+        } else if lw.ratio > 0 {
             let cs = states[0].comp_src;
             active_comp_len = states[0].layers[cs].comp_len;
             if active_comp_len > 0 {
@@ -3463,7 +3870,65 @@ impl Fitq2CudaModel {
         // Launch shared-KV 2-heads-per-warp sparse attention kernel on GPU
         let attn_scale = 1.0f32 / (hd as f32).sqrt();
         let nh_pairs = (nh + 1) / 2;
-        if same_stream_seq {
+        if is_multi_verify {
+            for si in 0..b_streams {
+                let cs = states[si].comp_src;
+                let cl_s = if topk_host_k > 0 { states[si].layers[cs].comp_len } else { 0 };
+                let comp_ptr = if topk_host_k > 0 && cl_s > 0 { states[si].layers[cs].comp_kv.as_ref().unwrap().ptr } else { 0u64 };
+                let tk_ptr = if topk_host_k > 0 { sc.topk_i32.ptr + (si * k_tok * topk_host_k * 4) as u64 } else { 0u64 };
+                let q_ptr = sc.q.ptr + (si * k_tok * nh * hd * 4) as u64;
+                let o_ptr = sc.o.ptr + (si * k_tok * nh * hd * 4) as u64;
+                let p0s = states[si].pos;
+                if k_tok <= 8 && nh % 2 == 0 && hd == 512 {
+                    gpu.launch(
+                        fm.attn_verify_mh2_h2,
+                        ((nh / 2) as u32, k_tok as u32, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(q_ptr),
+                            Arg::P(states[si].layers[l].win_kv.ptr),
+                            Arg::I(WIN_CAP as i32),
+                            Arg::P(comp_ptr),
+                            Arg::I(cl_s as i32),
+                            Arg::P(tk_ptr),
+                            Arg::I(topk_host_k as i32),
+                            Arg::P(lw.attn_sink_f32.ptr),
+                            Arg::P(o_ptr),
+                            Arg::I(nh as i32),
+                            Arg::I(hd as i32),
+                            Arg::I(p0s as i32),
+                            Arg::I(c.window as i32),
+                            Arg::F(attn_scale),
+                        ],
+                    )?;
+                } else {
+                    gpu.launch(
+                        fm.attn_batch_f32,
+                        (((k_tok * nh_pairs) as u32).div_ceil(4), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(q_ptr),
+                            Arg::P(states[si].layers[l].win_kv.ptr),
+                            Arg::I(WIN_CAP as i32),
+                            Arg::P(comp_ptr),
+                            Arg::I(cl_s as i32),
+                            Arg::P(tk_ptr),
+                            Arg::I(topk_host_k as i32),
+                            Arg::P(lw.attn_sink_f32.ptr),
+                            Arg::P(o_ptr),
+                            Arg::I(k_tok as i32),
+                            Arg::I(nh as i32),
+                            Arg::I(hd as i32),
+                            Arg::I(p0s as i32),
+                            Arg::I(c.window as i32),
+                            Arg::F(attn_scale),
+                        ],
+                    )?;
+                }
+            }
+        } else if same_stream_seq {
             let cs = states[0].comp_src;
             let comp_ptr = if topk_host_k > 0 { states[0].layers[cs].comp_kv.as_ref().unwrap().ptr } else { 0u64 };
             let tk_ptr = if topk_host_k > 0 { sc.topk_i32.ptr } else { 0u64 };
@@ -3681,6 +4146,22 @@ impl Fitq2CudaModel {
             }
         }
         // Inverse RoPE on o (opt30: single rope_batch_pos0 launch for B=2..8 decode!)
+        if is_multi_verify {
+            let sq_pairs = k_tok * nh * (rd / 2);
+            for si in 0..b_streams {
+                gpu.launch(
+                    fm.rope_batch,
+                    ((sq_pairs as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(sc.o.ptr + (si * k_tok * nh * hd * 4) as u64), Arg::P(freqs_ptr),
+                        Arg::I(k_tok as i32), Arg::I(nh as i32), Arg::I(hd as i32), Arg::I(rd as i32),
+                        Arg::I(states[si].pos as i32), Arg::I(1),
+                    ],
+                )?;
+            }
+        } else {
         gpu.launch(
             if same_stream_seq { fm.rope_batch } else { fm.rope_batch_pos0 },
             ((q_pairs as u32).div_ceil(256), 1, 1),
@@ -3690,6 +4171,7 @@ impl Fitq2CudaModel {
                 Arg::P(sc.o.ptr), Arg::P(freqs_ptr), Arg::I(m as i32), Arg::I(nh as i32), Arg::I(hd as i32), Arg::I(rd as i32), Arg::I(pos0 as i32), Arg::I(1),
             ],
         )?;
+        }
         if !same_stream_seq && std::env::var("FITQ2_PROF").ok().as_deref() == Some("1") { gpu.sync()?; }
         st_local.attn_us += t_a.elapsed().as_micros();
 
@@ -4699,10 +5181,10 @@ impl Fitq2CudaModel {
             gpu.launch(fm.round_bf16, (((m * d) as u32).div_ceil(256), 1, 1), 256, 0, &[
                 Arg::P(sc.moe_y.ptr), Arg::I((m * d) as i32),
             ])?;
-        } else if dec_stream_cpu {
+        } else if dec_stream_cpu && cpu_buckets.iter().map(|(_, v)| v.len()).sum::<usize>() + 8 <= 512 {
             // Zero-copy double-buffered async pinned PCIe DMA directly from each expert's pre-packed
             // hugepage HostBuf (kills 0.55 ms/miss pack_cpu AND eliminates dma_done CPU waits!).
-            const SLOT_BYTES: usize = 10 * 1024 * 1024;
+            const SLOT_BYTES: usize = 16 * 1024 * 1024;
             let mut flat_idx = Vec::with_capacity(cpu_buckets.len() * 8 + 8);
             let mut flat_wts = Vec::with_capacity(cpu_buckets.len() * 8 + 8);
             let mut offs = Vec::with_capacity(cpu_buckets.len());
@@ -4718,6 +5200,50 @@ impl Fitq2CudaModel {
             let all_prepacked = lw.pinned_cpu_buf.is_some()
                 && cpu_buckets.iter().all(|&(e, _)| matches!(&lw.experts[e], ExpertSlot::Cpu(ce) if ce.packed.is_some()));
             if all_prepacked && flat_idx.len() <= 512 {
+                // Hybrid Xeon 40T AVX2 + GPU PCIe parallel miss splitting (FITQ2_HYBRID_CPU_SHARE=0..50, default 25 for fq1p5+)
+                static HYBRID_SHARE_ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+                let hybrid_env = *HYBRID_SHARE_ENV.get_or_init(|| {
+                    std::env::var("FITQ2_HYBRID_CPU_SHARE").ok().and_then(|v| v.parse::<usize>().ok())
+                });
+                let first_is_heavy = matches!(&lw.experts[cpu_buckets[0].0], ExpertSlot::Cpu(ce) if ce.gu_bytes() > 4_000_000);
+                let hybrid_pct = hybrid_env.unwrap_or(0).min(50); let _ = first_is_heavy;
+                let n_avx_want = if hybrid_pct > 0 && cpu_buckets.len() >= 3 && m <= 32 {
+                    ((cpu_buckets.len() * hybrid_pct + 50) / 100).clamp(1, cpu_buckets.len() - 1)
+                } else { 0 };
+                let (stream_idxs, avx_idxs): (Vec<usize>, Vec<usize>) = if n_avx_want > 0 {
+                    // Prefer smallest-token-count buckets for Xeon AVX2 (1-tok costs 1x on CPU),
+                    // keeping multi-token buckets on GPU PCIe (1 DMA serves all tokens!).
+                    let mut order: Vec<usize> = (0..cpu_buckets.len()).collect();
+                    order.sort_by_key(|&ci| (cpu_buckets[ci].1.len(), ci));
+                    let mut avx_set = vec![false; cpu_buckets.len()];
+                    let mut avx = Vec::with_capacity(n_avx_want);
+                    for &ci in order.iter().take(n_avx_want) {
+                        if cpu_buckets[ci].1.len() <= 8 {
+                            avx_set[ci] = true;
+                            avx.push(ci);
+                        }
+                    }
+                    let stream: Vec<usize> = (0..cpu_buckets.len()).filter(|&ci| !avx_set[ci]).collect();
+                    if stream.is_empty() || avx.is_empty() { ((0..cpu_buckets.len()).collect(), Vec::new()) } else { (stream, avx) }
+                } else {
+                    ((0..cpu_buckets.len()).collect(), Vec::new())
+                };
+
+                let mut x_norm_avx = if !avx_idxs.is_empty() {
+                    let mut buf = vec![0.0f32; m * d];
+                    gpu.dtoh(&mut buf, sc.x_f32.ptr)?;
+                    gpu.sync()?;
+                    buf
+                } else { Vec::new() };
+                let avx_jobs: Vec<(&CpuExpert, &[(usize, f32)])> = avx_idxs.iter().filter_map(|&ci| {
+                    let (e, ref items) = cpu_buckets[ci];
+                    match &lw.experts[e] {
+                        ExpertSlot::Cpu(ce) => Some((ce, items.as_slice())),
+                        _ => None,
+                    }
+                }).collect();
+                let mut avx_acc_out: Option<Vec<f32>> = None;
+
                 let pslice = lw.pinned_cpu_buf.as_ref().unwrap().as_slice::<u8>();
                 let dev_slots = [sc.exp_stream_raw.ptr, sc.exp_stream_raw.ptr + SLOT_BYTES as u64];
                 let mut slot_busy = [false, false];
@@ -4735,46 +5261,189 @@ impl Fitq2CudaModel {
                     se[s] = Some(e);
                     Ok(true)
                 };
-                let tv_pk0 = if vprof { Some(Instant::now()) } else { None };
-                let mut cur_slot = 0usize;
-                let mut staged_ok = enqueue_pin(0, 0, &mut slot_busy, &mut slot_staged, &mut slot_exp)?;
-                if let Some(t0) = tv_pk0 { tv_pack0_us = t0.elapsed().as_micros(); }
-                gpu_us = run_gpu_experts(&gpu_buckets)?;
-                let tc = Instant::now();
-                gpu.htod_sync(sc.exp_idx_all.ptr, &flat_idx)?;
-                gpu.htod_sync(sc.exp_wts_all.ptr, &flat_wts)?;
-                for ci in 0..cpu_buckets.len() {
-                    let e = cpu_buckets[ci].0;
-                    let ExpertSlot::Cpu(ce) = &lw.experts[e] else { continue; };
-                    let (off, nt) = offs[ci];
-                    let ip = sc.exp_idx_all.ptr + (off * 4) as u64;
-                    let wp = sc.exp_wts_all.ptr + (off * 4) as u64;
-                    let this_staged = if staged_ok && slot_exp[cur_slot] == Some(e) {
-                        gpu.wait(sc.dma_done[cur_slot], false)?;
-                        slot_staged[cur_slot]
-                    } else {
-                        gpu.side_sync()?;
-                        None
-                    };
-                    let mut next_slot = cur_slot;
-                    let mut next_ok = false;
-                    if ci + 1 < cpu_buckets.len() {
-                        next_slot = 1 - cur_slot;
-                        next_ok = enqueue_pin(ci + 1, next_slot, &mut slot_busy, &mut slot_staged, &mut slot_exp)?;
+
+                let gu_sign_cpu = lw.gu_sign_in_cpu.as_slice();
+                let inter = c.inter;
+                let lim = c.swiglu_limit;
+                let lw_pbuf = lw.pinned_cpu_buf.as_ref();
+                std::thread::scope(|s_hyb| -> Result<()> {
+                    let avx_handle = if !avx_jobs.is_empty() {
+                        let x_ref = x_norm_avx.as_slice();
+                        let jobs_ref = &avx_jobs;
+                        Some(s_hyb.spawn(move || -> Result<Vec<f32>> {
+                            let ng_gu = d / 128;
+                            let ng_dn = inter / 128;
+                            let gu_n = 2 * inter;
+                            let mut pre_a_gu = vec![0i8; m * d];
+                            let mut pre_sc_gu = vec![0.0f32; m * ng_gu];
+                            let mut pre_sm_gu = vec![0i32; m * ng_gu];
+                            // Only quantize token rows actually referenced by avx_jobs!
+                            let mut tok_used = vec![false; m];
+                            for &(_, items) in jobs_ref {
+                                for &(ti, _) in items { tok_used[ti] = true; }
+                            }
+                            for tok_i in 0..m {
+                                if !tok_used[tok_i] { continue; }
+                                let mut x_rot = x_ref[tok_i * d..(tok_i + 1) * d].to_vec();
+                                Self::had128_sign_cpu(&mut x_rot, gu_sign_cpu, true);
+                                let (a, ascale, asum) = fitq2_k5::quantize_a8_block128(&x_rot)?;
+                                pre_a_gu[tok_i * d..(tok_i + 1) * d].copy_from_slice(&a);
+                                pre_sc_gu[tok_i * ng_gu..(tok_i + 1) * ng_gu].copy_from_slice(&ascale);
+                                pre_sm_gu[tok_i * ng_gu..(tok_i + 1) * ng_gu].copy_from_slice(&asum);
+                            }
+                            struct HybBuf {
+                                a_gu: Vec<i8>, sc_gu: Vec<f32>, sm_gu: Vec<i32>, gu_out: Vec<f32>,
+                                a_dn: Vec<i8>, sc_dn: Vec<f32>, sm_dn: Vec<i32>, dn_out: Vec<f32>,
+                                mb: usize,
+                            }
+                            let mut bufs: Vec<HybBuf> = Vec::with_capacity(jobs_ref.len());
+                            for &(_, items) in jobs_ref {
+                                let mb = items.len();
+                                let mut a_gu = Vec::with_capacity(mb * d);
+                                let mut sc_gu = Vec::with_capacity(mb * ng_gu);
+                                let mut sm_gu = Vec::with_capacity(mb * ng_gu);
+                                for &(tok_idx, _) in items {
+                                    a_gu.extend_from_slice(&pre_a_gu[tok_idx * d..(tok_idx + 1) * d]);
+                                    sc_gu.extend_from_slice(&pre_sc_gu[tok_idx * ng_gu..(tok_idx + 1) * ng_gu]);
+                                    sm_gu.extend_from_slice(&pre_sm_gu[tok_idx * ng_gu..(tok_idx + 1) * ng_gu]);
+                                }
+                                bufs.push(HybBuf {
+                                    a_gu, sc_gu, sm_gu, gu_out: vec![0.0f32; mb * gu_n],
+                                    a_dn: vec![0i8; mb * inter], sc_dn: vec![0.0f32; mb * ng_dn],
+                                    sm_dn: vec![0i32; mb * ng_dn], dn_out: vec![0.0f32; mb * d], mb,
+                                });
+                            }
+                            const NT_CH: usize = 4;
+                            let nt_gu = gu_n / 16;
+                            let nt_dn = d / 16;
+                            let n_gu_c = nt_gu.div_ceil(NT_CH);
+                            let n_dn_c = nt_dn.div_ceil(NT_CH);
+                            let mut gu_tasks = Vec::with_capacity(jobs_ref.len() * n_gu_c);
+                            for ji in 0..jobs_ref.len() { for ci in 0..n_gu_c { gu_tasks.push((ji, ci)); } }
+                            let gu_ptrs: Vec<usize> = bufs.iter_mut().map(|b| b.gu_out.as_mut_ptr() as usize).collect();
+                            gu_tasks.par_iter().try_for_each(|&(ji, ci)| -> Result<()> {
+                                let (exp, _) = jobs_ref[ji];
+                                let jb = &bufs[ji];
+                                let mut gd = exp.gu_desc;
+                                gd.unit_bits = exp.gu_unit.to_bits();
+                                let nt0 = ci * NT_CH;
+                                let nt1 = (nt0 + NT_CH).min(nt_gu);
+                                let y = unsafe { std::slice::from_raw_parts_mut(gu_ptrs[ji] as *mut f32, jb.mb * gu_n) };
+                                let pk = exp.packed.unwrap();
+                                let p = lw_pbuf.unwrap().as_slice::<u8>();
+                                let ts = &p[pk.off + pk.offs[0]..pk.off + pk.offs[0] + pk.lens[0]];
+                                fitq2_k6::matvec_k6_range(gd, ts, &exp.gu_srow, gu_n, d, &jb.a_gu, &jb.sc_gu, &jb.sm_gu, y, jb.mb, nt0, nt1)
+                            })?;
+                            let mut mid_tasks = Vec::new();
+                            for (ji, &(_, items)) in jobs_ref.iter().enumerate() {
+                                for (bi, &(_, wt)) in items.iter().enumerate() { mid_tasks.push((ji, bi, wt)); }
+                            }
+                            let a_dn_ptrs: Vec<usize> = bufs.iter_mut().map(|b| b.a_dn.as_mut_ptr() as usize).collect();
+                            let sc_dn_ptrs: Vec<usize> = bufs.iter_mut().map(|b| b.sc_dn.as_mut_ptr() as usize).collect();
+                            let sm_dn_ptrs: Vec<usize> = bufs.iter_mut().map(|b| b.sm_dn.as_mut_ptr() as usize).collect();
+                            mid_tasks.par_iter().try_for_each(|&(ji, bi, wt)| -> Result<()> {
+                                let (exp, _) = jobs_ref[ji];
+                                let row = unsafe { std::slice::from_raw_parts_mut((gu_ptrs[ji] as *mut f32).add(bi * gu_n), gu_n) };
+                                if let Some(os) = &exp.gu_out_signs { Self::had128_sign_cpu(row, os, false); }
+                                let mut mid_arr = [0.0f32; 4096];
+                                let mid = &mut mid_arr[..inter];
+                                for j in 0..inter {
+                                    let g = row[j].min(lim);
+                                    let u = row[inter + j].clamp(-lim, lim);
+                                    mid[j] = dsx_core::numerics::round_bf16(dsx_core::numerics::silu(g) * u * wt);
+                                }
+                                Self::had128_sign_cpu(mid, &exp.dn_in_signs, true);
+                                let (a, ascale, asum) = fitq2_k5::quantize_a8_block128(mid)?;
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(a.as_ptr(), (a_dn_ptrs[ji] as *mut i8).add(bi * inter), inter);
+                                    std::ptr::copy_nonoverlapping(ascale.as_ptr(), (sc_dn_ptrs[ji] as *mut f32).add(bi * ng_dn), ng_dn);
+                                    std::ptr::copy_nonoverlapping(asum.as_ptr(), (sm_dn_ptrs[ji] as *mut i32).add(bi * ng_dn), ng_dn);
+                                }
+                                Ok(())
+                            })?;
+                            let mut dn_tasks = Vec::with_capacity(jobs_ref.len() * n_dn_c);
+                            for ji in 0..jobs_ref.len() { for ci in 0..n_dn_c { dn_tasks.push((ji, ci)); } }
+                            let dn_ptrs: Vec<usize> = bufs.iter_mut().map(|b| b.dn_out.as_mut_ptr() as usize).collect();
+                            dn_tasks.par_iter().try_for_each(|&(ji, ci)| -> Result<()> {
+                                let (exp, _) = jobs_ref[ji];
+                                let jb = &bufs[ji];
+                                let mut dd = exp.dn_desc;
+                                dd.unit_bits = exp.dn_unit.to_bits();
+                                let nt0 = ci * NT_CH;
+                                let nt1 = (nt0 + NT_CH).min(nt_dn);
+                                let y = unsafe { std::slice::from_raw_parts_mut(dn_ptrs[ji] as *mut f32, jb.mb * d) };
+                                let pk = exp.packed.unwrap();
+                                let p = lw_pbuf.unwrap().as_slice::<u8>();
+                                let ts = &p[pk.off + pk.offs[1]..pk.off + pk.offs[1] + pk.lens[1]];
+                                fitq2_k6::matvec_k6_range(dd, ts, &exp.dn_srow, d, inter, &jb.a_dn, &jb.sc_dn, &jb.sm_dn, y, jb.mb, nt0, nt1)
+                            })?;
+                            let mut acc = vec![0.0f32; m * d];
+                            for (ji, &(exp, items)) in jobs_ref.iter().enumerate() {
+                                let dn_out = &mut bufs[ji].dn_out;
+                                for (bi, &(tok_idx, _)) in items.iter().enumerate() {
+                                    let eo = &mut dn_out[bi * d..(bi + 1) * d];
+                                    if let Some(os) = &exp.dn_out_signs { Self::had128_sign_cpu(eo, os, false); }
+                                    let dst = &mut acc[tok_idx * d..(tok_idx + 1) * d];
+                                    for j in 0..d { dst[j] += eo[j]; }
+                                }
+                            }
+                            Ok(acc)
+                        }))
+                    } else { None };
+
+                    let tv_pk0 = if vprof { Some(Instant::now()) } else { None };
+                    let mut cur_slot = 0usize;
+                    let mut staged_ok = enqueue_pin(stream_idxs[0], 0, &mut slot_busy, &mut slot_staged, &mut slot_exp)?;
+                    if let Some(t0) = tv_pk0 { tv_pack0_us = t0.elapsed().as_micros(); }
+                    gpu_us = run_gpu_experts(&gpu_buckets)?;
+                    let tc = Instant::now();
+                    gpu.htod_sync(sc.exp_idx_all.ptr, &flat_idx)?;
+                    gpu.htod_sync(sc.exp_wts_all.ptr, &flat_wts)?;
+                    for si_pos in 0..stream_idxs.len() {
+                        let ci = stream_idxs[si_pos];
+                        let e = cpu_buckets[ci].0;
+                        let ExpertSlot::Cpu(ce) = &lw.experts[e] else { continue; };
+                        let (off, nt) = offs[ci];
+                        let ip = sc.exp_idx_all.ptr + (off * 4) as u64;
+                        let wp = sc.exp_wts_all.ptr + (off * 4) as u64;
+                        let this_staged = if staged_ok && slot_exp[cur_slot] == Some(e) {
+                            gpu.wait(sc.dma_done[cur_slot], false)?;
+                            slot_staged[cur_slot]
+                        } else {
+                            gpu.side_sync()?;
+                            None
+                        };
+                        let mut next_slot = cur_slot;
+                        let mut next_ok = false;
+                        if si_pos + 1 < stream_idxs.len() {
+                            next_slot = 1 - cur_slot;
+                            next_ok = enqueue_pin(stream_idxs[si_pos + 1], next_slot, &mut slot_busy, &mut slot_staged, &mut slot_exp)?;
+                        }
+                        self.run_cpu_expert_stream_tc(gc, lw.gu_sign_in_gpu.ptr, ce, lw.pinned_cpu_buf.as_ref(), Some((sc.x_f32.ptr, sc.moe_y.ptr, ip, wp, nt, false)), this_staged, &[], &[], &mut [])?;
+                        if this_staged.is_some() {
+                            gpu.record(sc.comp_done[cur_slot], false)?;
+                        }
+                        cur_slot = next_slot;
+                        staged_ok = next_ok;
                     }
-                    self.run_cpu_expert_stream_tc(gc, lw.gu_sign_in_gpu.ptr, ce, Some((sc.x_f32.ptr, sc.moe_y.ptr, ip, wp, nt, false)), this_staged, &[], &[], &mut [])?;
-                    if this_staged.is_some() {
-                        gpu.record(sc.comp_done[cur_slot], false)?;
+                    gpu.side_sync()?;
+                    gpu.sync()?;
+                    if let Some(h) = avx_handle {
+                        avx_acc_out = Some(h.join().expect("hybrid avx2 thread panicked")?);
                     }
-                    cur_slot = next_slot;
-                    staged_ok = next_ok;
+                    cpu_us = tc.elapsed().as_micros();
+                    Ok(())
+                })?;
+                if let Some(acc) = avx_acc_out {
+                    gpu.htod_sync(sc.sh_out.ptr, &acc)?;
+                    gpu.launch(fm.add_rows, (((m * d) as u32).div_ceil(256), 1, 1), 256, 0, &[
+                        Arg::P(sc.moe_y.ptr), Arg::P(sc.sh_out.ptr), Arg::I((m * d) as i32),
+                    ])?;
                 }
-                gpu.side_sync()?;
-                gpu.sync()?;
                 gpu.launch(fm.round_bf16, (((m * d) as u32).div_ceil(256), 1, 1), 256, 0, &[
                     Arg::P(sc.moe_y.ptr), Arg::I((m * d) as i32),
                 ])?;
-                cpu_us = tc.elapsed().as_micros();
+                let _ = &mut x_norm_avx;
             } else {
             // Fallback staged copy path for unpinned experts (FITQ2_PIN_CPU=0 or >10 MiB slot)
             let mut pguard = if l < SPLIT_LAYER { self.pinned_stage0.lock().unwrap() } else { self.pinned_stage1.lock().unwrap() };
@@ -4815,6 +5484,15 @@ impl Fitq2CudaModel {
                     let enqueue_cpu = |ci: usize, s: usize, hslots: &mut [&mut [u8]; 2], sb: &mut [bool; 2], ss: &mut [Option<(u64, [usize; 7])>; 2], se: &mut [Option<usize>; 2]| -> Result<bool> {
                         let e = cpu_buckets[ci].0;
                         let ExpertSlot::Cpu(ce) = &lw.experts[e] else { return Ok(false); };
+                        if let (Some(pk), Some(pbuf)) = (ce.packed, lw.pinned_cpu_buf.as_ref()) {
+                            if sb[s] { gpu.wait(sc.comp_done[s], true)?; }
+                            gpu.htod_side(dev_slots[s], &pbuf.as_slice::<u8>()[pk.off..pk.off + pk.len])?;
+                            gpu.record(sc.dma_done[s], true)?;
+                            sb[s] = true;
+                            ss[s] = Some((dev_slots[s], pk.offs));
+                            se[s] = Some(e);
+                            return Ok(true);
+                        }
                         if sb[s] { gpu.event_sync(sc.dma_done[s])?; }
                         let Some((nbytes, oo)) = pack_cpu(hslots[s], ce) else { return Ok(false); };
                         if sb[s] { gpu.wait(sc.comp_done[s], true)?; }
@@ -4855,7 +5533,7 @@ impl Fitq2CudaModel {
                             next_slot = 1 - cur_slot;
                             next_ok = enqueue_cpu(ci + 1, next_slot, &mut hslots, &mut slot_busy, &mut slot_staged, &mut slot_exp)?;
                         }
-                        self.run_cpu_expert_stream_tc(gc, lw.gu_sign_in_gpu.ptr, ce, Some((sc.x_f32.ptr, sc.moe_y.ptr, ip, wp, nt, false)), this_staged, &[], &[], &mut [])?;
+                        self.run_cpu_expert_stream_tc(gc, lw.gu_sign_in_gpu.ptr, ce, lw.pinned_cpu_buf.as_ref(), Some((sc.x_f32.ptr, sc.moe_y.ptr, ip, wp, nt, false)), this_staged, &[], &[], &mut [])?;
                         if this_staged.is_some() {
                             gpu.record(sc.comp_done[cur_slot], false)?;
                         }
@@ -4881,7 +5559,7 @@ impl Fitq2CudaModel {
                             let (off, nt) = offs[ji];
                             let ip = sc.exp_idx_all.ptr + (off * 4) as u64;
                             let wp = sc.exp_wts_all.ptr + (off * 4) as u64;
-                            self.run_cpu_expert_stream_tc(gc, lw.gu_sign_in_gpu.ptr, ce, Some((sc.x_f32.ptr, sc.moe_y.ptr, ip, wp, nt, false)), None, &[], &[], &mut [])?;
+                            self.run_cpu_expert_stream_tc(gc, lw.gu_sign_in_gpu.ptr, ce, lw.pinned_cpu_buf.as_ref(), Some((sc.x_f32.ptr, sc.moe_y.ptr, ip, wp, nt, false)), None, &[], &[], &mut [])?;
                         }
                     }
                     gpu.sync()?;
@@ -5288,6 +5966,11 @@ impl Fitq2CudaModel {
 
     /// Zero-PCIe GPU-side `dtod` snapshot of `CudaState` window slots overwritten by `t <= 8` tokens at `st.pos`.
     pub fn snap_verify(&self, st: &CudaState, t: usize) -> Result<VerifySnap> {
+        self.snap_verify_slot(st, 0, t)
+    }
+
+    pub fn snap_verify_slot(&self, st: &CudaState, slot_idx: usize, t: usize) -> Result<VerifySnap> {
+        anyhow::ensure!(slot_idx < 8 && t <= 8, "snap_verify_slot out of range: slot={slot_idx} t={t}");
         let c = &self.cfg;
         let hd = c.head_dim;
         let row_b = hd * 2;
@@ -5299,7 +5982,7 @@ impl Fitq2CudaModel {
             let gc = if l < SPLIT_LAYER { &self.g0 } else { &self.g1 };
             let local_l = if l < SPLIT_LAYER { l } else { l - SPLIT_LAYER };
             let ls = &st.layers[l];
-            let dst_base = gc.sc.snap_win.ptr + (local_l * 8 * row_b) as u64;
+            let dst_base = gc.sc.snap_win.ptr + ((slot_idx * 20 + local_l) * 8 * row_b) as u64;
             for r in 0..t {
                 let slot = (p0 + r) % WIN_CAP;
                 gc.gpu.dtod(dst_base + (r * row_b) as u64, ls.win_kv.ptr + (slot * row_b) as u64, row_b)?;
@@ -5324,7 +6007,11 @@ impl Fitq2CudaModel {
 
     /// Rewind `st` to keep only the first `k` tokens (`1 <= k <= snap.t`) using zero-PCIe GPU-side `dtod` copies.
     pub fn keep_verify(&self, st: &mut CudaState, snap: &VerifySnap, k: usize) -> Result<()> {
-        anyhow::ensure!(k <= snap.t, "keep_verify k={k} > snap.t={}", snap.t);
+        self.keep_verify_slot(st, 0, snap, k)
+    }
+
+    pub fn keep_verify_slot(&self, st: &mut CudaState, slot_idx: usize, snap: &VerifySnap, k: usize) -> Result<()> {
+        anyhow::ensure!(slot_idx < 8 && k <= snap.t, "keep_verify_slot slot={slot_idx} k={k} > snap.t={}", snap.t);
         let c = &self.cfg;
         let hd = c.head_dim;
         let row_b = hd * 2;
@@ -5335,7 +6022,7 @@ impl Fitq2CudaModel {
             let local_l = if l < SPLIT_LAYER { l } else { l - SPLIT_LAYER };
             let ls = &mut st.layers[l];
             if k < snap.t {
-                let src_base = gc.sc.snap_win.ptr + (local_l * 8 * row_b) as u64;
+                let src_base = gc.sc.snap_win.ptr + ((slot_idx * 20 + local_l) * 8 * row_b) as u64;
                 for r in k..snap.t {
                     let slot = (p0 + r) % WIN_CAP;
                     gc.gpu.dtod(ls.win_kv.ptr + (slot * row_b) as u64, src_base + (r * row_b) as u64, row_b)?;
@@ -5497,6 +6184,98 @@ impl Fitq2CudaModel {
             eprintln!("verify-prof m={m} snap={tv_snap_ms:.2}ms layers={tv_layers_ms:.2}ms head={tv_head_ms:.2}ms total={:.2}ms", tv_all.elapsed().as_secs_f64() * 1000.0);
         }
         Ok((ids, snap))
+    }
+
+    /// Batched causal speculative verify pass across `B` streams (`B = 1..=8`), each with `k_tok` tokens (`1..=6`, `B * k_tok <= 48`).
+    pub fn forward_verify_batch_greedy(
+        &self,
+        states: &mut [&mut CudaState],
+        tokens_per_stream: &[Vec<u32>],
+        mut taps: Option<&mut TapCapture>,
+    ) -> Result<(Vec<Vec<u32>>, Vec<VerifySnap>)> {
+        let b = states.len();
+        anyhow::ensure!(b >= 1 && b <= 8 && tokens_per_stream.len() == b, "forward_verify_batch_greedy invalid B={b}");
+        let k_tok = tokens_per_stream[0].len();
+        anyhow::ensure!(k_tok >= 1 && k_tok <= 8, "k_tok={k_tok} out of 1..=8");
+        for si in 0..b {
+            anyhow::ensure!(tokens_per_stream[si].len() == k_tok, "stream {si} len {} != {k_tok}", tokens_per_stream[si].len());
+        }
+        let m = b * k_tok;
+        anyhow::ensure!(m <= MAX_CHUNK, "m={m} > MAX_CHUNK");
+
+        let mut snaps = Vec::with_capacity(b);
+        for si in 0..b {
+            snaps.push(self.snap_verify_slot(states[si], si, k_tok)?);
+        }
+        let c = &self.cfg;
+        let d = c.dim;
+        let hc = c.hc;
+        if let Some(ref mut tc) = taps {
+            tc.clear();
+        }
+        let mut h_batch = vec![0.0f32; m * hc * d];
+        let mut pre_mix_batch = vec![0.0f32; m * hc];
+        for si in 0..b {
+            for r in 0..k_tok {
+                let tok = tokens_per_stream[si][r];
+                states[si].engram_hist.push(self.token_map[tok as usize] as i64);
+                let row = si * k_tok + r;
+                let mut e = self.embed[tok as usize * d..(tok as usize + 1) * d].to_vec();
+                round_bf16_slice(&mut e);
+                for k in 0..hc {
+                    h_batch[(row * hc + k) * d..(row * hc + k + 1) * d].copy_from_slice(&e);
+                }
+                pre_mix_batch[row * hc] = 1.0;
+            }
+        }
+        for l in 0..c.n_layers {
+            let tp = taps.as_deref_mut();
+            self.run_layer_batch_tap_ex(
+                l, states, &mut h_batch, &mut pre_mix_batch,
+                states[0].pos, false, tp, None, None, Some(&mut snaps),
+            )?;
+        }
+        for si in 0..b {
+            states[si].pos += k_tok;
+        }
+        {
+            self.stats.lock().unwrap().steps += 1;
+        }
+
+        let (gpu, fm, sc) = (&self.g1.gpu, &self.g1.fm, &self.g1.sc);
+        let mut x_out = vec![0.0f32; m * d];
+        for i in 0..m {
+            let mut x = hc_pre_pub(c, &h_batch[i * hc * d..(i + 1) * hc * d], &pre_mix_batch[i * hc..(i + 1) * hc]);
+            rmsnorm_inplace(&mut x, &self.out_norm, c.eps);
+            x_out[i * d..(i + 1) * d].copy_from_slice(&x);
+        }
+        if let Some(ref mut tc) = taps {
+            if tc.want_last_hidden {
+                tc.last_hidden = x_out.clone();
+            }
+        }
+        let mut all_ids = vec![0u32; m];
+        let mut r0 = 0usize;
+        while r0 < m {
+            let ch = (m - r0).min(8);
+            gpu.htod_sync(sc.x_f32.ptr, &x_out[r0 * d..(r0 + ch) * d])?;
+            gemm_f32_via_f16(gpu, fm, sc, sc.x_f32.ptr, sc.lm_head.as_ref().unwrap(), sc.logits.ptr, ch)?;
+            gpu.launch(
+                fm.argmax_rows_f32,
+                (ch as u32, 1, 1),
+                256,
+                0,
+                &[Arg::P(sc.logits.ptr), Arg::P(sc.exp_idx.ptr), Arg::I(c.vocab as i32)],
+            )?;
+            gpu.dtoh(&mut all_ids[r0..r0 + ch], sc.exp_idx.ptr)?;
+            gpu.sync()?;
+            r0 += ch;
+        }
+        let mut preds = Vec::with_capacity(b);
+        for si in 0..b {
+            preds.push(all_ids[si * k_tok..(si + 1) * k_tok].to_vec());
+        }
+        Ok((preds, snaps))
     }
 
     /// Run `g1.sc.lm_head` on `rows <= 8` hidden states `[rows, dim]` f32 on GPU 1 and write logits `[rows, vocab]` f32 to `out_ptr`.
@@ -6418,7 +7197,7 @@ impl Fitq2CudaModel {
         let mut x_norm_all = if use_gpu_res { Vec::new() } else { vec![0.0f32; total_tok * d] };
         let mut moe_y_all = if use_gpu_res { Vec::new() } else { vec![0.0f32; total_tok * d] };
         let mut g_logits_all = vec![0.0f32; total_tok * c.n_experts];
-        let mut pinned_stage: Option<HostBuf> = HostBuf::new(20 * 1024 * 1024).ok();
+        let mut pinned_stage: Option<HostBuf> = HostBuf::new(32 * 1024 * 1024).ok();
         let mut f_pre_all = if use_gpu_res { Vec::new() } else { vec![0.0f32; total_tok * hc] };
         let mut f_post_all = if use_gpu_res { Vec::new() } else { vec![0.0f32; total_tok * hc] };
         let mut f_comb_all = if use_gpu_res { Vec::new() } else { vec![0.0f32; total_tok * hc * hc] };
@@ -6723,7 +7502,7 @@ impl Fitq2CudaModel {
             let mut o_pack = if need_host_pack { vec![0.0f32; MAX_EXP_TOK * d] } else { Vec::new() };
 
             if use_batched_iw && pinned_stage.is_some() {
-                const SLOT_BYTES: usize = 10 * 1024 * 1024;
+                const SLOT_BYTES: usize = 16 * 1024 * 1024;
                 let pack_cpu = |dst: &mut [u8], ce: &CpuExpert| -> Option<(usize, [usize; 7])> {
                     let a256 = |x: usize| (x + 255) & !255;
                     let mut off = 0usize;
@@ -6888,7 +7667,7 @@ impl Fitq2CudaModel {
                         }
                     }
                     self.run_cpu_expert_stream_tc(
-                        gc, lw.gu_sign_in_gpu.ptr, ce, on_gpu_xy, this_staged, &[], &[], &mut [],
+                        gc, lw.gu_sign_in_gpu.ptr, ce, lw.pinned_cpu_buf.as_ref(), on_gpu_xy, this_staged, &[], &[], &mut [],
                     )?;
                     if this_staged.is_some() && next_slot != cur_slot {
                         gc.gpu.record(gc.sc.comp_done[cur_slot], false)?;
@@ -6958,6 +7737,7 @@ impl Fitq2CudaModel {
                                     gc,
                                     lw.gu_sign_in_gpu.ptr,
                                     ce,
+                                    lw.pinned_cpu_buf.as_ref(),
                                     on_gpu_xy,
                                     None,
                                     if on_gpu_xy.is_some() { &[] } else { &x_pack[..nt * d] },
@@ -7098,6 +7878,7 @@ impl Fitq2CudaModel {
                 let ti = si * seq_len + (seq_len - 1);
                 self.g1.gpu.dtoh(&mut h_last, gr1.h_all.ptr + (ti * hc * d * 2) as u64)?;
                 self.g1.gpu.dtoh(&mut p_last, gr1.pre_mix_all.ptr + (ti * hc * 4) as u64)?;
+                self.g1.gpu.sync()?;
                 for i in 0..hc * d {
                     h_last_f32[i] = f32::from_bits((h_last[i] as u32) << 16);
                 }
@@ -7145,6 +7926,68 @@ impl Fitq2CudaModel {
 
 /// Gate 2: batched prefill + decode for `B` concurrent streams, all with the SAME prompt length (e.g. 16,384).
 /// Model stays resident in VRAM + RAM across calls!
+pub fn bench_concurrent_swap(
+    m: &mut Fitq2CudaModel,
+    prompt: &[u32],
+    batch: usize,
+    decode_tokens: usize,
+    chunk_size: usize,
+) -> Result<(f64, f64, Vec<Vec<u32>>, Fitq2CudaStats)> {
+    let swap_on = std::env::var("FITQ2_SWAP").ok().as_deref() == Some("1");
+    if !swap_on {
+        return bench_concurrent(m, prompt, batch, decode_tokens, chunk_size);
+    }
+    let swap_prefill_max: usize = std::env::var("FITQ2_SWAP_PREFILL_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
+    let swap_min_heat: f64 = std::env::var("FITQ2_SWAP_MIN_HEAT").ok().and_then(|s| s.parse().ok()).unwrap_or(2.0);
+    let (mut swap_heat, mut swap_prev) = m.init_swap_state();
+    let chunk = chunk_size.clamp(1, MAX_CHUNK);
+    let mut states: Vec<CudaState> = (0..batch)
+        .map(|_| CudaState::new(m, prompt.len() + decode_tokens + 64))
+        .collect::<Result<Vec<_>>>()?;
+    let tp = Instant::now();
+    let (logits, pre_st) = m.prefill_one_pass(&mut states, prompt, chunk)?;
+    let prefill_ms = tp.elapsed().as_secs_f64() * 1000.0;
+    if swap_prefill_max > 0 {
+        let ts0 = Instant::now();
+        let nsw = m.maintain_swaps(&mut swap_heat, &mut swap_prev, swap_prefill_max, swap_min_heat, 1.0)?;
+        if nsw > 0 {
+            eprintln!("fitq2-swap: base(B={batch}) post-prefill promoted {nsw} experts in {:.1} ms", ts0.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    let before = *m.stats.lock().unwrap();
+    let mut outs = vec![Vec::with_capacity(decode_tokens); batch];
+    let mut nexts: Vec<u32> = (0..batch).map(|si| greedy(&logits[si])).collect();
+    drop(logits);
+    let td = Instant::now();
+    for step_i in 0..decode_tokens {
+        for si in 0..batch {
+            outs[si].push(nexts[si]);
+        }
+        let mut refs: Vec<&mut CudaState> = states.iter_mut().collect();
+        nexts = m.forward_batch_greedy(&mut refs, &nexts)?;
+        if step_i == 0 || (step_i + 1) % 8 == 0 {
+            let el = td.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("decode B={batch} step {}/{decode_tokens} | {:.1} ms/step ({:.2} tok/s)", step_i + 1, el / (step_i + 1) as f64, (batch * (step_i + 1)) as f64 * 1000.0 / el);
+        }
+    }
+    let decode_ms = td.elapsed().as_secs_f64() * 1000.0;
+    let after = *m.stats.lock().unwrap();
+    let d_steps = decode_tokens.max(1) as f64;
+    let d_gh = after.gpu_expert_hits - before.gpu_expert_hits;
+    let d_ch = after.cpu_expert_hits - before.cpu_expert_hits;
+    let d_gpct = if d_gh + d_ch > 0 { 100.0 * d_gh as f64 / (d_gh + d_ch) as f64 } else { 0.0 };
+    eprintln!(
+        "decode B={batch} breakdown (ms/step): dense={:.2} attn={:.2} exp_gpu={:.2} exp_cpu={:.2} engram={:.2} hc={:.2} | gpu_hit={d_gpct:.1}%",
+        (after.dense_us - before.dense_us) as f64 / 1000.0 / d_steps,
+        (after.attn_us - before.attn_us) as f64 / 1000.0 / d_steps,
+        (after.expert_gpu_us - before.expert_gpu_us) as f64 / 1000.0 / d_steps,
+        (after.expert_cpu_us - before.expert_cpu_us) as f64 / 1000.0 / d_steps,
+        (after.engram_us - before.engram_us) as f64 / 1000.0 / d_steps,
+        (after.hc_us - before.hc_us) as f64 / 1000.0 / d_steps,
+    );
+    Ok((prefill_ms, decode_ms, outs, pre_st))
+}
+
 pub fn bench_concurrent(
     m: &Fitq2CudaModel,
     prompt: &[u32],

@@ -257,6 +257,7 @@ pub struct ExpertMat {
     pub desc: CodeDesc,
     pub tiles: Vec<u8>, // repacked (big-endian words), kernel6 layout
     pub s_row: Vec<f32>,
+    pub out_signs: Option<Vec<f32>>,
     pub n: usize,
     pub k: usize,
 }
@@ -276,11 +277,19 @@ fn load_expert_mat(st: &SafeTensors, man: &FitqManifest, name: &str) -> Result<E
     let words: Vec<u32> = streams.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     let s_row_b = part_bytes(st, man, name, "s_row")?;
     let s_row: Vec<f32> = s_row_b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let out_signs = if rec.rot_out.unwrap_or(1) > 1 {
+        let bits = part_bytes(st, man, name, "out_signs")?;
+        let words_s: Vec<u32> = bits.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        Some(sign_vec(&words_s, rec.shape[0]))
+    } else {
+        None
+    };
     let ntiles = (rec.shape[1] / 16) * (rec.shape[0] / 16);
     Ok(ExpertMat {
         desc,
         tiles: fitq2_k6::repack_tiles_k6(desc, &words, ntiles)?,
         s_row,
+        out_signs,
         n: rec.shape[0],
         k: rec.shape[1],
     })
@@ -623,8 +632,12 @@ fn load_layer(st: &SafeTensors, man: &FitqManifest, l: usize, cfg: &Config) -> R
             gate_tiles.extend_from_slice(&gu_mat.tiles[base..base + row_bytes]);
             up_tiles.extend_from_slice(&gu_mat.tiles[base + row_bytes..base + 2 * row_bytes]);
         }
-        let gate = ExpertMat { desc: gu_mat.desc, tiles: gate_tiles, s_row: gu_mat.s_row[..cfg.inter].to_vec(), n: cfg.inter, k: cfg.dim };
-        let up = ExpertMat { desc: gu_mat.desc, tiles: up_tiles, s_row: gu_mat.s_row[cfg.inter..].to_vec(), n: cfg.inter, k: cfg.dim };
+        let (g_os, u_os) = match gu_mat.out_signs {
+            Some(ref os) => (Some(os[..cfg.inter].to_vec()), Some(os[cfg.inter..].to_vec())),
+            None => (None, None),
+        };
+        let gate = ExpertMat { desc: gu_mat.desc, tiles: gate_tiles, s_row: gu_mat.s_row[..cfg.inter].to_vec(), out_signs: g_os, n: cfg.inter, k: cfg.dim };
+        let up = ExpertMat { desc: gu_mat.desc, tiles: up_tiles, s_row: gu_mat.s_row[cfg.inter..].to_vec(), out_signs: u_os, n: cfg.inter, k: cfg.dim };
         w.experts.push(Expert {
             gate,
             up,
@@ -802,6 +815,8 @@ impl Fitq2Model {
 
     /// `y = W x`, `W` is `[n][k]` f32 row-major (rayon over rows).
     fn dense_matvec(w: &[f32], x: &[f32], n: usize, k: usize, y: &mut [f32]) {
+        assert_eq!(w.len(), n * k, "dense_matvec w shape mismatch");
+        assert_eq!(x.len(), k, "dense_matvec x shape mismatch");
         y.par_iter_mut().enumerate().for_each(|(r, out)| {
             let row = &w[r * k..(r + 1) * k];
             *out = row.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
@@ -809,11 +824,17 @@ impl Fitq2Model {
     }
 
     /// Rotate `x` in place in block-128 blocks: `x <- had_128(x) * signs / sqrt(128)`.
-    fn rotate_activation(x: &mut [f32], signs: &[f32]) {
+    fn rotate_activation(x: &mut [f32], signs: &[f32], sign_first: bool) {
         let n = x.len();
         debug_assert!(n % 128 == 0);
+        let inv = 1.0 / 128f32.sqrt();
         for base in (0..n).step_by(128) {
             let mut block = x[base..base + 128].to_vec();
+            if sign_first {
+                for i in 0..128 {
+                    block[i] *= signs[base + i];
+                }
+            }
             let mut h = 1usize;
             while h < 128 {
                 for i in (0..128).step_by(2 * h) {
@@ -825,9 +846,14 @@ impl Fitq2Model {
                 }
                 h *= 2;
             }
-            let inv = 1.0 / 128f32.sqrt();
-            for i in 0..128 {
-                block[i] *= signs[base + i] * inv;
+            if sign_first {
+                for i in 0..128 {
+                    block[i] *= inv;
+                }
+            } else {
+                for i in 0..128 {
+                    block[i] *= signs[base + i] * inv;
+                }
             }
             x[base..base + 128].copy_from_slice(&block);
         }
@@ -837,6 +863,9 @@ impl Fitq2Model {
         let (a, ascale, asum) = fitq2_k5::quantize_a8_block128(x_rot)?;
         out.fill(0.0);
         fitq2_k6::matvec_k6_range(exp.desc, &exp.tiles, &exp.s_row, exp.n, exp.k, &a, &ascale, &asum, out, 1, 0, exp.n / 16)?;
+        if let Some(ref os) = exp.out_signs {
+            Self::rotate_activation(out, os, false);
+        }
         stats.expert_matvecs += 1;
         Ok(())
     }
@@ -847,7 +876,7 @@ impl Fitq2Model {
     fn expert_forward(&self, exp: &Expert, x: &[f32], wt: f32, out: &mut [f32], stats: &mut Stats) -> Result<()> {
         let t0 = std::time::Instant::now();
         let mut x_rot = x.to_vec();
-        Self::rotate_activation(&mut x_rot, &exp.gate_up_sign_in);
+        Self::rotate_activation(&mut x_rot, &exp.gate_up_sign_in, true);
         let mut g = vec![0.0f32; self.cfg.inter];
         let mut u = vec![0.0f32; self.cfg.inter];
         Self::expert_matvec(&exp.gate, &x_rot, &mut g, stats)?;
@@ -857,7 +886,7 @@ impl Fitq2Model {
             round_bf16(silu(g.min(lim)) * u.clamp(-lim, lim) * wt)
         }).collect();
         let mut mid_rot = mid.clone();
-        Self::rotate_activation(&mut mid_rot, &exp.down_sign_in);
+        Self::rotate_activation(&mut mid_rot, &exp.down_sign_in, true);
         let _ = &mut mid;
         Self::expert_matvec(&exp.down, &mid_rot, out, stats)?;
         stats.expert_cpu_us += t0.elapsed().as_micros() as u128;
@@ -1059,7 +1088,7 @@ impl Fitq2Model {
         }
         round_bf16_slice(&mut r);
         let mut out = vec![0.0f32; c.dim];
-        Self::dense_matvec(&lw.wo_b, &r, c.dim, c.o_lora, &mut out);
+        Self::dense_matvec(&lw.wo_b, &r, c.dim, c.o_groups * c.o_lora, &mut out);
         Ok(out)
     }
 

@@ -1017,18 +1017,16 @@ pub fn generate_dfly2_cuda(
     let mut last_logits = Vec::new();
     let mut prev_hidden = vec![0.0f32; m.cfg.dim];
     let mut topk_rows = vec![Vec::new(); df.target_index_layers.len()];
-    for (ci, chunk) in prompt.chunks(crate::fitq2_cuda::MAX_CHUNK).enumerate() {
-        let is_last = (ci + 1) * crate::fitq2_cuda::MAX_CHUNK >= prompt.len();
-        let need_tap = is_last;
-        if let Some(l) = m.prefill_chunk_tap(&mut st, chunk, is_last, if need_tap { Some(&mut tc) } else { None })? {
-            last_logits = l;
-        }
-        if is_last {
-            let last_r = chunk.len() - 1;
-            let d = m.cfg.dim;
-            prev_hidden.copy_from_slice(&tc.last_hidden[last_r * d..(last_r + 1) * d]);
-            topk_rows = extract_topk_rows(&tc, &df.target_index_layers, last_r);
-        }
+    if prompt.len() > 1 {
+        let _ = m.prefill_one_pass(std::slice::from_mut(&mut st), &prompt[..prompt.len() - 1], crate::fitq2_cuda::MAX_CHUNK)?;
+    }
+    if let Some(l) = m.prefill_chunk_tap(&mut st, &prompt[prompt.len() - 1..], true, Some(&mut tc))? {
+        last_logits = l;
+    }
+    {
+        let d = m.cfg.dim;
+        prev_hidden.copy_from_slice(&tc.last_hidden[0..d]);
+        topk_rows = extract_topk_rows(&tc, &df.target_index_layers, 0);
     }
     let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
     if swap_on && swap_prefill_max > 0 {
@@ -1131,5 +1129,194 @@ pub fn generate_dfly2_cuda(
         drafted,
         accepted,
         swaps: df.swaps,
+    })
+}
+
+
+/// Statistics for batched speculative decoding (`B >= 1` concurrent streams with DFly2-B6).
+pub struct BatchSpecStats {
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub tokens: Vec<Vec<u32>>,
+    pub steps: usize,
+    pub drafted: usize,
+    pub accepted: usize,
+    pub draft_ms: f64,
+    pub verify_ms: f64,
+}
+
+/// Batched speculative decoding (`B = 1..=8` concurrent streams) with DFly2-B6!
+/// Prefills all `B` streams in ONE 1-pass `prefill_one_pass` super-batch, then verifies all `B`
+/// streams together in ONE fused `forward_verify_batch_greedy` call per step (`B * k_tok` tokens),
+/// reading every routed GPU/PCIe expert ONCE across all `B * k_tok` verify tokens!
+pub fn generate_dfly2_batch_cuda(
+    m: &mut Fitq2CudaModel,
+    df: &mut Fitq2DFly2,
+    prompt: &[u32],
+    batch: usize,
+    n: usize,
+    use_copy_gate: bool,
+) -> Result<BatchSpecStats> {
+    if batch == 1 {
+        let ss = generate_dfly2_cuda(m, df, prompt, n, use_copy_gate)?;
+        return Ok(BatchSpecStats {
+            prefill_ms: ss.prefill_ms,
+            decode_ms: ss.decode_ms,
+            tokens: vec![ss.tokens],
+            steps: ss.steps,
+            drafted: ss.drafted,
+            accepted: ss.accepted,
+            draft_ms: ss.draft_ms,
+            verify_ms: ss.verify_ms,
+        });
+    }
+    anyhow::ensure!(batch >= 1 && batch <= 8, "generate_dfly2_batch_cuda expects B in 1..=8, got {batch}");
+    let swap_on = std::env::var("FITQ2_SWAP").ok().as_deref() == Some("1");
+    let swap_prefill_max: usize = std::env::var("FITQ2_SWAP_PREFILL_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
+    let swap_min_heat: f64 = std::env::var("FITQ2_SWAP_MIN_HEAT").ok().and_then(|s| s.parse().ok()).unwrap_or(2.0);
+    let (mut swap_heat, mut swap_prev) = m.init_swap_state();
+
+    let mut states: Vec<CudaState> = (0..batch)
+        .map(|_| CudaState::new(m, prompt.len() + n + df.block + 64))
+        .collect::<Result<Vec<_>>>()?;
+    let mut tc = TapCapture::for_layers(vec![], df.target_index_layers.clone(), true);
+    let d = m.cfg.dim;
+
+    let t0 = Instant::now();
+    if prompt.len() > 1 {
+        let _ = m.prefill_one_pass(&mut states, &prompt[..prompt.len() - 1], crate::fitq2_cuda::MAX_CHUNK)?;
+    }
+    let last_tok_per_stream: Vec<Vec<u32>> = vec![vec![prompt[prompt.len() - 1]]; batch];
+    let (first_preds, _) = {
+        let mut refs: Vec<&mut CudaState> = states.iter_mut().collect();
+        m.forward_verify_batch_greedy(&mut refs, &last_tok_per_stream, Some(&mut tc))?
+    };
+    let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if swap_on && swap_prefill_max > 0 {
+        let ts0 = Instant::now();
+        let nsw = m.maintain_swaps(&mut swap_heat, &mut swap_prev, swap_prefill_max, swap_min_heat, 1.0)?;
+        if nsw > 0 {
+            eprintln!("fitq2-swap: dfly2-batch(B={batch}) post-prefill promoted {nsw} experts in {:.1} ms", ts0.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    *m.stats.lock().unwrap() = crate::fitq2_cuda::Fitq2CudaStats::default();
+
+    let mut outs: Vec<Vec<u32>> = (0..batch).map(|_| Vec::with_capacity(n)).collect();
+    let mut nexts: Vec<u32> = (0..batch).map(|si| first_preds[si][0]).collect();
+    let mut prev_hiddens: Vec<Vec<f32>> = (0..batch)
+        .map(|si| tc.last_hidden[si * d..(si + 1) * d].to_vec())
+        .collect();
+    let mut topk_rows_all: Vec<Vec<Vec<i32>>> = (0..batch)
+        .map(|si| extract_topk_rows(&tc, &df.target_index_layers, si))
+        .collect();
+    let mut ctrls: Vec<crate::spec::SpecControl> = (0..batch)
+        .map(|si| {
+            let mut c = crate::spec::SpecControl::new(df.block - 1);
+            c.begin(prompt);
+            c.note_token(nexts[si]);
+            c
+        })
+        .collect();
+    for si in 0..batch {
+        outs[si].push(nexts[si]);
+    }
+
+    let td = Instant::now();
+    let mut steps = 0usize;
+    let mut draft_ms = 0.0f64;
+    let mut verify_ms = 0.0f64;
+    let mut drafted = 0usize;
+    let mut accepted = 0usize;
+
+    while outs.iter().any(|o| o.len() < n) {
+        let mut drafts_per_stream: Vec<Vec<u32>> = vec![Vec::new(); batch];
+        let mut max_d = 0usize;
+        for si in 0..batch {
+            let rem = n.saturating_sub(outs[si].len());
+            if rem == 0 { continue; }
+            let want = rem.min(df.block - 1);
+            let do_draft = !use_copy_gate || ctrls[si].copying();
+            if do_draft && want >= 1 {
+                let td0 = Instant::now();
+                let mut dtoks = df.draft(m, &states[si], states[si].pos.saturating_sub(1), nexts[si], &prev_hiddens[si], &topk_rows_all[si])?;
+                draft_ms += td0.elapsed().as_secs_f64() * 1000.0;
+                dtoks.truncate(want);
+                max_d = max_d.max(dtoks.len());
+                drafts_per_stream[si] = dtoks;
+            }
+        }
+        let k_tok = 1 + max_d;
+        let mut verify_in: Vec<Vec<u32>> = Vec::with_capacity(batch);
+        for si in 0..batch {
+            let mut v = Vec::with_capacity(k_tok);
+            v.push(nexts[si]);
+            v.extend_from_slice(&drafts_per_stream[si]);
+            while v.len() < k_tok {
+                v.push(nexts[si]);
+            }
+            drafted += drafts_per_stream[si].len();
+            verify_in.push(v);
+        }
+
+        let tv0 = Instant::now();
+        let (preds, snaps) = {
+            let mut refs: Vec<&mut CudaState> = states.iter_mut().collect();
+            m.forward_verify_batch_greedy(&mut refs, &verify_in, Some(&mut tc))?
+        };
+        verify_ms += tv0.elapsed().as_secs_f64() * 1000.0;
+        steps += 1;
+
+        for si in 0..batch {
+            let rem = n.saturating_sub(outs[si].len());
+            if rem == 0 {
+                // Stream already finished; rewind all k_tok dummy tokens so state stays bounded
+                m.keep_verify_slot(&mut states[si], si, &snaps[si], 0)?;
+                continue;
+            }
+            let dtoks = &drafts_per_stream[si];
+            let mut k_acc = 0usize;
+            for i in 0..dtoks.len() {
+                if preds[si][i] == dtoks[i] {
+                    k_acc += 1;
+                } else {
+                    break;
+                }
+            }
+            let bonus = preds[si][k_acc];
+            accepted += k_acc;
+            let keep_n = (1 + k_acc).min(k_tok);
+            m.keep_verify_slot(&mut states[si], si, &snaps[si], keep_n)?;
+
+            let mut pushed = 0usize;
+            for i in 0..k_acc {
+                if outs[si].len() < n {
+                    outs[si].push(dtoks[i]);
+                    ctrls[si].note_token(dtoks[i]);
+                    pushed += 1;
+                }
+            }
+            if outs[si].len() < n {
+                outs[si].push(bonus);
+                ctrls[si].note_token(bonus);
+                let _ = pushed;
+            }
+            nexts[si] = bonus;
+            let row = si * k_tok + k_acc;
+            prev_hiddens[si].copy_from_slice(&tc.last_hidden[row * d..(row + 1) * d]);
+            topk_rows_all[si] = extract_topk_rows(&tc, &df.target_index_layers, row);
+        }
+        df.maintain(m)?;
+    }
+    let decode_ms = td.elapsed().as_secs_f64() * 1000.0;
+    Ok(BatchSpecStats {
+        prefill_ms,
+        decode_ms,
+        tokens: outs,
+        steps,
+        drafted,
+        accepted,
+        draft_ms,
+        verify_ms,
     })
 }

@@ -66,6 +66,11 @@ name = "tflops-probe"
 path = "src/bin/tflops-probe.rs"
 required-features = ["cuda"]
 
+[[bin]]
+name = "muse-fitq2"
+path = "src/bin/muse-fitq2.rs"
+required-features = ["cuda"]
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fitq2_cpu)'] }
 

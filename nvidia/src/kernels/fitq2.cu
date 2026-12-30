@@ -257,6 +257,24 @@ __device__ __forceinline__ uint32_t decode_quad(uint32_t w_idx, uint32_t w_nxt, 
   return (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (B - 15u * ((B >> 4) & 0x0F0F0F0Fu));
 }
 
+// Fused pair decode for V=8 codes (fq1 CODE=2, fq1p5 CODE=4): ONE funnelshift for both quads!
+template <int CODE>
+__device__ __forceinline__ void decode_quad_pair(uint32_t w_idx, uint32_t w_nxt, int off,
+                                                 uint32_t K0v, uint32_t K1v,
+                                                 uint32_t& q1, uint32_t& q2) {
+  uint32_t st = __funnelshift_l(w_nxt, w_idx, (unsigned)off);
+  if (CODE == 2) {
+    uint32_t A = st * K0v;
+    q1 = A & 0x0F0F0F0Fu;
+    q2 = (A >> 4) & 0x0F0F0F0Fu;
+  } else {
+    uint32_t A = st * K0v;
+    uint32_t B = st * K1v;
+    q1 = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
+    q2 = B - 15u * ((B >> 4) & 0x0F0F0F0Fu);
+  }
+}
+
 // Planar fine word for step t, byte v = lane v (FORMAT.md \u00a72.2). Reads
 // the fine words at `pw + Wc` (coarse ring first in the tile).
 template <int CODE>
@@ -353,29 +371,16 @@ fitq2_m8_xnv_kernel(const uint32_t* __restrict__ streams, const float* __restric
   step_params<CODE>(t_lo, idx1, nxt1, off1, K0v1, K1v1);
   step_params<CODE>(t_hi, idx2, nxt2, off2, K0v2, K1v2);
   const uint32_t* bpp = bp + (size_t)g * ((size_t)ntg * 32) + (size_t)j0 * 32 + lane;
-  __shared__ double smem[WARPS][XTILES][16][8];
-  __syncthreads();
+  __shared__ float smem[WARPS][XTILES][16][8];
   const size_t stride_j = (size_t)num_ntiles * W;
-  uint32_t cur[XTILES][4];  // [tile][idx1,nxt1,idx2,nxt2]
-  uint32_t nxt_buf[XTILES][4];
-  // Fine words are loaded per (tile, step) on demand inside decode_quad_fine
-  // via the tile base pointer; keep the base for the current ktile.
   const uint32_t* tile_base[XTILES];
-  const uint32_t* tile_base_next[XTILES];
   #pragma unroll
   for (int s = 0; s < XTILES; s++) {
-    const uint32_t* wp = wtiles + (size_t)(j0 >> 3) * (8 * num_ntiles * W) + (size_t)(i + s) * W;
-    tile_base[s] = wp;
-    cur[s][0] = __ldg(wp + idx1); cur[s][1] = __ldg(wp + nxt1);
-    cur[s][2] = __ldg(wp + idx2); cur[s][3] = __ldg(wp + nxt2);
-    if (j0 + 1 < j0 + per) {
-      nxt_buf[s][0] = __ldg(wp + stride_j + idx1); nxt_buf[s][1] = __ldg(wp + stride_j + nxt1);
-      nxt_buf[s][2] = __ldg(wp + stride_j + idx2); nxt_buf[s][3] = __ldg(wp + stride_j + nxt2);
-    } else { nxt_buf[s][0]=cur[s][0]; nxt_buf[s][1]=cur[s][1]; nxt_buf[s][2]=cur[s][2]; nxt_buf[s][3]=cur[s][3]; }
+    tile_base[s] = wtiles + (size_t)(j0 >> 3) * (8 * num_ntiles * W) + (size_t)(i + s) * W;
   }
-  double facc[XTILES][4];
+  float facc[XTILES][4];
   #pragma unroll
-  for (int s = 0; s < XTILES; s++) facc[s][0] = facc[s][1] = facc[s][2] = facc[s][3] = 0.0;
+  for (int s = 0; s < XTILES; s++) facc[s][0] = facc[s][1] = facc[s][2] = facc[s][3] = 0.0f;
   for (int kb = j0 >> 3; kb < (j0 + per) >> 3; kb++) {
     int32_t d[XTILES][4];
     #pragma unroll
@@ -391,40 +396,14 @@ fitq2_m8_xnv_kernel(const uint32_t* __restrict__ streams, const float* __restric
         mma_m8n8k16(lo, b, a_lo, lo);
         mma_m8n8k16(hi, b, a_hi, hi);
         d[s][0] = lo[0]; d[s][1] = lo[1]; d[s][2] = hi[0]; d[s][3] = hi[1];
-        // advance one ktile: load next stage for tile s. The +2 lookahead
-        // feeds nxt_buf (the kt+2 tile), while tile_base must advance by
-        // only +1: decode_quad_s8 reads fine words from tile_base[s] and
-        // must see the same ktile as the coarse words in cur[] / the
-        // activation word b. (A +2 advance here decoded kt+2 weights
-        // against kt+1 activations: pre-fix real-tensor parity failed for
-        // every V=4 code in fitq2_m8_xnv_kernel.)
-        uint32_t p[4] = {cur[s][0], cur[s][1], cur[s][2], cur[s][3]};
-        const int abs_kt = (kb << 3) + kt;
-if (abs_kt + 2 < j0 + per) {
-          const uint32_t* wp = wtiles + (size_t)((abs_kt + 2) >> 3) * (8 * num_ntiles * W)
-                               + (size_t)((abs_kt + 2) & 7) * num_ntiles * W + (size_t)(i + s) * W;
-          p[0] = __ldg(wp + idx1); p[1] = __ldg(wp + nxt1);
-          p[2] = __ldg(wp + idx2); p[3] = __ldg(wp + nxt2);
-          tile_base_next[s] = wp;
-        } else {
-          tile_base_next[s] = tile_base[s];
-        }
-        cur[s][0] = nxt_buf[s][0]; cur[s][1] = nxt_buf[s][1];
-        cur[s][2] = nxt_buf[s][2]; cur[s][3] = nxt_buf[s][3];
-        nxt_buf[s][0] = p[0]; nxt_buf[s][1] = p[1];
-        nxt_buf[s][2] = p[2]; nxt_buf[s][3] = p[3];
-        // tile_base advances by exactly one ktile: it is the base of the
-        // tile just loaded into cur[] (stride_j = one ktile). Assigning
-        // tile_base_next (kt+2) here decoded fine words from the wrong
-        // tile. See the advance comment above.
         tile_base[s] = tile_base[s] + stride_j;
       }
     }
-    double sc = (double)scales[(size_t)g * num_kb + kb];
+    float sc = __ldg(scales + (size_t)g * num_kb + kb);
     #pragma unroll
     for (int s = 0; s < XTILES; s++)
       #pragma unroll
-      for (int k = 0; k < 4; k++) facc[s][k] += sc * (double)d[s][k];
+      for (int k = 0; k < 4; k++) facc[s][k] = fmaf(sc, (float)d[s][k], facc[s][k]);
   }
   #pragma unroll
   for (int s = 0; s < XTILES; s++) {
@@ -437,12 +416,12 @@ if (abs_kt + 2 < j0 + per) {
   for (int idx = threadIdx.x; idx < XTILES * 128; idx += (int)blockDim.x) {
     int r = (idx & 127) >> 3, tok = idx & 7;
     int s = idx >> 7;
-    double sum = 0.0;
+    float sum = 0.0f;
     #pragma unroll
     for (int w2 = 0; w2 < WARPS; w2++) sum += smem[w2][s][r][tok];
     float sr = __ldg(s_row + (size_t)e * srow_expert_stride + (size_t)(i + s) * 16 + r);
     out[((size_t)e * 8 + tok) * out_expert_stride + (size_t)(i + s) * 16 + r] =
-        (float)(sr * unit * (sum - (double)centre_eff * centre_term[tok]));
+        sr * unit * (sum - centre_eff * (float)centre_term[tok]);
   }
 }
 
@@ -477,80 +456,67 @@ fitq2_m1_x2_kernel(const uint32_t* __restrict__ streams, const float* __restrict
     step_params<CODE>(lane, idx1, nxt1, off1, K0v1, K1v1);
     step_params<CODE>(lane + 32, idx2, nxt2, off2, K0v2, K1v2);
   }
-  __shared__ double smem[WARPS][32][4];
-  if (lane == 0) {
-    #pragma unroll
-    for (int r = 0; r < 32; r++)
-      #pragma unroll
-      for (int k = 0; k < 4; k++) smem[warp][r][k] = 0.0;
-  }
-  __syncthreads();
+  __shared__ float smem[WARPS][16][4];
   const size_t stride_j = (size_t)num_ntiles * W;
-  uint32_t cur[2][4], nxtb[2][4];
-  const uint32_t* tb[2]; const uint32_t* tb_next[2];
+  uint32_t cur[2][2], nxtb[2][2];
+  const uint32_t* tb[2];
   #pragma unroll
   for (int s = 0; s < 2; s++) {
     const uint32_t* wp = wtiles + (size_t)(j0 >> 3) * (8 * num_ntiles * W) + (size_t)(i + s) * W;
     tb[s] = wp;
-    cur[s][0] = __ldg(wp + idx1); cur[s][1] = __ldg(wp + nxt1);
-    if (V == 4) { cur[s][2] = __ldg(wp + idx2); cur[s][3] = __ldg(wp + nxt2); }
-    if (j0 + 1 < j0 + per) {
-      nxtb[s][0] = __ldg(wp + stride_j + idx1); nxtb[s][1] = __ldg(wp + stride_j + nxt1);
-      if (V == 4) { nxtb[s][2] = __ldg(wp + stride_j + idx2); nxtb[s][3] = __ldg(wp + stride_j + nxt2); }
-    } else { nxtb[s][0]=cur[s][0]; nxtb[s][1]=cur[s][1]; nxtb[s][2]=cur[s][2]; nxtb[s][3]=cur[s][3]; }
+    if (V != 4) {
+      cur[s][0] = __ldg(wp + idx1); cur[s][1] = __ldg(wp + nxt1);
+      if (j0 + 1 < j0 + per) {
+        nxtb[s][0] = __ldg(wp + stride_j + idx1); nxtb[s][1] = __ldg(wp + stride_j + nxt1);
+      } else { nxtb[s][0] = cur[s][0]; nxtb[s][1] = cur[s][1]; }
+    }
   }
   const uint32_t* ap = a32 + (size_t)j0 * 4;
-  double my_acc[2][2] = {{0.0, 0.0}, {0.0, 0.0}};
+  float my_acc[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
   for (int kb = j0 >> 3; kb < (j0 + per) >> 3; kb++) {
     int acc[2][2] = {{0, 0}, {0, 0}};
     #pragma unroll
     for (int kt = 0; kt < 8; kt++) {
-      #pragma unroll
-      for (int s = 0; s < 2; s++) {
-        uint32_t p[4] = {cur[s][0], cur[s][1], cur[s][2], cur[s][3]};
-        const int abs_kt = (kb << 3) + kt;
-        // The +2 lookahead feeds nxtb (the kt+2 tile). tb must advance by
-        // only +1 below: decode_quad_s8 reads fine words from tb[s] and
-        // must see the same ktile as cur[] / the activation word ap.
-        // (Assigning the kt+2 pointer to tb[s] here decoded kt+2 weights
-        // against kt+1 activations: pre-fix real-tensor parity failed for
-        // every V=4 code in fitq2_m1_x2_kernel.)
-if (abs_kt + 2 < j0 + per) {
-          const uint32_t* wp = wtiles + (size_t)((abs_kt + 2) >> 3) * (8 * num_ntiles * W)
-                               + (size_t)((abs_kt + 2) & 7) * num_ntiles * W + (size_t)(i + s) * W;
-          p[0] = __ldg(wp + idx1); p[1] = __ldg(wp + nxt1);
-          if (V == 4) { p[2] = __ldg(wp + idx2); p[3] = __ldg(wp + nxt2); }
-        }
-        // V=16/8 never have f_bits; V=4 (fine codes) use the s8 epilogue
-        // with centre shifted by 128 in the kernel epilogue below.
-        if (V == 16) {
-          int half = lane & 1;
-          uint32_t q1 = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, 2 * half);
-          uint32_t q2 = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, 2 * half + 1);
-          acc[s][0] = __dp4a((int)q1, (int)__ldg(ap + 2 * half), acc[s][0]);
-          acc[s][0] = __dp4a((int)q2, (int)__ldg(ap + 2 * half + 1), acc[s][0]);
-        } else if (V == 8) {
-          int half = lane & 1;
-          uint32_t q1 = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, 0);
-          uint32_t q2 = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, 1);
-          acc[s][0] = __dp4a((int)q1, (int)__ldg(ap + 2 * half), acc[s][0]);
-          acc[s][0] = __dp4a((int)q2, (int)__ldg(ap + 2 * half + 1), acc[s][0]);
-        } else {
-          int aw = lane & 3;
+      if (V == 4) {
+        int a_v4 = (int)__ldg(ap + (lane & 3));
+        #pragma unroll
+        for (int s = 0; s < 2; s++) {
           uint32_t q1 = decode_quad_s8<CODE>(tb[s], idx1, nxt1, off1, K0v1, K1v1, 0, lane);
           uint32_t q2 = decode_quad_s8<CODE>(tb[s], idx2, nxt2, off2, K0v2, K1v2, 0, lane + 32);
-          acc[s][0] = __dp4a((int)q1, (int)__ldg(ap + aw), acc[s][0]);
-          acc[s][1] = __dp4a((int)q2, (int)__ldg(ap + aw), acc[s][1]);
+          acc[s][0] = __dp4a((int)q1, a_v4, acc[s][0]);
+          acc[s][1] = __dp4a((int)q2, a_v4, acc[s][1]);
+          tb[s] = tb[s] + stride_j;
         }
-        cur[s][0] = nxtb[s][0]; cur[s][1] = nxtb[s][1];
-        cur[s][2] = nxtb[s][2]; cur[s][3] = nxtb[s][3];
-        nxtb[s][0] = p[0]; nxtb[s][1] = p[1]; nxtb[s][2] = p[2]; nxtb[s][3] = p[3];
-        // tb advances by exactly one ktile (stride_j), to the tile just
-        // loaded into cur[]. See the advance comment above.
-        tb[s] = tb[s] + stride_j;
+      } else {
+        int half = lane & 1;
+        int a0 = (int)__ldg(ap + 2 * half);
+        int a1 = (int)__ldg(ap + 2 * half + 1);
+        const int abs_kt = (kb << 3) + kt;
+        #pragma unroll
+        for (int s = 0; s < 2; s++) {
+          uint32_t p0 = cur[s][0], p1 = cur[s][1];
+          if (abs_kt + 2 < j0 + per) {
+            const uint32_t* wp = wtiles + (size_t)((abs_kt + 2) >> 3) * (8 * num_ntiles * W)
+                                 + (size_t)((abs_kt + 2) & 7) * num_ntiles * W + (size_t)(i + s) * W;
+            p0 = __ldg(wp + idx1); p1 = __ldg(wp + nxt1);
+          }
+          uint32_t q1, q2;
+          if (V == 16) {
+            q1 = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, 2 * half);
+            q2 = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, 2 * half + 1);
+          } else {
+            q1 = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, 0);
+            q2 = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, 1);
+          }
+          acc[s][0] = __dp4a((int)q1, a0, acc[s][0]);
+          acc[s][0] = __dp4a((int)q2, a1, acc[s][0]);
+          cur[s][0] = nxtb[s][0]; cur[s][1] = nxtb[s][1];
+          nxtb[s][0] = p0; nxtb[s][1] = p1;
+        }
       }
       ap += 4;
     }
+    float sck = __ldg(scales + kb);
     if (V == 4) {
       #pragma unroll
       for (int s = 0; s < 2; s++) {
@@ -559,15 +525,15 @@ if (abs_kt + 2 < j0 + per) {
         acc[s][1] += __shfl_xor_sync(0xffffffffu, acc[s][1], 1);
         acc[s][1] += __shfl_xor_sync(0xffffffffu, acc[s][1], 2);
         if ((lane & 3) == 0) {
-          my_acc[s][0] += (double)scales[kb] * (double)acc[s][0];
-          my_acc[s][1] += (double)scales[kb] * (double)acc[s][1];
+          my_acc[s][0] = fmaf(sck, (float)acc[s][0], my_acc[s][0]);
+          my_acc[s][1] = fmaf(sck, (float)acc[s][1], my_acc[s][1]);
         }
       }
     } else {
       #pragma unroll
       for (int s = 0; s < 2; s++) {
         acc[s][0] += __shfl_xor_sync(0xffffffffu, acc[s][0], 1);
-        if ((lane & 1) == 0) my_acc[s][0] += (double)scales[kb] * (double)acc[s][0];
+        if ((lane & 1) == 0) my_acc[s][0] = fmaf(sck, (float)acc[s][0], my_acc[s][0]);
       }
     }
   }
@@ -585,15 +551,13 @@ if (abs_kt + 2 < j0 + per) {
   __syncthreads();
   for (int idx = threadIdx.x; idx < 32; idx += (int)blockDim.x) {
     int s = idx >> 4, r = idx & 15;
-    {
-      double sum = 0.0;
-      #pragma unroll
-      for (int w2 = 0; w2 < WARPS; w2++)
-        sum += (V == 4) ? smem[w2][r & 7][2 * s + ((r >> 3) & 1)] : smem[w2][r][s];
-      float sr = __ldg(s_row + (size_t)e * srow_expert_stride + (size_t)(i + s) * 16 + r);
-      out[(size_t)e * out_expert_stride + (size_t)(i + s) * 16 + r] =
-          (float)(sr * unit * (sum - (double)centre_eff * centre_term[0]));
-    }
+    float sum = 0.0f;
+    #pragma unroll
+    for (int w2 = 0; w2 < WARPS; w2++)
+      sum += (V == 4) ? smem[w2][r & 7][2 * s + ((r >> 3) & 1)] : smem[w2][r][s];
+    float sr = __ldg(s_row + (size_t)e * srow_expert_stride + (size_t)(i + s) * 16 + r);
+    out[(size_t)e * out_expert_stride + (size_t)(i + s) * 16 + r] =
+        sr * unit * (sum - centre_eff * (float)centre_term[0]);
   }
 }
 
@@ -830,14 +794,14 @@ template __global__ void fitq2_m1_x2_kernel<14, 4>(const uint32_t*, const float*
 // opt14: Fast M=1 single-tile-per-block V=8 kernel (fq1 CODE=2, fq1p5 CODE=4) in FP32!
 // On TU102 (FP64 is 1/32 of FP32), switching from double->float + 2x more blocks (288/320 on 68 SMs)
 // + 16x less SMEM (256 B) + deleting serial lane==0 SMEM zeroing unlocks much higher HBM bandwidth.
-template <int CODE, int WARPS>
+template <int CODE, int WARPS, int BE = 0>
 __device__ __forceinline__ void
 fitq2_m1_fast_v8_kernel(const uint32_t* __restrict__ streams, const float* __restrict__ s_row,
                         const uint32_t* __restrict__ a32, const float* __restrict__ scales,
                         const double* __restrict__ centre_term, float unit, float centre,
                         int N, int K, size_t streams_expert_stride, size_t srow_expert_stride,
                         size_t out_expert_stride, float* __restrict__ out) {
-  constexpr int W = (CODE == 2) ? 8 : 12;
+  constexpr int W = (CODE == 2) ? 8 : (CODE == 3) ? 10 : 12;
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int i = blockIdx.x;
@@ -845,39 +809,46 @@ fitq2_m1_fast_v8_kernel(const uint32_t* __restrict__ streams, const float* __res
   const int num_ntiles = N >> 4;
   const int ntg = K >> 4;
   const uint32_t* wtiles = streams + (size_t)e * streams_expert_stride;
-  const int per = ntg / WARPS;
-  const int j0 = warp * per;
+  const int num_kb = K >> 7;
+  const int kb0 = (warp * num_kb) / WARPS;
+  const int kb1 = ((warp + 1) * num_kb) / WARPS;
+  const int j0 = kb0 << 3;
+  const int j1 = kb1 << 3;
   const int row = lane >> 1;
   const int half = lane & 1;
   int idx1, nxt1, off1;
   uint32_t K0v1, K1v1;
   step_params<CODE>(lane, idx1, nxt1, off1, K0v1, K1v1);
+  auto ldw = [&](const uint32_t* p) -> uint32_t {
+    uint32_t v = __ldg(p);
+    return BE ? __byte_perm(v, 0u, 0x0123u) : v;
+  };
   __shared__ float smem[WARPS][16];
   const size_t stride_j = (size_t)num_ntiles * W;
   const uint32_t* wp0 = wtiles + (size_t)(j0 >> 3) * (8 * num_ntiles * W) + (size_t)i * W;
-  uint32_t c0 = __ldg(wp0 + idx1);
-  uint32_t c1 = __ldg(wp0 + nxt1);
+  uint32_t c0 = ldw(wp0 + idx1);
+  uint32_t c1 = ldw(wp0 + nxt1);
   uint32_t n0 = c0, n1 = c1;
-  if (j0 + 1 < j0 + per) {
-    n0 = __ldg(wp0 + stride_j + idx1);
-    n1 = __ldg(wp0 + stride_j + nxt1);
+  if (j0 + 1 < j1) {
+    n0 = ldw(wp0 + stride_j + idx1);
+    n1 = ldw(wp0 + stride_j + nxt1);
   }
   const uint32_t* ap = a32 + (size_t)j0 * 4;
   float my_acc = 0.0f;
-  for (int kb = j0 >> 3; kb < (j0 + per) >> 3; kb++) {
+  for (int kb = kb0; kb < kb1; kb++) {
     int acc = 0;
     #pragma unroll
     for (int kt = 0; kt < 8; kt++) {
       const int abs_kt = (kb << 3) + kt;
       uint32_t p0 = c0, p1 = c1;
-      if (abs_kt + 2 < j0 + per) {
+      if (abs_kt + 2 < j1) {
         const uint32_t* wp = wtiles + (size_t)((abs_kt + 2) >> 3) * (8 * num_ntiles * W)
                              + (size_t)((abs_kt + 2) & 7) * num_ntiles * W + (size_t)i * W;
-        p0 = __ldg(wp + idx1);
-        p1 = __ldg(wp + nxt1);
+        p0 = ldw(wp + idx1);
+        p1 = ldw(wp + nxt1);
       }
-      uint32_t q1 = decode_quad<CODE>(c0, c1, off1, K0v1, K1v1, 0);
-      uint32_t q2 = decode_quad<CODE>(c0, c1, off1, K0v1, K1v1, 1);
+      uint32_t q1, q2;
+      decode_quad_pair<CODE>(c0, c1, off1, K0v1, K1v1, q1, q2);
       acc = __dp4a((int)q1, (int)__ldg(ap + 2 * half), acc);
       acc = __dp4a((int)q2, (int)__ldg(ap + 2 * half + 1), acc);
       c0 = n0; c1 = n1;
@@ -903,12 +874,22 @@ fitq2_m1_fast_v8_kernel(const uint32_t* __restrict__ streams, const float* __res
 extern "C" __global__ void __launch_bounds__(128)
 fitq2_m1_fast_fq1(const uint32_t* s, const float* sr, const uint32_t* a, const float* sc, const double* ct,
                   float u, float c, int N, int K, size_t ss, size_t srs, size_t os, float* o) {
-  fitq2_m1_fast_v8_kernel<2, 4>(s, sr, a, sc, ct, u, c, N, K, ss, srs, os, o);
+  fitq2_m1_fast_v8_kernel<2, 4, 0>(s, sr, a, sc, ct, u, c, N, K, ss, srs, os, o);
 }
 extern "C" __global__ void __launch_bounds__(128)
 fitq2_m1_fast_fq1p5(const uint32_t* s, const float* sr, const uint32_t* a, const float* sc, const double* ct,
                     float u, float c, int N, int K, size_t ss, size_t srs, size_t os, float* o) {
-  fitq2_m1_fast_v8_kernel<4, 4>(s, sr, a, sc, ct, u, c, N, K, ss, srs, os, o);
+  fitq2_m1_fast_v8_kernel<4, 4, 0>(s, sr, a, sc, ct, u, c, N, K, ss, srs, os, o);
+}
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_m1_fast_fq1_be(const uint32_t* s, const float* sr, const uint32_t* a, const float* sc, const double* ct,
+                     float u, float c, int N, int K, size_t ss, size_t srs, size_t os, float* o) {
+  fitq2_m1_fast_v8_kernel<2, 4, 1>(s, sr, a, sc, ct, u, c, N, K, ss, srs, os, o);
+}
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_m1_fast_fq1p5_be(const uint32_t* s, const float* sr, const uint32_t* a, const float* sc, const double* ct,
+                       float u, float c, int N, int K, size_t ss, size_t srs, size_t os, float* o) {
+  fitq2_m1_fast_v8_kernel<4, 4, 1>(s, sr, a, sc, ct, u, c, N, K, ss, srs, os, o);
 }
 template __global__ void fitq2_m4_kernel<0, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
 template __global__ void fitq2_m4_kernel<1, 4>(const uint32_t*, const float*, const uint32_t*, const float*, const double*, float, float, int, int, size_t, size_t, size_t, float*);
@@ -2816,7 +2797,7 @@ __device__ __forceinline__ void
 fitq2_dequant_to_i8_v8_impl(const uint32_t* __restrict__ streams,
                             signed char* __restrict__ out,
                             int centre2, int N, int K, int be_swap) {
-  constexpr int W = (CODE == 2) ? 8 : 12;
+  constexpr int W = (CODE == 2) ? 8 : (CODE == 3) ? 10 : 12;
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int nt = blockIdx.x;
@@ -2944,7 +2925,7 @@ fitq2_m1_x2_batch_impl(M1BatchArgs args,
                        size_t a32_stride, size_t scales_stride, size_t ct_stride,
                        size_t out_stride,
                        float* __restrict__ out_base) {
-  constexpr int W = (CODE == 2) ? 8 : 12;
+  constexpr int W = (CODE == 2) ? 8 : (CODE == 3) ? 10 : 12;
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int i = (blockIdx.x << 1);
@@ -2967,7 +2948,7 @@ fitq2_m1_x2_batch_impl(M1BatchArgs args,
   int idx1, nxt1, off1;
   uint32_t K0v1, K1v1;
   step_params<CODE>(lane, idx1, nxt1, off1, K0v1, K1v1);
-  __shared__ double smem[WARPS][16][2];
+  __shared__ float smem[WARPS][16][2];
   const size_t stride_j = (size_t)num_ntiles * W;
   uint32_t cur[2][2], nxtb[2][2];
   #pragma unroll
@@ -2979,11 +2960,13 @@ fitq2_m1_x2_batch_impl(M1BatchArgs args,
     } else { nxtb[s][0] = cur[s][0]; nxtb[s][1] = cur[s][1]; }
   }
   const uint32_t* ap = a32 + (size_t)j0 * 4;
-  double my_acc[2] = {0.0, 0.0};
+  float my_acc[2] = {0.0f, 0.0f};
   for (int kb = j0 >> 3; kb < (j0 + per) >> 3; kb++) {
     int acc[2] = {0, 0};
     #pragma unroll
     for (int kt = 0; kt < 8; kt++) {
+      int a0 = (int)__ldg(ap + 2 * half);
+      int a1 = (int)__ldg(ap + 2 * half + 1);
       #pragma unroll
       for (int s = 0; s < 2; s++) {
         uint32_t p0 = cur[s][0], p1 = cur[s][1];
@@ -2993,19 +2976,20 @@ fitq2_m1_x2_batch_impl(M1BatchArgs args,
                                + (size_t)((abs_kt + 2) & 7) * num_ntiles * W + (size_t)(i + s) * W;
           p0 = __ldg(wp + idx1); p1 = __ldg(wp + nxt1);
         }
-        uint32_t q1 = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, 0);
-        uint32_t q2 = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, 1);
-        acc[s] = __dp4a((int)q1, (int)__ldg(ap + 2 * half), acc[s]);
-        acc[s] = __dp4a((int)q2, (int)__ldg(ap + 2 * half + 1), acc[s]);
+        uint32_t q1, q2;
+        decode_quad_pair<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, q1, q2);
+        acc[s] = __dp4a((int)q1, a0, acc[s]);
+        acc[s] = __dp4a((int)q2, a1, acc[s]);
         cur[s][0] = nxtb[s][0]; cur[s][1] = nxtb[s][1];
         nxtb[s][0] = p0; nxtb[s][1] = p1;
       }
       ap += 4;
     }
+    float sck = __ldg(scales + kb);
     #pragma unroll
     for (int s = 0; s < 2; s++) {
       acc[s] += __shfl_xor_sync(0xffffffffu, acc[s], 1);
-      if (half == 0) my_acc[s] += (double)__ldg(scales + kb) * (double)acc[s];
+      if (half == 0) my_acc[s] = fmaf(sck, (float)acc[s], my_acc[s]);
     }
   }
   if (half == 0) {
@@ -3015,11 +2999,11 @@ fitq2_m1_x2_batch_impl(M1BatchArgs args,
   __syncthreads();
   for (int idx = threadIdx.x; idx < 32; idx += (int)blockDim.x) {
     int s = idx >> 4, r = idx & 15;
-    double sum = 0.0;
+    float sum = 0.0f;
     #pragma unroll
     for (int w2 = 0; w2 < WARPS; w2++) sum += smem[w2][r][s];
     float sr = __ldg(s_row + (size_t)(i + s) * 16 + r);
-    out[(size_t)(i + s) * 16 + r] = (float)(sr * unit * (sum - (double)centre * centre_term[0]));
+    out[(size_t)(i + s) * 16 + r] = sr * unit * (sum - centre * (float)centre_term[0]);
   }
 }
 
@@ -3192,7 +3176,7 @@ fitq2_m1_x2_xtok_batch_impl(M1XTokArgs args,
                             size_t a32_stride, size_t scales_stride, size_t ct_stride,
                             size_t out_stride,
                             float* __restrict__ out_base) {
-  constexpr int W = (CODE == 2) ? 8 : 12;
+  constexpr int W = (CODE == 2) ? 8 : (CODE == 3) ? 10 : 12;
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int i = (blockIdx.x << 1);
@@ -3216,7 +3200,7 @@ fitq2_m1_x2_xtok_batch_impl(M1XTokArgs args,
   int idx1, nxt1, off1;
   uint32_t K0v1, K1v1;
   step_params<CODE>(lane, idx1, nxt1, off1, K0v1, K1v1);
-  __shared__ double smem[WARPS][16][2];
+  __shared__ float smem[WARPS][16][2];
   const size_t stride_j = (size_t)num_ntiles * W;
   uint32_t cur[2][2], nxtb[2][2];
   #pragma unroll
@@ -3228,11 +3212,13 @@ fitq2_m1_x2_xtok_batch_impl(M1XTokArgs args,
     } else { nxtb[s][0] = cur[s][0]; nxtb[s][1] = cur[s][1]; }
   }
   const uint32_t* ap = a32 + (size_t)j0 * 4;
-  double my_acc[2] = {0.0, 0.0};
+  float my_acc[2] = {0.0f, 0.0f};
   for (int kb = j0 >> 3; kb < (j0 + per) >> 3; kb++) {
     int acc[2] = {0, 0};
     #pragma unroll
     for (int kt = 0; kt < 8; kt++) {
+      int a0 = (int)__ldg(ap + 2 * half);
+      int a1 = (int)__ldg(ap + 2 * half + 1);
       #pragma unroll
       for (int s = 0; s < 2; s++) {
         uint32_t p0 = cur[s][0], p1 = cur[s][1];
@@ -3242,19 +3228,20 @@ fitq2_m1_x2_xtok_batch_impl(M1XTokArgs args,
                                + (size_t)((abs_kt + 2) & 7) * num_ntiles * W + (size_t)(i + s) * W;
           p0 = __ldg(wp + idx1); p1 = __ldg(wp + nxt1);
         }
-        uint32_t q1 = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, 0);
-        uint32_t q2 = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, 1);
-        acc[s] = __dp4a((int)q1, (int)__ldg(ap + 2 * half), acc[s]);
-        acc[s] = __dp4a((int)q2, (int)__ldg(ap + 2 * half + 1), acc[s]);
+        uint32_t q1, q2;
+        decode_quad_pair<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, q1, q2);
+        acc[s] = __dp4a((int)q1, a0, acc[s]);
+        acc[s] = __dp4a((int)q2, a1, acc[s]);
         cur[s][0] = nxtb[s][0]; cur[s][1] = nxtb[s][1];
         nxtb[s][0] = p0; nxtb[s][1] = p1;
       }
       ap += 4;
     }
+    float sck = __ldg(scales + kb);
     #pragma unroll
     for (int s = 0; s < 2; s++) {
       acc[s] += __shfl_xor_sync(0xffffffffu, acc[s], 1);
-      if (half == 0) my_acc[s] += (double)__ldg(scales + kb) * (double)acc[s];
+      if (half == 0) my_acc[s] = fmaf(sck, (float)acc[s], my_acc[s]);
     }
   }
   if (half == 0) {
@@ -3264,11 +3251,11 @@ fitq2_m1_x2_xtok_batch_impl(M1XTokArgs args,
   __syncthreads();
   for (int idx = threadIdx.x; idx < 32; idx += (int)blockDim.x) {
     int s = idx >> 4, r = idx & 15;
-    double sum = 0.0;
+    float sum = 0.0f;
     #pragma unroll
     for (int w2 = 0; w2 < WARPS; w2++) sum += smem[w2][r][s];
     float sr = __ldg(s_row + (size_t)(i + s) * 16 + r);
-    out[(size_t)(i + s) * 16 + r] = (float)(sr * unit * (sum - (double)centre * centre_term[0]));
+    out[(size_t)(i + s) * 16 + r] = sr * unit * (sum - centre * (float)centre_term[0]);
   }
 }
 
@@ -3331,7 +3318,7 @@ fitq2_m8_xnv_batch_impl(M1BatchArgs args,
                         size_t bp_stride, size_t scales_stride, size_t ct_stride,
                         size_t out_stride,
                         float* __restrict__ out_base) {
-  constexpr int W = (CODE == 2) ? 8 : 12;
+  constexpr int W = (CODE == 2) ? 8 : (CODE == 3) ? 10 : 12;
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int i = blockIdx.x * XTILES;
@@ -3359,7 +3346,7 @@ fitq2_m8_xnv_batch_impl(M1BatchArgs args,
   step_params<CODE>(t_lo, idx1, nxt1, off1, K0v1, K1v1);
   step_params<CODE>(t_hi, idx2, nxt2, off2, K0v2, K1v2);
   const uint32_t* bpp = bp + (size_t)g * ((size_t)ntg * 32) + (size_t)j0 * 32 + lane;
-  __shared__ double smem[WARPS][XTILES][16][8];
+  __shared__ float smem[WARPS][XTILES][16][8];
   const size_t stride_j = (size_t)num_ntiles * W;
   uint32_t cur[XTILES][4], nxt_buf[XTILES][4];
   #pragma unroll
@@ -3375,9 +3362,9 @@ fitq2_m8_xnv_batch_impl(M1BatchArgs args,
       nxt_buf[s][2] = cur[s][2]; nxt_buf[s][3] = cur[s][3];
     }
   }
-  double facc[XTILES][4];
+  float facc[XTILES][4];
   #pragma unroll
-  for (int s = 0; s < XTILES; s++) facc[s][0] = facc[s][1] = facc[s][2] = facc[s][3] = 0.0;
+  for (int s = 0; s < XTILES; s++) facc[s][0] = facc[s][1] = facc[s][2] = facc[s][3] = 0.0f;
   for (int kb = j0 >> 3; kb < (j0 + per) >> 3; kb++) {
     int32_t d[XTILES][4];
     #pragma unroll
@@ -3407,11 +3394,11 @@ fitq2_m8_xnv_batch_impl(M1BatchArgs args,
         nxt_buf[s][2] = p[2]; nxt_buf[s][3] = p[3];
       }
     }
-    double sc = (double)__ldg(scales + (size_t)g * num_kb + kb);
+    float sc = __ldg(scales + (size_t)g * num_kb + kb);
     #pragma unroll
     for (int s = 0; s < XTILES; s++)
       #pragma unroll
-      for (int k = 0; k < 4; k++) facc[s][k] += sc * (double)d[s][k];
+      for (int k = 0; k < 4; k++) facc[s][k] = fmaf(sc, (float)d[s][k], facc[s][k]);
   }
   #pragma unroll
   for (int s = 0; s < XTILES; s++) {
@@ -3424,12 +3411,12 @@ fitq2_m8_xnv_batch_impl(M1BatchArgs args,
   for (int idx = threadIdx.x; idx < XTILES * 128; idx += (int)blockDim.x) {
     int r = (idx & 127) >> 3, tok = idx & 7;
     int s = idx >> 7;
-    double sum = 0.0;
+    float sum = 0.0f;
     #pragma unroll
     for (int w2 = 0; w2 < WARPS; w2++) sum += smem[w2][s][r][tok];
     float sr = __ldg(s_row + (size_t)(i + s) * 16 + r);
     out[(size_t)tok * N + (size_t)(i + s) * 16 + r] =
-        (float)(sr * unit * (sum - (double)centre * centre_term[tok]));
+        sr * unit * (sum - centre * (float)centre_term[tok]);
   }
 }
 
@@ -5070,4 +5057,121 @@ fitq2_bswap32_inplace(unsigned int* __restrict__ x, int n_words) {
   if (i < n_words) {
     x[i] = __byte_perm(x[i], 0u, 0x0123u);
   }
+}
+
+
+// Fast FP32 BE-swap M=8 MMA kernel for PCIe-streamed CPU-RAM fq1/fq1p5 experts (n_tok = 2..8).
+// Replaces 141 us FP16 HMMA t16 on small streamed buckets with ~50-65 us INT8 mma.sync m8n8k16!
+template <int CODE, int WARPS, int XTILES>
+__device__ __forceinline__ void
+fitq2_m8_xnv_v8_be_impl(const uint32_t* __restrict__ streams, const float* __restrict__ s_row,
+                        const uint32_t* __restrict__ bp, const float* __restrict__ scales,
+                        const double* __restrict__ centre_term, float unit, float centre,
+                        int N, int K, float* __restrict__ out) {
+  constexpr int W = (CODE == 2) ? 8 : (CODE == 3) ? 10 : 12;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int i = blockIdx.x * XTILES;
+  const int num_ntiles = N >> 4;
+  const int num_kb = K >> 7;
+  const int ntg = K >> 4;
+  const int kb0 = (warp * num_kb) / WARPS;
+  const int kb1 = ((warp + 1) * num_kb) / WARPS;
+  const int j0 = kb0 << 3;
+  const int j1 = kb1 << 3;
+  const int g = lane >> 2, tid = lane & 3;
+  int t_lo, qi_lo, t_hi, qi_hi;
+  row_tid_to_step<CODE>(g, tid, t_lo, qi_lo);
+  row_tid_to_step<CODE>(g + 8, tid, t_hi, qi_hi);
+  int idx1, nxt1, off1, idx2, nxt2, off2;
+  uint32_t K0v1, K1v1, K0v2, K1v2;
+  step_params<CODE>(t_lo, idx1, nxt1, off1, K0v1, K1v1);
+  step_params<CODE>(t_hi, idx2, nxt2, off2, K0v2, K1v2);
+  auto ldb = [&](const uint32_t* p) -> uint32_t {
+    return __byte_perm(__ldg(p), 0u, 0x0123u);
+  };
+  const uint32_t* bpp = bp + (size_t)g * ((size_t)ntg * 32) + (size_t)j0 * 32 + lane;
+  __shared__ float smem[WARPS][XTILES][16][8];
+  const size_t stride_j = (size_t)num_ntiles * W;
+  uint32_t cur[XTILES][4], nxt_buf[XTILES][4];
+  #pragma unroll
+  for (int s = 0; s < XTILES; s++) {
+    const uint32_t* wp = streams + (size_t)(j0 >> 3) * (8 * num_ntiles * W) + (size_t)(i + s) * W;
+    cur[s][0] = ldb(wp + idx1); cur[s][1] = ldb(wp + nxt1);
+    cur[s][2] = ldb(wp + idx2); cur[s][3] = ldb(wp + nxt2);
+    if (j0 + 1 < j1) {
+      nxt_buf[s][0] = ldb(wp + stride_j + idx1); nxt_buf[s][1] = ldb(wp + stride_j + nxt1);
+      nxt_buf[s][2] = ldb(wp + stride_j + idx2); nxt_buf[s][3] = ldb(wp + stride_j + nxt2);
+    } else {
+      nxt_buf[s][0] = cur[s][0]; nxt_buf[s][1] = cur[s][1];
+      nxt_buf[s][2] = cur[s][2]; nxt_buf[s][3] = cur[s][3];
+    }
+  }
+  float facc[XTILES][4];
+  #pragma unroll
+  for (int s = 0; s < XTILES; s++) facc[s][0] = facc[s][1] = facc[s][2] = facc[s][3] = 0.0f;
+  for (int kb = kb0; kb < kb1; kb++) {
+    int32_t d[XTILES][4];
+    #pragma unroll
+    for (int s = 0; s < XTILES; s++) d[s][0] = d[s][1] = d[s][2] = d[s][3] = 0;
+    #pragma unroll
+    for (int kt = 0; kt < 8; kt++) {
+      uint32_t b = __ldg(bpp); bpp += 32;
+      #pragma unroll
+      for (int s = 0; s < XTILES; s++) {
+        uint32_t a_lo = decode_quad<CODE>(cur[s][0], cur[s][1], off1, K0v1, K1v1, qi_lo);
+        uint32_t a_hi = decode_quad<CODE>(cur[s][2], cur[s][3], off2, K0v2, K1v2, qi_hi);
+        int32_t lo[2] = {d[s][0], d[s][1]}, hi[2] = {d[s][2], d[s][3]};
+        mma_m8n8k16(lo, b, a_lo, lo);
+        mma_m8n8k16(hi, b, a_hi, hi);
+        d[s][0] = lo[0]; d[s][1] = lo[1]; d[s][2] = hi[0]; d[s][3] = hi[1];
+        uint32_t p[4] = {cur[s][0], cur[s][1], cur[s][2], cur[s][3]};
+        const int abs_kt = (kb << 3) + kt;
+        if (abs_kt + 2 < j1) {
+          const uint32_t* wp = streams + (size_t)((abs_kt + 2) >> 3) * (8 * num_ntiles * W)
+                               + (size_t)((abs_kt + 2) & 7) * num_ntiles * W + (size_t)(i + s) * W;
+          p[0] = ldb(wp + idx1); p[1] = ldb(wp + nxt1);
+          p[2] = ldb(wp + idx2); p[3] = ldb(wp + nxt2);
+        }
+        cur[s][0] = nxt_buf[s][0]; cur[s][1] = nxt_buf[s][1];
+        cur[s][2] = nxt_buf[s][2]; cur[s][3] = nxt_buf[s][3];
+        nxt_buf[s][0] = p[0]; nxt_buf[s][1] = p[1];
+        nxt_buf[s][2] = p[2]; nxt_buf[s][3] = p[3];
+      }
+    }
+    float sc = __ldg(scales + (size_t)g * num_kb + kb);
+    #pragma unroll
+    for (int s = 0; s < XTILES; s++)
+      #pragma unroll
+      for (int k = 0; k < 4; k++) facc[s][k] = fmaf(sc, (float)d[s][k], facc[s][k]);
+  }
+  #pragma unroll
+  for (int s = 0; s < XTILES; s++) {
+    smem[warp][s][2 * tid][g]         = facc[s][0];
+    smem[warp][s][2 * tid + 1][g]     = facc[s][1];
+    smem[warp][s][8 + 2 * tid][g]     = facc[s][2];
+    smem[warp][s][8 + 2 * tid + 1][g] = facc[s][3];
+  }
+  __syncthreads();
+  for (int idx = threadIdx.x; idx < XTILES * 128; idx += (int)blockDim.x) {
+    int r = (idx & 127) >> 3, tok = idx & 7;
+    int s = idx >> 7;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int w2 = 0; w2 < WARPS; w2++) sum += smem[w2][s][r][tok];
+    float sr = __ldg(s_row + (size_t)(i + s) * 16 + r);
+    out[(size_t)tok * N + (size_t)(i + s) * 16 + r] =
+        sr * unit * (sum - centre * (float)centre_term[tok]);
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_m8_xnv_fq1_be(const uint32_t* s, const float* sr, const uint32_t* bp, const float* sc,
+                    const double* ct, float u, float c, int N, int K, float* o) {
+  fitq2_m8_xnv_v8_be_impl<2, 4, 2>(s, sr, bp, sc, ct, u, c, N, K, o);
+}
+extern "C" __global__ void __launch_bounds__(128)
+fitq2_m8_xnv_fq1p5_be(const uint32_t* s, const float* sr, const uint32_t* bp, const float* sc,
+                      const double* ct, float u, float c, int N, int K, float* o) {
+  fitq2_m8_xnv_v8_be_impl<4, 4, 2>(s, sr, bp, sc, ct, u, c, N, K, o);
 }

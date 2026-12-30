@@ -620,6 +620,35 @@ impl Gpu {
         Ok(Kernel(f))
     }
 
+    /// Load an additional fatbin image into this GPU's primary context (for
+    /// auxiliary kernel sets such as the Muse-Glimmer text tower).
+    pub fn load_module_image(&self, image: &[u8], what: &str) -> Result<cu::CUmodule> {
+        if image.is_empty() {
+            bail!("{what} is empty — build with real nvcc and --features cuda");
+        }
+        self.bind();
+        let aligned = unsafe {
+            let mut v = vec![0u64; image.len().div_ceil(8)];
+            std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, image.len())
+                .copy_from_slice(image);
+            v
+        };
+        let mut module = std::ptr::null_mut();
+        unsafe {
+            check(cu::cuModuleLoadData(&mut module, aligned.as_ptr() as *const c_void), what)?;
+        }
+        Ok(module)
+    }
+
+    /// Resolve a kernel symbol inside an already loaded module image.
+    pub fn function_in(&self, module: cu::CUmodule, name: &str) -> Result<Kernel> {
+        self.bind();
+        let c = CString::new(name)?;
+        let mut f = std::ptr::null_mut();
+        unsafe { check(cu::cuModuleGetFunction(&mut f, module, c.as_ptr()), name)? };
+        Ok(Kernel(f))
+    }
+
     pub fn set_smem(&self, k: Kernel, bytes: usize) -> Result<()> {
         if bytes > self.smem_optin {
             bail!(
